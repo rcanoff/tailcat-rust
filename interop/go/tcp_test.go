@@ -1,0 +1,233 @@
+package interop
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/tailscale/tailcat"
+	"tailscale.com/net/netcheck"
+	"tailscale.com/syncs"
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/logger"
+)
+
+const size = 2 << 20
+
+// A fresh pair cannot discover each other's UDP endpoints without the disco
+// advertisements. Count actual encrypted transport data, not just meow/pongs.
+func TestBaseline(t *testing.T) {
+	bin := buildPeer(t)
+	for _, pair := range [][2]string{{"Go", "Rust"}, {"Rust", "Go"}, {"Go", "Go"}, {"Rust", "Rust"}} {
+		t.Run(pair[0]+"To"+pair[1], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+			relay := localRelay(t)
+			region, err := json.Marshal(relay.region)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := startPeer(t, ctx, bin, pair[1], "server", string(region))
+			addr := server.line(t)
+			info, err := tailcat.ParseAddr(tailcat.Addr(addr))
+			if err != nil || info.Hybrid || info.PresharedKey.IsZero() || len(info.Region) != 1 || len(info.Region[0].Nodes) != 1 || info.Region[0].Nodes[0].DERPPort != relay.region.Nodes[0].DERPPort {
+				t.Fatal("expected a self-contained classic invitation for the local fixture")
+			}
+			client := startPeer(t, ctx, bin, pair[0], "client", addr)
+			client.finish(t)
+			server.finish(t)
+			if n := relay.data.Load(); n < 2*size {
+				t.Fatalf("only %d DERP transport bytes", n)
+			}
+			t.Logf("verified %d bytes each way, response after EOF; DERP data=%d, withheld disco=%d", size, relay.data.Load(), relay.disco.Load())
+		})
+	}
+}
+
+func buildPeer(t *testing.T) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "cargo", "build", "--locked", "--target-dir", "../../target/interop", "--manifest-path", "../peer/Cargo.toml")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build peer: %v\n%s", err, out)
+	}
+	return filepath.Join("..", "..", "target", "interop", "debug", "tailcat-peer")
+}
+
+type peer struct {
+	cmd *exec.Cmd
+	out *bufio.Scanner
+}
+
+func startPeer(t *testing.T, ctx context.Context, bin, language, role, input string) *peer {
+	t.Helper()
+	if language == "Go" {
+		bin = os.Args[0]
+	}
+	cmd := exec.CommandContext(ctx, bin)
+	cmd.Env = append(os.Environ(), "TAILCAT_TEST_ROLE="+role, "IN_TS_TEST=true", "TS_DEBUG_TAILCAT_LOCAL_DERP=0", "TS_DEBUG_ADDR=0", "NO_PROXY=*")
+	// Never put the PSK-bearing invitation in the process list or the test log.
+	cmd.Stdin = bytes.NewBufferString(input + "\n")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	})
+	return &peer{cmd, bufio.NewScanner(out)}
+}
+
+func (p *peer) line(t *testing.T) string {
+	t.Helper()
+	if !p.out.Scan() {
+		err := p.cmd.Wait()
+		t.Fatalf("peer stopped before completing the exchange: %v (%v)", err, p.out.Err())
+	}
+	return p.out.Text()
+}
+
+func (p *peer) finish(t *testing.T) {
+	t.Helper()
+	var result struct {
+		OK      bool
+		Direct  bool
+		CPUms   float64
+		Parks   int
+		PeakKiB int
+	}
+	if json.Unmarshal([]byte(p.line(t)), &result) != nil || !result.OK || result.Direct {
+		t.Fatal("invalid exchange, or peer reported a direct path")
+	}
+	if p.out.Scan() || p.out.Err() != nil {
+		t.Fatal("unexpected peer output")
+	}
+	if err := p.cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if result.PeakKiB != 0 {
+		t.Logf("Rust client idle (1s): %.3f ms CPU, %d runtime parks; peak %d KiB", result.CPUms, result.Parks, result.PeakKiB)
+	}
+}
+
+// Run the Go reference out of process, just like the Rust peer. Match the
+// reference test suite's isolation of gateway and captive portal probes.
+func TestMain(m *testing.M) {
+	role := os.Getenv("TAILCAT_TEST_ROLE")
+	if role == "" {
+		os.Exit(m.Run())
+	}
+	netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
+		return syncs.ClosedChan(), func() {}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	err := goPeer(ctx, role)
+	cancel()
+	if err != nil {
+		os.Exit(1)
+	}
+	fmt.Println(`{"ok":true}`)
+	os.Exit(0)
+}
+
+func goPeer(ctx context.Context, role string) error {
+	scan := bufio.NewScanner(os.Stdin)
+	if !scan.Scan() {
+		return io.ErrUnexpectedEOF
+	}
+	if role == "server" {
+		var region tailcfg.DERPRegion
+		if err := json.Unmarshal(scan.Bytes(), &region); err != nil {
+			return err
+		}
+		s := &tailcat.Server{Region: &region, Logf: logger.Discard}
+		defer s.Close()
+		ln, err := s.Listen(ctx, "tcp", ":1234")
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		fmt.Println(s.TailcatAddr())
+		conn, err := ln.Accept()
+		if err != nil {
+			return err
+		}
+		if err := exchange(ctx, conn, false); err != nil {
+			return err
+		}
+		for _, peer := range s.Status().Peer {
+			if peer.CurAddr != "" {
+				return errors.New("unexpected direct path")
+			}
+		}
+		ln.Close()
+		return s.DrainTCP(ctx)
+	}
+	c := &tailcat.Client{Server: tailcat.Addr(scan.Text()), Logf: logger.Discard}
+	defer c.Close()
+	conn, err := c.DialTCPPort(ctx, 1234)
+	if err != nil {
+		return err
+	}
+	if err := exchange(ctx, conn, true); err != nil {
+		return err
+	}
+	return c.DrainTCP(ctx)
+}
+
+func payload(seed byte) []byte {
+	b := make([]byte, size)
+	for i := range b {
+		b[i] = byte(i*37+i/256) ^ seed
+	}
+	return b
+}
+
+func exchange(ctx context.Context, conn net.Conn, client bool) error {
+	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	send := func(seed byte) error {
+		if _, err := io.Copy(conn, bytes.NewReader(payload(seed))); err != nil {
+			return err
+		}
+		return conn.(interface{ CloseWrite() error }).CloseWrite()
+	}
+	check := func(seed byte) error {
+		got, err := io.ReadAll(io.LimitReader(conn, size+1))
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(got, payload(seed)) {
+			return errors.New("wrong stream contents")
+		}
+		return nil
+	}
+	if client {
+		if err := send(53); err != nil {
+			return err
+		}
+		return check(167)
+	}
+	if err := check(53); err != nil {
+		return err
+	}
+	return send(167)
+}
