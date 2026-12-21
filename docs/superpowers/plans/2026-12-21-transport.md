@@ -2,150 +2,84 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Deliver an embeddable client and server interoperable with classic Go Tailcat TCP.
+**Goal:** Deliver an embedded classic Tailcat TCP library without application services.
 
-**Architecture:** A Tokio task owns peer state, relay and direct paths. The library exposes bounded authenticated streams and live admission control.
+**Architecture:** Prove compatibility first. Extract the existing Rust transport intact before changing its behavior or API. A Tokio task owns peer state, relay and direct paths.
 
-**Tech Stack:** Rust, Tokio, BoringTun, smoltcp, rustls. Python and Go only for test orchestration and reference peers.
+**Tech Stack:** Rust, Tokio, BoringTun, smoltcp, rustls. Go only for reference peers and test orchestration.
 
-**Spec:** [Transport design](../specs/2026-12-21-transport-design.md)
+**Spec:** [Transport design](../specs/2026-12-21-transport-design.md) · [Shared workflow and commands](../../../AGENTS.md)
 
 ## Global Constraints
 
-- Rust 2024, minimum Rust 1.91; macOS, Linux and Windows. BSD-3-Clause with provenance.
-- Classic Go v0.8.0 at the exact spec revision. No patched peers, public relay CI traffic, custom crypto, Go runtime dependency or app services.
-- Execute in order, one reviewed PR per task. Add module declarations to src/lib.rs and needed dependencies to Cargo.toml and Cargo.lock with each slice. Result<T> means std::result::Result<T, Error> from task 2. Run the existing interop matrix on every transport PR as cases become available.
+Rust 2024, minimum Rust 1.91; macOS, Linux and Windows. BSD-3-Clause with provenance. Pin unmodified Go v0.8.0 and Rust b24e19b to the full design revisions. No public relay CI traffic or custom cryptography. Each heading names the GitHub issue; follow document order. Include module registrations and lockfile updates in the owning task. Public Result<T> uses the crate's typed Error.
 
 ## Review Focus
 
-- Hybrid without a PSK must not silently downgrade (2).
-- Unapproved relay destinations cause no outbound activity (3).
-- A half-closed caller can still read the entire response (4–5).
-- Revocation wins against pending admission without affecting another peer (7).
-- A wake or restart cannot silently replay application writes (8).
+- Unsupported hybrid addresses never downgrade (#3, #5).
+- Unapproved embedded destinations cause no outbound activity (#5).
+- Half-close preserves the response (#12, #4).
+- Revocation wins against pending admission (#8).
+- Wake never replays application writes (#9).
 
 ---
 
-## File structure
+### #2 Establish crate, provenance and CI
 
-Identity and address own wire data; region, DERP and discovery own paths. Runtime coordinates stack, stream and admission. Client, server and listener expose the public API. Tests live under tests/ or beside private state machines; interop/ is excluded from distribution.
+- [ ] Create Cargo.toml, Cargo.lock, src/lib.rs, LICENSE, THIRD_PARTY_NOTICES.md, CONTRIBUTING.md, .github/workflows/ci.yml and interop/go/go.mod. Set Go 1.27.4 for the reference module. Keep interop outside the published crate.
+- [ ] Check `cargo metadata --locked --no-deps --format-version 1` for one library and no binary; verify the Go pin with `go list -m github.com/tailscale/tailcat` inside interop/go. Run native CI on all three platforms plus `cargo +1.91.0 check --locked --lib` on Linux.
 
-### Task 1: Establish crate, provenance and CI
+### #12 Prove reference interoperability before extraction
 
-**Files:** `Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `CONTRIBUTING.md`, `.github/workflows/ci.yml`, `interop/go/go.mod`
+- [ ] In interop/go/tcp_test.go use RunDERPAndSTUN, context-bound subprocesses and a test-only interop/peer/Cargo.toml + src/main.rs adapter for the pinned Rust reference. Use its own compiler if needed. No production transport code. Keep relay-only tests deterministic by isolating direct UDP between peers while leaving local relay access intact.
+- [ ] TestBaseline requires Go→Rust, Rust→Go, Go→Go and Rust→Rust classic transfers, exact 2 MiB each way and a response after request EOF. Record actual relay traffic, direct-path observations, revisions, idle cost and memory. Stop for review on a failed required pairing; never patch either reference or silently skip a case.
 
-**Interface:** Library tailcat_rust only; pin Go v0.8.0 in a separate test module.
+### #3 Capture identity and classic address fixtures
 
-- [ ] Define acceptance case `transport_01`: Check Cargo metadata for one library and no binary; verify the Go module version.
-- [ ] Run `cargo check --locked --lib && cargo metadata --locked --no-deps --format-version 1` before the change; record the missing behavior or absent artifact.
-- [ ] Set edition, compiler floor, notices and contribution rules. Run locked native checks on three platforms and minimum compiler check on Linux.
-- [ ] Run `cargo check --locked --lib && cargo metadata --locked --no-deps --format-version 1` again. Require exit 0 and evidence for each acceptance case, not just a successful build.
-- [ ] Commit this slice and request independent review with the verification results.
+- [ ] In interop/go/address_test.go and interop/fixtures/ capture synthetic Go and Rust cases before production extraction. Include embedded and region-ID addresses, separate discovery keys, persistent identities, 32-byte PSKs, opt-in PSK-free addresses and hybrid with and without PSK.
+- [ ] TestAddressFixtures compares cross-decoded classic fields, not CBOR order. Record expected rejection for unsupported forms separately from observed reference behavior. Use no real credentials.
 
-### Task 2: Port identities and classic addresses
+### #4 Extract the native transport without redesign
 
-**Files:** `src/identity.rs`, `src/address.rs`, `src/error.rs`, `tests/address.rs`, `interop/go/address_test.go`
+- [ ] Preserve src/protocol.rs, src/derp.rs, src/runtime.rs and TCP listener plumbing in src/runtime/datagram.rs. Limit edits to mechanical dependency cuts, test separation, attribution and compilation. Exclude SSH, CLI, web and application datagram services. Keep the candidate unpublished.
+- [ ] Point the test adapter at the candidate and repeat TestBaseline unchanged. Compare pairing outcomes, bytes and EOF with #12. Require no regressions before changing semantics. Review the extraction diff against the Rust pin.
 
-**Interface:** Identity::generate() -> Identity; Identity::public_key(&self) -> PeerKey; Address::parse(&str) -> Result<Address>; Address::encode(&self) -> String.
+### #5 Enforce identity, relay and TCP contracts
 
-- [ ] Define acceptance case `transport_02`: Cross-decode Go and Rust fixtures for embedded and ID regions; reject malformed keys, missing discovery key and hybrid with or without PSK. Assert Debug never contains secrets.
-- [ ] Run `cargo test --locked --test address && (cd interop/go && go test ./...)` before the change; record the missing behavior or absent artifact.
-- [ ] Adapt protocol.rs with explicit secret import/export for persistent identities, typed errors and opt-in PSK-free parsing. Compare decoded fields, not CBOR order.
-- [ ] Run `cargo test --locked --test address && (cd interop/go && go test ./...)` again. Require exit 0 and evidence for each acceptance case, not just a successful build.
-- [ ] Commit this slice and request independent review with the verification results.
+- [ ] In src/protocol.rs, src/derp.rs, src/runtime.rs and src/error.rs expose Identity::generate(), Identity::public_key(&self) -> PeerKey, Address::parse(&str) -> Result<Address> and Address::encode(&self) -> String. Add explicit secret import/export, PSK-free opt-in and embedded-destination approval before resolution. Support configured maps and bounded relay reconnect.
+- [ ] `cargo test --locked --test address` in tests/address.rs checks #3 fixtures, restart stability, malformed or missing keys, no hybrid downgrade, and redacted errors/Debug. In interop/go/relay_test.go TestRelay verifies no DNS or dial before approval, invalid TLS refusal, relay restart, map selection and no data with a wrong PSK even after successful discovery.
 
-### Task 3: Establish DERP bootstrap and reconnect
+### #6 Expose authenticated client, server and listener APIs
 
-**Files:** `src/derp.rs`, `src/region.rs`, `interop/go/relay_test.go`, `tests/support/mod.rs`
+- [ ] Refactor src/lib.rs and src/runtime.rs into focused client, server, listener and stream modules. Async Client::connect(ClientConfig) → Client, Client::dial(u16) → Stream, Server::start(ServerConfig) → Server, Server::listen(u16) → Listener and Listener::accept() → Stream return Result. Server::address() returns Address. Stream implements Tokio AsyncRead + AsyncWrite and peer_key() → PeerKey.
+- [ ] In tests/tcp.rs (`cargo test --locked --test tcp`) check deny-by-default versus explicit allow-any, identity, simultaneous streams, cancellation, full queues, listener drop, surviving accepted streams and port reuse. Switch the adapter to public APIs and repeat the matrix.
 
-**Interface:** Address + Identity → async Relay::connect(&Identity, &Region) -> Result<Relay>.
+### #7 Verify direct UDP upgrade and relay fallback
 
-- [ ] Define acceptance case `transport_03`: Local TLS relay delivers binary packets after relay restart; invalid certificates fail; map and embedded regions work without public calls. Unapproved embedded destinations trigger neither DNS nor dialing.
-- [ ] Run `cargo test --locked --lib derp && (cd interop/go && go test ./...)` before the change; record the missing behavior or absent artifact.
-- [ ] Extract DERP framing, map selection, custom map URL, bounded queues and capped backoff. Use Go RunDERPAndSTUN on loopback. Keep fixture certificates out of production trust.
-- [ ] Run `cargo test --locked --lib derp && (cd interop/go && go test ./...)` again. Require exit 0 and evidence for each acceptance case, not just a successful build.
-- [ ] Commit this slice and request independent review with the verification results.
+- [ ] In src/runtime.rs and src/discovery.rs expose path(PeerKey) → Option<Path> on both endpoints. Confirm direct candidates by authenticated probes and expire stale ones. Keep DERP connected.
+- [ ] TestPath in interop/go/path_test.go verifies payloads and path observations in both mixed directions on IPv4 and IPv6. Disable direct UDP, prove relayed payload delivery, restore UDP and prove direct recovery. A status flag alone is insufficient.
 
-### Task 4: Carry TCP over WireGuard and DERP
+### #8 Authorize and revoke individual peers locally
 
-**Files:** `src/runtime.rs`, `src/stream.rs`, `src/stack.rs`, `src/runtime/tests.rs`
+- [ ] Implement async Server::allow(PeerKey) and Server::revoke(PeerKey) returning Result<()> in src/server.rs and src/runtime.rs. Serialize with admission. Track explicit denials in allow-any mode.
+- [ ] `cargo test --locked --test admission` in tests/admission.rs races revoke with pending dials, queued accepts and buffered active streams. After return, local reads/writes fail, undelivered local bytes are discarded and reconnect fails until allowed again. A second peer continues. Do not require immediate remote notification.
 
-**Interface:** Relay → Stream: AsyncRead + AsyncWrite; Stream::peer_key(&self) -> PeerKey.
+### #9 Recover endpoints and close deterministically
 
-- [ ] Define acceptance case `transport_04`: Two local endpoints exchange exact 2 MiB in both directions, including a response after request EOF. Wrong PSK cannot carry data even if discovery succeeds.
-- [ ] Run `cargo test --locked --lib runtime` before the change; record the missing behavior or absent artifact.
-- [ ] Adapt BoringTun and smoltcp actor with bounded per-stream queues; support discovery and relay-only delivery. Propagate FIN independently.
-- [ ] Run `cargo test --locked --lib runtime` again. Require exit 0 and evidence for each acceptance case, not just a successful build.
-- [ ] Commit this slice and request independent review with the verification results.
+- [ ] In src/client.rs, src/server.rs and src/runtime.rs implement async network_changed(&self) and close(self) returning Result<()>. Refresh interfaces, rebind, clear stale paths, retry with bounded backoff, cancel on drop and join on close.
+- [ ] `cargo test --locked --test recovery` in tests/recovery.rs simulates wake, address change and same-key restart. Existing streams resume or error by the configured deadline, fresh dials succeed, no write replays. Close during backoff releases sockets within the design budget.
 
-### Task 5: Expose client and server and prove mixed interoperability
+### #13 Support proxy and WebSocket relay fallback
 
-**Files:** `src/client.rs`, `src/server.rs`, `src/listener.rs`, `src/lib.rs`, `tests/tcp.rs`, `interop/go/tcp_test.go`, `interop/run.py`, `.github/workflows/ci.yml`
+- [ ] In src/derp.rs support configured proxies and retry through WebSocket on refused DERP HTTP upgrade. Retain relay destination approval and TLS validation on both paths.
+- [ ] TestProxy in interop/go/proxy_test.go uses a local proxy that refuses ordinary upgrades. Require exact payload via WebSocket, no bypass of a required proxy, invalid certificate rejection and bounded cancellation. Keep ordinary relay tests green.
 
-**Interface:** Client::connect(ClientConfig) -> Result<Client>; Client::dial(&self, u16) -> Result<Stream>; Server::start(ServerConfig) -> Result<Server>; Server::listen(&self, u16) -> Result<Listener>; Listener::accept(&mut self) -> Result<Stream> (all async). Server::address(&self) -> Address.
+### #10 Bound memory and idle work
 
-- [ ] Define acceptance case `transport_05`: Test concurrent streams, authenticated peer keys, cancellation, full queues, listener drop and port reuse. Require Go→Rust, Rust→Go, Go→Go and Rust→Rust forced-relay transfers with half-close.
-- [ ] Run `cargo test --locked --test tcp && python3 interop/run.py --relay` before the change; record the missing behavior or absent artifact.
-- [ ] Expose deny-by-default static admission and explicit allow-any. Build test-only peers using public APIs; enforce deadlines, named results, cleanup and CI on relevant PRs.
-- [ ] Run `cargo test --locked --test tcp && python3 interop/run.py --relay` again. Require exit 0 and evidence for each acceptance case, not just a successful build.
-- [ ] Commit this slice and request independent review with the verification results.
+- [ ] In src/runtime.rs and src/stream.rs replace fixed idle polling with readiness and protocol timers. Reuse packet storage. In tests/limits.rs test 31, 32 and 33 combined pending/active streams: refuse excess before allocation and keep another peer progressing despite a stalled reader.
+- [ ] Run `cargo test --locked --test limits` and `cargo bench --locked --bench transport` (benches/transport.rs, stable harness-free target). Compare #12 and candidate on the same dedicated host and workload. Record CPU, timer wakes, payload buffers, peak resident memory and shutdown latency. Require every design budget and exact byte delivery.
 
-### Task 6: Upgrade to direct UDP and fall back
+### #11 Document, validate and prepare first release
 
-**Files:** `src/discovery.rs`, `src/runtime.rs`, `tests/path.rs`, `interop/run.py`
-
-**Interface:** Endpoint status: path(&self, PeerKey) -> Option<Path> with Direct or Relay.
-
-- [ ] Define acceptance case `transport_06`: Prove payload delivery over direct UDP in both mixed directions, then disable UDP and verify relay delivery and subsequent direct recovery.
-- [ ] Run `cargo test --locked --test path && python3 interop/run.py --direct --fallback` before the change; record the missing behavior or absent artifact.
-- [ ] Adapt STUN and discovery probes. Promote only confirmed paths; expire stale candidates. Exercise IPv4 and IPv6 and keep DERP available.
-- [ ] Run `cargo test --locked --test path && python3 interop/run.py --direct --fallback` again. Require exit 0 and evidence for each acceptance case, not just a successful build.
-- [ ] Commit this slice and request independent review with the verification results.
-
-### Task 7: Authorize and revoke individual peers
-
-**Files:** `src/admission.rs`, `src/server.rs`, `src/runtime.rs`, `tests/admission.rs`
-
-**Interface:** Async Server::allow(&self, PeerKey) -> Result<()> and Server::revoke(&self, PeerKey) -> Result<()>.
-
-- [ ] Define acceptance case `transport_07`: Empty policy refuses all; allow two clients, revoke one during a pending dial and an active stream. Assert rejection on reconnect, including in allow-any mode, and uninterrupted traffic for the other.
-- [ ] Run `cargo test --locked --test admission && python3 interop/run.py --relay` before the change; record the missing behavior or absent artifact.
-- [ ] Serialize policy changes with admission. Retain explicit denials in allow-any mode. Remove queued accepts and terminate peer streams before acknowledging revoke.
-- [ ] Run `cargo test --locked --test admission && python3 interop/run.py --relay` again. Require exit 0 and evidence for each acceptance case, not just a successful build.
-- [ ] Commit this slice and request independent review with the verification results.
-
-### Task 8: Recover from network changes and close deterministically
-
-**Files:** `src/runtime.rs`, `src/derp.rs`, `src/client.rs`, `src/server.rs`, `tests/recovery.rs`
-
-**Interface:** Both endpoints: async network_changed(&self) -> Result<()> and async close(self) -> Result<()>.
-
-- [ ] Define acceptance case `transport_08`: Simulate wake, address change, same-key restart and HTTP upgrade refusal behind a proxy. Verify recovery, no application replay, cancellation during backoff and immediate resource reuse after close. Existing streams resume or error by the configured deadline; fresh dials succeed.
-- [ ] Run `cargo test --locked --test recovery && python3 interop/run.py --relay --direct --fallback` before the change; record the missing behavior or absent artifact.
-- [ ] Rebind sockets, refresh interfaces, clear stale paths, retry via WebSocket through configured proxies. Join tasks on close and cancel on drop.
-- [ ] Run `cargo test --locked --test recovery && python3 interop/run.py --relay --direct --fallback` again. Require exit 0 and evidence for each acceptance case, not just a successful build.
-- [ ] Commit this slice and request independent review with the verification results.
-
-### Task 9: Bound memory and idle work
-
-**Files:** `src/runtime.rs`, `src/stream.rs`, `tests/limits.rs`, `benches/transport.rs`
-
-**Interface:** Retain public API; count pending and active streams against the same budget.
-
-- [ ] Define acceptance case `transport_09`: With a stalled reader and saturated budget, verify bounded allocation, refusal of excess streams and progress for another established peer. Record baseline idle ticks and peak buffers.
-- [ ] Run `cargo test --locked --test limits && cargo bench --locked --bench transport` before the change; record the missing behavior or absent artifact.
-- [ ] Replace fixed polling with readiness and timers; reuse packet storage. Compare same workload before and after; require fewer idle wakeups and no increase in peak buffers or lost bytes.
-- [ ] Run `cargo test --locked --test limits && cargo bench --locked --bench transport` again. Require exit 0 and evidence for each acceptance case, not just a successful build.
-- [ ] Commit this slice and request independent review with the verification results.
-
-### Task 10: Document, validate and prepare first release
-
-**Files:** `README.md`, `examples/client.rs`, `examples/server.rs`, `CHANGELOG.md`, `THIRD_PARTY_NOTICES.md`, `Cargo.toml`
-
-**Interface:** Use only public Client, Server, Listener and Stream APIs.
-
-- [ ] Define acceptance case `transport_10`: Compile examples and run them on separate networks. Record platform, direct or relayed path, exact payload and clean exit. Verify packaged files and no runtime Go dependency.
-- [ ] Run `cargo test --locked --doc && cargo build --locked --examples && python3 interop/run.py --relay --direct --fallback && cargo publish --dry-run --locked` before the change; record the missing behavior or absent artifact.
-- [ ] Document scope, key handling, revocation limits, unsupported modes, relay terms and measured results. Review licenses and stage a dry run only.
-- [ ] Run `cargo test --locked --doc && cargo build --locked --examples && python3 interop/run.py --relay --direct --fallback && cargo publish --dry-run --locked` again. Require exit 0 and evidence for each acceptance case, not just a successful build.
-- [ ] Commit this slice and request independent review with the verification results.
+- [ ] Update README.md, CHANGELOG.md, THIRD_PARTY_NOTICES.md, Cargo.toml and examples/{client,server}.rs. Run `cargo test --locked --doc` and `cargo build --locked --examples`. Exercise examples across real networks; record path, bytes, clean exit and platform results. Document unsupported modes, relay dependence, key handling and local-only revocation guarantees.
+- [ ] In .github/workflows/ci.yml use a fresh clean checkout of the committed candidate after native and mixed tests pass. Inspect `cargo package --list --locked` for required notices and absence of interop tooling. Require `cargo publish --dry-run --locked` without dirty-tree overrides. No upload or publication credentials.
