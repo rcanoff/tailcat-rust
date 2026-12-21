@@ -37,9 +37,27 @@ async fn exercise(admission: Admission) {
     sender.write_all(b"ab").await.unwrap();
     assert_eq!(buffered.read_u8().await.unwrap(), b'a');
     let _idle = a.dial(1234).await.unwrap();
-    let mut blocked = listener.accept().await.unwrap();
-    let mut waiting = std::pin::pin!(blocked.read_u8());
-    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let blocked = listener.accept().await.unwrap();
+    let (mut read, mut write) = tokio::io::split(blocked);
+    let (read_started, read_pending) = tokio::sync::oneshot::channel();
+    let reading = tokio::spawn(async move {
+        let mut waiting = std::pin::pin!(read.read_u8());
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        read_started.send(()).unwrap();
+        waiting.await.unwrap_err().kind()
+    });
+    let (write_started, write_pending) = tokio::sync::oneshot::channel();
+    let writing = tokio::spawn(async move {
+        // The remote reader is idle. More than the combined windows on both
+        // endpoints cannot be accepted, even if the actor drains a pipe.
+        let bytes = vec![42; 1024 * 1024];
+        let mut waiting = std::pin::pin!(write.write_all(&bytes));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        write_started.send(()).unwrap();
+        waiting.await.unwrap_err().kind()
+    });
+    read_pending.await.unwrap();
+    write_pending.await.unwrap();
     let mut survivor = b.dial(1234).await.unwrap();
     let mut established = listener.accept().await.unwrap();
     assert_eq!(established.peer_key(), bob.public_key());
@@ -53,10 +71,13 @@ async fn exercise(admission: Admission) {
         server.revoke(key).await.unwrap();
     }
     assert_eq!(server.path(key), None);
-    assert_eq!(
-        waiting.await.unwrap_err().kind(),
-        ErrorKind::PermissionDenied
-    );
+    for task in [reading, writing] {
+        let kind = timeout(Duration::from_secs(1), task)
+            .await
+            .expect("blocked I/O not woken")
+            .unwrap();
+        assert_eq!(kind, ErrorKind::PermissionDenied);
+    }
     assert_eq!(
         buffered.read_u8().await.unwrap_err().kind(),
         ErrorKind::PermissionDenied

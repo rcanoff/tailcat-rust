@@ -30,8 +30,24 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+/// One grant per authenticated peer generation. Queued packets keep their
+/// original grant even if the same identity is admitted again.
+#[derive(Default)]
+pub(crate) struct RelayPermit {
+    revoked: tokio_util::sync::CancellationToken,
+    writing: tokio::sync::Mutex<()>,
+}
+impl RelayPermit {
+    pub(crate) async fn invalidate(&self) {
+        self.revoked.cancel();
+        // Do not acknowledge revocation while a write is still being polled.
+        let _idle = self.writing.lock().await;
+    }
+}
+type Outbound = ([u8; 32], Vec<u8>, Arc<RelayPermit>);
+
 pub struct DerpConnection {
-    pub outgoing: mpsc::Sender<Packet>,
+    pub outgoing: mpsc::Sender<Outbound>,
     pub incoming: mpsc::Receiver<Packet>,
     task: JoinHandle<()>,
 }
@@ -348,7 +364,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn relay_session(
     stream: RelayStream,
-    outgoing: &mut mpsc::Receiver<Packet>,
+    outgoing: &mut mpsc::Receiver<Outbound>,
     incoming: &mpsc::Sender<Packet>,
     recovering: &mut Option<tokio::time::Instant>,
 ) -> Result<()> {
@@ -371,7 +387,7 @@ async fn relay_session(
 
 async fn relay_frames(
     stream: RelayStream,
-    outgoing: &mut mpsc::Receiver<Packet>,
+    outgoing: &mut mpsc::Receiver<Outbound>,
     incoming: &mpsc::Sender<Packet>,
     recovering: &mut Option<tokio::time::Instant>,
     healthy: &tokio::sync::Notify,
@@ -399,10 +415,18 @@ async fn relay_frames(
     loop {
         tokio::select! {
             packet = outgoing.recv() => {
-                let Some((destination, packet)) = packet else { return Ok(()); };
+                let Some((destination,packet,permit))=packet else{return Ok(());};
+                let _writing=permit.writing.lock().await;
+                if permit.revoked.is_cancelled(){continue;}
                 if packet.len() > MAX_PACKET { tracing::warn!(length = packet.len(), "discarding oversized DERP packet"); continue; }
                 let mut body = destination.to_vec(); body.extend(packet);
-                write_frame(&mut writer, 4, &body).await?;
+                // Cancelling mid-frame must also drop this transport. Continuing
+                // it could corrupt framing for unrelated peers.
+                tokio::select! {
+                    biased;
+                    _=permit.revoked.cancelled()=>bail!("relay write cancelled"),
+                    result=write_frame(&mut writer,4,&body)=>result?,
+                }
             }
             frame = frames_rx.recv() => {
                 let (kind, body) = frame.ok_or_else(|| anyhow!("DERP reader stopped"))??;
@@ -443,7 +467,7 @@ async fn relay_loop(
     key: Identity,
     region: Region,
     is_server: bool,
-    mut outgoing: mpsc::Receiver<Packet>,
+    mut outgoing: mpsc::Receiver<Outbound>,
     incoming: mpsc::Sender<Packet>,
 ) {
     use tokio::time::Instant;
@@ -500,6 +524,54 @@ pub(crate) use local::start_local_relay;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn revoked_packets_do_not_survive_a_stalled_relay_or_reauthorization() {
+        timeout(Duration::from_secs(2), async {
+            let (send, mut outgoing) = mpsc::channel(4);
+            let (incoming, _recv) = mpsc::channel(1);
+            let peer = [7; 32];
+            let prior = Arc::new(RelayPermit::default());
+            send.try_send((peer, vec![1; 1024], prior.clone())).unwrap();
+            send.try_send((peer, b"queued".to_vec(), prior.clone()))
+                .unwrap();
+            let (stream, mut stalled) = tokio::io::duplex(8);
+            let mut deadline = None;
+            let (result, ()) = tokio::join!(
+                relay_session(
+                    BufReader::new(Box::new(stream)),
+                    &mut outgoing,
+                    &incoming,
+                    &mut deadline
+                ),
+                async {
+                    stalled.read_exact(&mut [0]).await.unwrap();
+                    prior.invalidate().await;
+                }
+            );
+            assert!(
+                result.is_err(),
+                "a partially written frame requires a fresh session"
+            );
+            send.try_send((peer, b"new".to_vec(), Arc::default()))
+                .unwrap();
+            drop(send);
+            let (stream, mut recovered) = tokio::io::duplex(2048);
+            relay_session(
+                BufReader::new(Box::new(stream)),
+                &mut outgoing,
+                &incoming,
+                &mut deadline,
+            )
+            .await
+            .unwrap();
+            let (kind, frame) = read_frame(&mut recovered).await.unwrap();
+            assert_eq!(kind, 4);
+            assert_eq!(&frame[32..], b"new");
+        })
+        .await
+        .expect("revocation must not wait for a stalled writer");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn authenticated_but_silent_sessions_share_one_recovery_deadline() {
@@ -638,7 +710,7 @@ mod tests {
         let mut second = connect(&b, &region, true).await.unwrap();
         first
             .outgoing
-            .send((b.public(), b"hello".to_vec()))
+            .send((b.public(), b"hello".to_vec(), Arc::default()))
             .await
             .unwrap();
         assert_eq!(
@@ -650,7 +722,7 @@ mod tests {
         );
         second
             .outgoing
-            .send((a.public(), b"world".to_vec()))
+            .send((a.public(), b"world".to_vec(), Arc::default()))
             .await
             .unwrap();
         assert_eq!(

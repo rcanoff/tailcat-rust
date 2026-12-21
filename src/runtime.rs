@@ -178,6 +178,7 @@ struct Link {
 struct Peer {
     key: [u8; 32],
     disco_key: [u8; 32],
+    grant: Arc<derp::RelayPermit>,
     tunnel: Tunn,
     candidates: Candidates,
 }
@@ -327,6 +328,7 @@ impl Actor {
             Peer {
                 key,
                 disco_key,
+                grant: Arc::default(),
                 tunnel,
                 candidates: Candidates::default(),
             },
@@ -356,8 +358,8 @@ impl Actor {
             self.tick().await;
         }
     }
-    fn revoke(&mut self, peer: PeerKey) {
-        self.peers.remove(&peer.0);
+    async fn revoke(&mut self, peer: PeerKey) {
+        let retired = self.peers.remove(&peer.0);
         self.paths.remove(peer);
         self.probes.retain(|_, (id, _, _)| *id != peer.0);
         // Invalidate application handles first, even if TCP has already retired.
@@ -380,6 +382,9 @@ impl Actor {
                 true
             }
         });
+        if let Some(retired) = retired {
+            retired.grant.invalidate().await;
+        }
     }
     async fn command(&mut self, command: Command) {
         match command {
@@ -389,7 +394,7 @@ impl Actor {
                     .expect("server-only command")
                     .set(peer, allow);
                 if !allow {
-                    self.revoke(peer);
+                    self.revoke(peer).await;
                 }
                 let _ = done.send(());
             }
@@ -520,7 +525,7 @@ impl Actor {
             }
         } else {
             let data = protocol::encode_meow_ping(&self.key.public(), &self.key.discovery_key());
-            let _ = self.relay.outgoing.try_send((key, data));
+            self.send_relay(key, data);
         }
     }
     async fn incoming(&mut self, key: [u8; 32], data: Vec<u8>, source: Option<SocketAddr>) {
@@ -535,10 +540,7 @@ impl Actor {
                 {
                     self.add_peer(key, disco);
                     if self.peers.contains_key(&key) {
-                        let _ = self
-                            .relay
-                            .outgoing
-                            .try_send((key, protocol::encode_meowed()));
+                        self.send_relay(key, protocol::encode_meowed());
                         self.advertise().await;
                     }
                 }
@@ -682,7 +684,11 @@ impl Actor {
         }
         // DERP is best effort. Never block the actor on a congested relay queue;
         // TCP/WireGuard retransmit dropped packets.
-        let _ = self.relay.outgoing.try_send((key, packet));
+        self.send_relay(key, packet);
+    }
+    fn send_relay(&self, key: [u8; 32], packet: Vec<u8>) {
+        let grant = self.peers[&key].grant.clone();
+        let _ = self.relay.outgoing.try_send((key, packet, grant));
     }
     fn poll_tcp(&mut self, now: SmolInstant) {
         // smoltcp emits the final handshake ACK on egress. Commit delivery
@@ -901,7 +907,7 @@ impl Actor {
         for key in keys {
             let peer = &self.peers[&key];
             if let Ok(packet) = seal_disco(&self.key, &peer.disco_key, &payload) {
-                let _ = self.relay.outgoing.try_send((key, packet));
+                self.send_relay(key, packet);
             }
             let candidates = peer.candidates.addresses().collect::<Vec<_>>();
             for endpoint in candidates {
@@ -950,7 +956,7 @@ impl Actor {
                     if let Some(src) = source {
                         self.network.send(&frame, src);
                     } else {
-                        let _ = self.relay.outgoing.try_send((key, frame));
+                        self.send_relay(key, frame);
                     }
                 }
                 // Responding to a ping is not enough to trust its source. Probe it
@@ -1399,7 +1405,9 @@ mod tests {
         actor.add_peer(peer.public(), peer.discovery_key());
         actor.server = Some(peer.public());
         let (outgoing, _receiver) = mpsc::channel(1);
-        outgoing.try_send((peer.public(), vec![])).unwrap();
+        outgoing
+            .try_send((peer.public(), vec![], Arc::default()))
+            .unwrap();
         actor.relay.outgoing = outgoing;
         let (result, _received) = oneshot::channel();
         let mut ping = PendingPing {
