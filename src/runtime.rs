@@ -42,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 const TUNNEL_TICK: Duration = Duration::from_millis(250);
 const IDLE_PROBE: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(25);
 const MAX_PEERS: usize = 1024;
+const REGISTRATION_TTL: Duration = Duration::from_secs(180);
 const ACCEPT_BACKLOG: usize = 16;
 const TCP_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(60);
 // Match smoltcp's TIME-WAIT. Fall back to the full socket when the cache is full.
@@ -216,6 +217,7 @@ struct Peer {
     grant: Arc<derp::RelayPermit>,
     tunnel: Tunn,
     candidates: Candidates,
+    last_seen: tokio::time::Instant,
 }
 struct PendingPing {
     started: Instant,
@@ -348,7 +350,9 @@ impl Actor {
             recovery_timeout: Duration::from_secs(60),
         };
         if let Some(info) = server {
-            actor.add_peer(info.server_public, info.server_disco_public.unwrap());
+            actor
+                .add_peer(info.server_public, info.server_disco_public.unwrap())
+                .await;
         }
         Ok((
             actor,
@@ -360,15 +364,41 @@ impl Actor {
             },
         ))
     }
-    fn add_peer(&mut self, key: [u8; 32], disco_key: [u8; 32]) {
-        if self.peers.contains_key(&key)
-            || self.peers.len() >= MAX_PEERS
-            || key == [0; 32]
+    async fn add_peer(&mut self, key: [u8; 32], disco_key: [u8; 32]) {
+        let now = tokio::time::Instant::now();
+        if let Some(peer) = self.peers.get_mut(&key) {
+            peer.last_seen = now;
+            return;
+        }
+        if key == [0; 32]
             || disco_key == [0; 32]
             || key == disco_key
             || self.peers.keys().any(|other| other[..10] == key[..10])
         {
             return;
+        }
+        if self.peers.len() == MAX_PEERS {
+            // Only registration pressure can displace an idle identity. Keep
+            // both TCP links and application handles that outlive their link.
+            let oldest = self
+                .peers
+                .values()
+                .filter(|peer| {
+                    let id = PeerKey(peer.key);
+                    now.duration_since(peer.last_seen) >= REGISTRATION_TTL
+                        && !self.links.iter().any(|link| link.peer == id)
+                        && !self
+                            .streams
+                            .iter()
+                            .any(|stream| stream.peer == id && stream.live())
+                        && peer
+                            .tunnel
+                            .time_since_last_handshake()
+                            .is_none_or(|age| age >= REGISTRATION_TTL)
+                })
+                .min_by_key(|peer| peer.last_seen);
+            let Some(peer) = oldest else { return };
+            self.retire_peer(PeerKey(peer.key)).await;
         }
         let index = (self.peers.len() + 1) as u32;
         let tunnel = fresh_tunnel(&self.key, key, self.preshared_key, index);
@@ -381,6 +411,7 @@ impl Actor {
                 grant: Arc::default(),
                 tunnel,
                 candidates: Candidates::default(),
+                last_seen: now,
             },
         );
     }
@@ -479,7 +510,8 @@ impl Actor {
             self.tick().await;
         }
     }
-    async fn revoke(&mut self, peer: PeerKey) {
+    // Authorization is independent of the lifetime of a peer registration.
+    async fn retire_peer(&mut self, peer: PeerKey) {
         let retired = self.peers.remove(&peer.0);
         self.paths.remove(peer);
         self.probes.retain(|_, (id, _, _)| *id != peer.0);
@@ -643,7 +675,7 @@ impl Actor {
                     .expect("server-only command")
                     .set(peer, allow);
                 if !allow {
-                    self.revoke(peer).await;
+                    self.retire_peer(peer).await;
                 }
                 let _ = done.send(());
             }
@@ -799,10 +831,13 @@ impl Actor {
                     && sender == key
                     && policy.permits(PeerKey(key))
                 {
-                    self.add_peer(key, disco);
+                    self.add_peer(key, disco).await;
                     if self.peers.contains_key(&key) {
                         self.send_relay(key, protocol::encode_meowed());
-                        self.advertise().await;
+                        if self.network.mode != UdpMode::Disabled {
+                            let payload = protocol::encode_call_me_maybe(&self.network.endpoints());
+                            self.advertise_to(key, &payload).await;
+                        }
                     }
                 }
             } else if Some(key) == self.server && protocol::is_meowed_packet(data) {
@@ -835,17 +870,22 @@ impl Actor {
         let mut buf = std::mem::take(&mut self.scratch);
         let mut packet = data;
         loop {
-            let result = self.peers.get_mut(&key).unwrap().tunnel.decapsulate(
-                source.map(|s| s.ip()),
-                packet,
-                &mut buf,
-            );
+            let peer = self.peers.get_mut(&key).unwrap();
+            let result = peer
+                .tunnel
+                .decapsulate(source.map(|s| s.ip()), packet, &mut buf);
             match result {
                 TunnResult::WriteToNetwork(b) => {
                     self.send_packet(key, &*b);
                 }
                 TunnResult::WriteToTunnelV6(b, _) => {
+                    peer.last_seen = tokio::time::Instant::now();
                     self.receive_ip(PeerKey(key), b);
+                }
+                TunnResult::Done if !packet.is_empty() => {
+                    // A valid keepalive, not the empty call flushing queued data.
+                    peer.last_seen = tokio::time::Instant::now();
+                    break;
                 }
                 TunnResult::Err(e) => {
                     tracing::trace!(?e, "WireGuard packet rejected");
@@ -1398,14 +1438,17 @@ impl Actor {
         let payload = protocol::encode_call_me_maybe(&self.network.endpoints());
         let keys = self.peers.keys().copied().collect::<Vec<_>>();
         for key in keys {
-            let peer = &self.peers[&key];
-            if let Ok(packet) = seal_disco(&self.key, &peer.disco_key, &payload) {
-                self.send_relay(key, packet);
-            }
-            let candidates = peer.candidates.addresses().collect::<Vec<_>>();
-            for endpoint in candidates {
-                self.probe(key, endpoint).await;
-            }
+            self.advertise_to(key, &payload).await;
+        }
+    }
+    async fn advertise_to(&mut self, key: [u8; 32], payload: &[u8]) {
+        let peer = &self.peers[&key];
+        if let Ok(packet) = seal_disco(&self.key, &peer.disco_key, payload) {
+            self.send_relay(key, packet);
+        }
+        let candidates = peer.candidates.addresses().collect::<Vec<_>>();
+        for endpoint in candidates {
+            self.probe(key, endpoint).await;
         }
     }
     async fn probe(&mut self, key: [u8; 32], endpoint: SocketAddr) {
@@ -1469,7 +1512,9 @@ impl Actor {
                 {
                     let endpoint = *endpoint;
                     self.probes.remove(&txid);
-                    self.peers.get_mut(&key).unwrap().candidates.learn(endpoint);
+                    let peer = self.peers.get_mut(&key).unwrap();
+                    peer.last_seen = tokio::time::Instant::now();
+                    peer.candidates.learn(endpoint);
                     self.paths.set(PeerKey(key), Some(endpoint));
                 }
                 if let Some(index) = self.pings.iter().position(|p| p.disco && p.txid == txid) {
@@ -1505,7 +1550,9 @@ impl Actor {
                 for endpoint in needed {
                     self.probe(key, endpoint).await;
                 }
-                self.peers.get_mut(&key).unwrap().candidates = candidates;
+                let peer = self.peers.get_mut(&key).unwrap();
+                peer.last_seen = tokio::time::Instant::now();
+                peer.candidates = candidates;
             }
             _ => {}
         }
@@ -1872,11 +1919,15 @@ mod tests {
         );
     }
 
-    fn encrypted_ack(client: &mut Actor, server: &mut Actor, ack: &[u8]) -> Vec<u8> {
+    async fn encrypted_ack(client: &mut Actor, server: &mut Actor, ack: &[u8]) -> Vec<u8> {
         let server_key = server.key.public();
         let client_key = client.key.public();
-        client.add_peer(server_key, server.key.discovery_key());
-        server.add_peer(client_key, client.key.discovery_key());
+        client
+            .add_peer(server_key, server.key.discovery_key())
+            .await;
+        server
+            .add_peer(client_key, client.key.discovery_key())
+            .await;
         let from = &mut server.peers.get_mut(&client_key).unwrap().tunnel;
         let to = &mut client.peers.get_mut(&server_key).unwrap().tunnel;
         let (mut a, mut b) = ([0; 2048], [0; 2048]);
@@ -1914,7 +1965,7 @@ mod tests {
                 tcp.set_ack_number(tcp.ack_number() + 1000);
                 tcp.fill_checksum(&server.local.into(), &client.local.into());
             }
-            let encrypted = encrypted_ack(&mut client, &mut server, &ack);
+            let encrypted = encrypted_ack(&mut client, &mut server, &ack).await;
             client.incoming(server.key.public(), &encrypted, None).await;
             client.poll_tcp(SmolInstant::from_millis(7));
             if let Some(deadline) = &mut client.links[0].recover_by {
@@ -2023,7 +2074,7 @@ mod tests {
         forward(&mut client, &mut server, 5);
         server.poll_tcp(SmolInstant::from_millis(6));
         let ack = server.device.outgoing.pop_front().unwrap();
-        let delayed = encrypted_ack(&mut client, &mut server, &ack);
+        let delayed = encrypted_ack(&mut client, &mut server, &ack).await;
         client.recovery_timeout = Duration::ZERO;
         client.rebind().await.unwrap();
         client.incoming(server.key.public(), &delayed, None).await;
@@ -2418,7 +2469,7 @@ mod tests {
         .await
         .unwrap();
         let peer = Identity::generate();
-        actor.add_peer(peer.public(), peer.discovery_key());
+        actor.add_peer(peer.public(), peer.discovery_key()).await;
         actor.server = Some(peer.public());
         let (outgoing, mut receiver) = mpsc::channel(1);
         // Keep the original relay session alive while its outbound queue is stalled.
@@ -2541,7 +2592,7 @@ mod tests {
         .await
         .unwrap();
         let peer = Identity::generate();
-        actor.add_peer(peer.public(), peer.discovery_key());
+        actor.add_peer(peer.public(), peer.discovery_key()).await;
         let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let endpoint = sink.local_addr().unwrap();
         let txid = [42; 12];
@@ -2686,6 +2737,74 @@ mod tests {
         })
         .await
         .expect("deferred-read half-close test timed out");
+    }
+
+    #[tokio::test]
+    async fn registration_churn_only_replaces_idle_peers_and_preserves_denials() {
+        let (client, mut server, _listener, _dial) = pending_tcp().await;
+        server.policy = Some(Admission::Any.into());
+        let blocked = Identity::generate();
+        let (done, _result) = oneshot::channel();
+        server
+            .command(Command::Access {
+                peer: blocked.public_key(),
+                allow: false,
+                done,
+            })
+            .await;
+        let active = client.key.public_key();
+        server.add_peer(active.0, client.key.discovery_key()).await;
+        let idle = Identity::generate();
+        server.add_peer(idle.public(), idle.discovery_key()).await;
+        let endpoint = "127.0.0.1:1234".parse().unwrap();
+        server
+            .probes
+            .insert([1; 12], (idle.public(), endpoint, Instant::now()));
+        let renewed = Identity::generate();
+        server
+            .add_peer(renewed.public(), renewed.discovery_key())
+            .await;
+        tokio::time::pause();
+        tokio::time::advance(REGISTRATION_TTL).await;
+        let ping =
+            |peer: &Identity| protocol::encode_meow_ping(&peer.public(), &peer.discovery_key());
+        server
+            .incoming(renewed.public(), &ping(&renewed), None)
+            .await;
+        for _ in 3..MAX_PEERS {
+            let peer = Identity::generate();
+            server.add_peer(peer.public(), peer.discovery_key()).await;
+        }
+        assert_eq!(server.paths.get(idle.public_key()), Some(Path::Relay));
+        server
+            .incoming(blocked.public(), &ping(&blocked), None)
+            .await;
+        assert_eq!(server.paths.get(blocked.public_key()), None);
+        assert_eq!(server.paths.get(idle.public_key()), Some(Path::Relay));
+        let replacement = Identity::generate();
+        server
+            .incoming(replacement.public(), &ping(&replacement), None)
+            .await;
+        assert_eq!(
+            server.paths.get(replacement.public_key()),
+            Some(Path::Relay)
+        );
+        assert_eq!(server.paths.get(idle.public_key()), None);
+        assert!(server.probes.is_empty());
+        // A second new peer cannot displace the pending stream or fresh peers.
+        server.incoming(idle.public(), &ping(&idle), None).await;
+        assert_eq!(server.paths.get(idle.public_key()), None);
+        assert_eq!(server.paths.get(active), Some(Path::Relay));
+        assert_eq!(server.paths.get(renewed.public_key()), Some(Path::Relay));
+        assert_eq!(server.peers.len(), MAX_PEERS);
+        assert_eq!(server.links.len(), 1);
+        assert!(
+            !server
+                .policy
+                .as_ref()
+                .unwrap()
+                .permits(blocked.public_key())
+        );
     }
 
     #[tokio::test]

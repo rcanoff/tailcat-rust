@@ -57,6 +57,7 @@ A TLS DERP connection bootstraps discovery and carries encrypted WireGuard packe
 - Drop a pending dial to cancel it. Dropping a listener releases its port without closing accepted streams. Use `shutdown` on a stream's writer to send EOF and keep reading. `drain_tcp` waits for all local TCP writers and previously queued relay writes within one timeout. It is not a delivery receipt; acknowledge delivery in your protocol. Await endpoint `close()` for termination and socket release. Drop alone signals cancellation.
 - Dropping the whole stream lets queued writes finish, but resets the connection after 60 seconds without outbound progress. Keep the stream open while waiting for a reply.
 - Each endpoint has 32 stream slots. Pending connections, retained stream handles and unread data count toward this limit. Drop finished streams to release their slots. Check `status().await?.available_tcp_slots` for current capacity; `active_tcp_connections` excludes TIME-WAIT. Each listener queues up to 16 accepts.
+- A server tracks up to 1,024 registered identities. At capacity, a new authorized identity may replace the oldest registration inactive for at least three minutes. Open streams and retained handles are protected. Reclamation never changes who is allowed or revoked.
 
 ### TCP buffer size
 

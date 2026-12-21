@@ -11,4 +11,5 @@ First library-only release candidate, tested against Tailcat Go v0.8.0. No crate
 - Bound connections and stream payload buffers. Cancel pending dials by dropping them, report network changes explicitly and await endpoint shutdown.
 - Keep half-closed streams usable for delayed replies, reclaim abandoned streams and report available TCP slots separately from active connections.
 - Apply one deadline to `drain_tcp`, including queueing and local relay writes. Dropping a drain no longer leaves a separate pending request behind.
+- Let late relay reconnections prove liveness before the original timeout, reclaim idle registrations when full, and choose up to three eligible STUN targets per IP family.
 - Include a paired client and server example and distribution notices. There is no Go runtime, CLI, application protocol or background service.

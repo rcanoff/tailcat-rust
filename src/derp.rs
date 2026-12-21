@@ -648,10 +648,16 @@ async fn relay_frames(
         Some((frame, reader))
     });
     tokio::pin!(frames);
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    // Leave room for a round trip even if the relay reconnected near the
+    // deadline. Subsequent heartbeats keep their normal cadence.
+    let interval = Duration::from_secs(15);
+    let now = tokio::time::Instant::now();
+    let first = recovering.map_or(interval, |at| {
+        interval.min(at.saturating_duration_since(now) / 2)
+    });
+    let mut heartbeat = tokio::time::interval_at(now + first, interval);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut pending = None;
-    heartbeat.tick().await;
     loop {
         tokio::select! {
             packet = outgoing.recv() => {
@@ -684,8 +690,7 @@ async fn relay_frames(
                     }
                     0x12 if body.len() == 8 => write_frame(&mut writer, 0x13, &body).await?,
                     0x13 if pending.as_ref().is_some_and(|p: &[u8; 8]| body.as_slice() == p) => {
-                        // Authentication alone isn't recovery. Require a live round trip
-                        // after the first heartbeat interval, not just an open socket.
+                        // Authentication alone isn't recovery. Require a live round trip.
                         pending = None;
                         // Commit before polling a possible buffered restart or EOF.
                         if recovering.take().is_some() { healthy.notify_one(); }
@@ -936,6 +941,33 @@ mod tests {
         })
         .await
         .expect("revocation must not wait for a stalled writer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_relay_can_prove_liveness_before_the_original_deadline() {
+        let (send, mut outgoing) = mpsc::channel(1);
+        let (incoming, _recv) = mpsc::channel(1);
+        let (socket, mut relay) = tokio::io::duplex(128);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut recovering = Some(deadline);
+        let (result, ()) = tokio::join!(
+            relay_session(
+                BufReader::new(Box::new(socket)),
+                &mut outgoing,
+                &incoming,
+                &mut recovering
+            ),
+            async {
+                let (kind, ping) = read_frame(&mut relay).await.unwrap();
+                assert_eq!(kind, 0x12);
+                sleep(Duration::from_millis(200)).await;
+                write_frame(&mut relay, 0x13, &ping).await.unwrap();
+                tokio::time::sleep_until(deadline + Duration::from_secs(1)).await;
+                drop(send);
+            }
+        );
+        result.unwrap();
+        assert!(recovering.is_none());
     }
 
     #[tokio::test(start_paused = true)]

@@ -202,31 +202,37 @@ impl Network {
             return;
         }
         self.requests.clear();
-        for node in region.nodes.iter().take(3) {
-            for v6 in [false, true] {
-                if v6 && self.v6.is_none() {
-                    continue;
-                }
+        for v6 in [false, true] {
+            if v6 && self.v6.is_none() {
+                continue;
+            }
+            let mut remaining = 3;
+            for node in &region.nodes {
                 let Some((host, port)) = node.stun_target(v6) else {
                     continue;
                 };
                 if let Ok(ip) = host.parse::<IpAddr>() {
-                    if ip.is_ipv6() == v6 {
-                        self.request(SocketAddr::new(ip, port));
+                    if ip.is_ipv6() != v6 {
+                        continue;
                     }
-                    continue;
+                    self.request(SocketAddr::new(ip, port));
+                } else {
+                    let host = host.to_owned();
+                    self.lookups.spawn(async move {
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            tokio::net::lookup_host((host, port)),
+                        )
+                        .await
+                        .ok()?
+                        .ok()?
+                        .find(|a| a.is_ipv6() == v6)
+                    });
                 }
-                let host = host.to_owned();
-                self.lookups.spawn(async move {
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
-                        tokio::net::lookup_host((host, port)),
-                    )
-                    .await
-                    .ok()?
-                    .ok()?
-                    .find(|a| a.is_ipv6() == v6)
-                });
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
     }
@@ -346,6 +352,53 @@ fn parse_stun(data: &[u8]) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_eligible_nodes_consume_each_familys_stun_budget() {
+        let mut net = Network::bind(UdpMode::StunOnly).await.unwrap();
+        let v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut region = Region::default();
+        let disabled = crate::Node {
+            host_name: "127.0.0.1".into(),
+            stun_port: -1,
+            ..Default::default()
+        };
+        region
+            .nodes
+            .extend([disabled.clone(), disabled.clone(), disabled]);
+        let v6 = if net.v6.is_some() {
+            Some(UdpSocket::bind("[::1]:0").await.unwrap())
+        } else {
+            None
+        };
+        for socket in [&v4].into_iter().chain(v6.iter()) {
+            let addr = socket.local_addr().unwrap();
+            let node = crate::Node {
+                host_name: addr.ip().to_string(),
+                ipv4: if addr.is_ipv4() { "" } else { "none" }.into(),
+                ipv6: if addr.is_ipv6() { "" } else { "none" }.into(),
+                stun_port: addr.port().into(),
+                ..Default::default()
+            };
+            region.nodes.extend(std::iter::repeat_n(node, 4));
+        }
+        net.resolve(&region);
+        assert!(net.lookups.is_empty());
+        for socket in [&v4].into_iter().chain(v6.iter()) {
+            let addr = socket.local_addr().unwrap();
+            assert_eq!(net.requests.values().filter(|&&a| a == addr).count(), 3);
+            let mut request = [0; 64];
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(1), socket.recv_from(&mut request))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                &request[..n],
+                &crate::protocol::stun_request(request[8..20].try_into().unwrap())
+            );
+        }
+    }
+
     #[test]
     fn expired_route_falls_back_while_unconfirmed_candidates_age_out() {
         let key = crate::Identity::generate().public_key();
