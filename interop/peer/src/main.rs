@@ -1,3 +1,4 @@
+mod throughput;
 mod workload;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
@@ -29,6 +30,9 @@ fn main() -> Result<()> {
         .build()?
         .block_on(async {
             match std::env::var("TAILCAT_TEST_ROLE")?.as_str() {
+                role @ ("throughput-server" | "throughput-client") => {
+                    throughput::run(input.trim(), role == "throughput-client").await
+                }
                 role @ ("path-server" | "path-client") => {
                     if role == "path-server" {
                         let server = Server::start(ServerConfig {

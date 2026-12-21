@@ -16,8 +16,8 @@ pub(crate) fn usage() -> io::Result<(f64, i64)> {
     Ok((ms(ru.ru_utime) + ms(ru.ru_stime), ru.ru_maxrss / unit))
 }
 
-fn payload(seed: u8) -> Vec<u8> {
-    let mut data = vec![0; SIZE];
+pub(crate) fn payload(seed: u8, size: usize) -> Vec<u8> {
+    let mut data = vec![0; size];
     for (word, bytes) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let [a, b, c, _] = ((word * 4) as u32).to_le_bytes();
         *bytes = [a, b, c, seed];
@@ -26,7 +26,7 @@ fn payload(seed: u8) -> Vec<u8> {
 }
 
 pub(crate) async fn send(stream: &mut (impl AsyncWrite + Unpin), seed: u8) -> Result<()> {
-    stream.write_all(&payload(seed)).await?;
+    stream.write_all(&payload(seed, SIZE)).await?;
     stream.shutdown().await?;
     Ok(())
 }
@@ -34,6 +34,6 @@ pub(crate) async fn send(stream: &mut (impl AsyncWrite + Unpin), seed: u8) -> Re
 pub(crate) async fn receive(stream: &mut (impl AsyncRead + Unpin), seed: u8) -> Result<()> {
     let mut data = Vec::with_capacity(SIZE + 1);
     stream.take(SIZE as u64 + 1).read_to_end(&mut data).await?;
-    ensure!(data == payload(seed), "corrupt or truncated stream");
+    ensure!(data == payload(seed, SIZE), "corrupt or truncated stream");
     Ok(())
 }

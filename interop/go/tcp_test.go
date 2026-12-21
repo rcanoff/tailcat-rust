@@ -56,11 +56,21 @@ func TestBaseline(t *testing.T) {
 
 func buildPeer(t *testing.T) string {
 	t.Helper()
+	return buildRustPeer(t, false)
+}
+
+func buildRustPeer(t testing.TB, release bool) string {
+	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "cargo", "build", "--locked", "--target-dir", "../../target/interop", "--manifest-path", "../peer/Cargo.toml")
+	profile := "debug"
+	if release {
+		cmd.Args = append(cmd.Args, "--release")
+		profile = "release"
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build peer: %v\n%s", err, out)
 	}
-	return filepath.Join("..", "..", "target", "interop", "debug", "tailcat-peer")
+	return filepath.Join("..", "..", "target", "interop", profile, "tailcat-peer")
 }
 
 type peer struct {
@@ -143,7 +153,9 @@ func TestMain(m *testing.M) {
 		return syncs.ClosedChan(), func() {}
 	})
 	deadline := 40 * time.Second
-	if role == "benchmark-server" {
+	if role == "throughput-client" || role == "throughput-server" {
+		deadline = 90 * time.Second
+	} else if role == "benchmark-server" {
 		deadline = 90 * time.Second
 		role = "server"
 	}
@@ -165,6 +177,11 @@ func goPeer(ctx context.Context, role string) error {
 	path := role == "path-server" || role == "path-client"
 	if path {
 		role = role[len("path-"):]
+	}
+	transfer := exchange
+	if role == "throughput-client" || role == "throughput-server" {
+		role = role[len("throughput-"):]
+		transfer = timedExchange
 	}
 	if role == "server" || role == "identity" {
 		var region tailcfg.DERPRegion
@@ -199,7 +216,7 @@ func goPeer(ctx context.Context, role string) error {
 			ln.Close()
 			return s.DrainTCP(ctx)
 		}
-		if err := exchange(ctx, conn, false); err != nil {
+		if err := transfer(ctx, conn, false); err != nil {
 			return err
 		}
 		for _, peer := range s.Status().Peer {
@@ -222,14 +239,14 @@ func goPeer(ctx context.Context, role string) error {
 		}
 		return c.DrainTCP(ctx)
 	}
-	if err := exchange(ctx, conn, true); err != nil {
+	if err := transfer(ctx, conn, true); err != nil {
 		return err
 	}
 	return c.DrainTCP(ctx)
 }
 
-func payload(seed byte) []byte {
-	b := make([]byte, size)
+func payload(seed byte, n int) []byte {
+	b := make([]byte, n)
 	// Absolute offsets make duplicated or reordered windows observable.
 	for i := 0; i < len(b); i += 4 {
 		b[i], b[i+1], b[i+2], b[i+3] = byte(i), byte(i>>8), byte(i>>16), seed
@@ -244,7 +261,7 @@ func exchange(ctx context.Context, conn net.Conn, client bool) error {
 		return err
 	}
 	send := func(seed byte) error {
-		if _, err := io.Copy(conn, bytes.NewReader(payload(seed))); err != nil {
+		if _, err := io.Copy(conn, bytes.NewReader(payload(seed, size))); err != nil {
 			return err
 		}
 		return conn.(interface{ CloseWrite() error }).CloseWrite()
@@ -254,7 +271,7 @@ func exchange(ctx context.Context, conn net.Conn, client bool) error {
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(got, payload(seed)) {
+		if !bytes.Equal(got, payload(seed, size)) {
 			return errors.New("wrong stream contents")
 		}
 		return nil

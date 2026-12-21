@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"tailscale.com/derp"
 	"tailscale.com/disco"
@@ -35,6 +36,10 @@ type fixture struct {
 // Terminate TLS on loopback and forward the upgraded connection to the real
 // DERP server. Filter only disco frames, never inspect application plaintext.
 func localRelay(t testing.TB) *fixture {
+	return relayWithDelay(t, 0)
+}
+
+func relayWithDelay(t testing.TB, oneWay time.Duration) *fixture {
 	f := &fixture{region: integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1").Regions[1]}
 	node := f.region.Nodes[0]
 	f.upstream = fmt.Sprintf("127.0.0.1:%d", node.DERPPort)
@@ -65,7 +70,13 @@ func localRelay(t testing.TB) *fixture {
 			return
 		}
 		go func() { io.Copy(conn, back); conn.Close() }()
-		f.forward(rw.Reader, bufio.NewWriter(back))
+		var dst io.Writer = back
+		if oneWay > 0 {
+			delayed := newDelayWriter(back, oneWay)
+			defer delayed.drain()
+			dst = delayed
+		}
+		f.forward(rw.Reader, bufio.NewWriter(dst))
 	}))
 	front.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
