@@ -19,6 +19,9 @@ pub struct ServerConfig {
     pub derp_map_url: Option<String>,
     pub admission: Admission,
     pub udp: crate::UdpMode,
+    /// Maximum time for interrupted streams to recover after a network change.
+    /// Defaults to 60 seconds. Larger values are capped at 60 seconds.
+    pub recovery_timeout: Option<Duration>,
 }
 
 pub struct Server {
@@ -66,7 +69,8 @@ impl Server {
             info.addr().map_err(|_| Error::InvalidAddress)?;
         }
         let udp = config.udp;
-        let handle = Actor::start(key, region, Some(config), None, udp)
+        let recovery_timeout = config.recovery_timeout;
+        let handle = Actor::start(key, region, Some(config), None, udp, recovery_timeout)
             .await
             .map_err(connection_error)?;
         Ok(Self { handle, info })
@@ -120,7 +124,13 @@ impl Server {
     pub async fn drain_tcp(&self, timeout: Duration) -> Result<()> {
         self.handle.drain(timeout).await
     }
-    pub async fn close(&self) {
-        self.handle.close().await;
+    /// Notify the endpoint after a wake or route change. Returns once old
+    /// routes are invalidated and recovery has been scheduled, not after a dial.
+    pub async fn network_changed(&self) -> Result<()> {
+        self.handle.network_changed().await
+    }
+    /// Cancel outstanding operations, join the endpoint and release its sockets.
+    pub async fn close(self) -> Result<()> {
+        self.handle.close().await
     }
 }

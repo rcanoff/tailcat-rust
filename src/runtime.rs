@@ -66,6 +66,8 @@ pub struct RuntimeStatus {
     pub address: Ipv6Addr,
     pub public_key: PeerKey,
     pub derp_region_id: i64,
+    /// Local UDP port, or None when using only the relay.
+    pub udp_port: Option<u16>,
     pub active_tcp_connections: usize,
     pub peers: Vec<PeerStatus>,
 }
@@ -84,6 +86,7 @@ pub(crate) struct Handle {
     pub(crate) commands: mpsc::Sender<Command>,
     cancel: CancellationToken,
     paths: Paths,
+    task: Option<tokio::task::JoinHandle<crate::Result<()>>>,
 }
 impl Handle {
     pub(crate) fn path(&self, peer: PeerKey) -> Option<Path> {
@@ -114,8 +117,21 @@ impl Handle {
         tokio::time::sleep(Duration::from_millis(50)).await;
         Ok(())
     }
-    pub(crate) async fn close(&self) {
+    pub(crate) async fn network_changed(&self) -> crate::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::NetworkChanged(tx))
+            .await
+            .map_err(|_| Error::Closed)?;
+        rx.await.map_err(|_| Error::Closed)?
+    }
+    pub(crate) async fn close(mut self) -> crate::Result<()> {
         self.cancel.cancel();
+        self.task
+            .take()
+            .expect("running endpoint")
+            .await
+            .map_err(|_| Error::Closed)?
     }
 }
 impl Drop for Handle {
@@ -125,6 +141,7 @@ impl Drop for Handle {
 }
 
 pub(crate) enum Command {
+    NetworkChanged(oneshot::Sender<crate::Result<()>>),
     Access {
         peer: PeerKey,
         allow: bool,
@@ -174,6 +191,8 @@ struct Link {
     write_closed: bool,
     read_closed: bool,
     started: Instant,
+    control: StreamControl,
+    recover_by: Option<Instant>,
 }
 struct Peer {
     key: [u8; 32],
@@ -219,6 +238,8 @@ pub(crate) struct Actor {
     probes: HashMap<[u8; 12], ([u8; 32], SocketAddr, Instant)>,
     drains: Vec<oneshot::Sender<()>>,
     last_stun: Instant,
+    last_registration: Instant,
+    recovery_timeout: Duration,
 }
 impl Actor {
     pub(crate) async fn start(
@@ -227,11 +248,13 @@ impl Actor {
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
         mode: UdpMode,
+        recovery_timeout: Option<Duration>,
     ) -> Result<Handle> {
-        let (mut actor, handle) = Self::new(key, region, config, server, mode).await?;
-        tokio::spawn(async move {
-            actor.run().await;
-        });
+        let (mut actor, mut handle) = Self::new(key, region, config, server, mode).await?;
+        if let Some(timeout) = recovery_timeout {
+            actor.recovery_timeout = actor.recovery_timeout.min(timeout);
+        }
+        handle.task = Some(tokio::spawn(async move { actor.run().await }));
         Ok(handle)
     }
 
@@ -290,6 +313,8 @@ impl Actor {
             probes: HashMap::new(),
             drains: vec![],
             last_stun: Instant::now() - Duration::from_secs(60),
+            last_registration: Instant::now() - Duration::from_secs(2),
+            recovery_timeout: Duration::from_secs(60),
         };
         if let Some(info) = server {
             actor.add_peer(info.server_public, info.server_disco_public.unwrap());
@@ -300,6 +325,7 @@ impl Actor {
                 commands: tx,
                 paths,
                 cancel,
+                task: None,
             },
         ))
     }
@@ -334,17 +360,44 @@ impl Actor {
             },
         );
     }
-    async fn run(&mut self) {
+    async fn run(&mut self) -> crate::Result<()> {
+        let cancel = self.cancel.clone();
+        let result = tokio::select! {
+            biased;
+            _=cancel.cancelled()=>Ok(()),
+            result=self.drive()=>result,
+        };
+        self.commands.close();
+        let reason = if result.is_err() {
+            std::io::ErrorKind::NetworkUnreachable
+        } else {
+            std::io::ErrorKind::ConnectionAborted
+        };
+        for stream in self.streams.drain(..) {
+            stream.abort(reason);
+        }
+        for queue in self.listeners.values() {
+            queue.discard_invalid();
+        }
+        self.relay.shutdown().await;
+        self.network.lookups.shutdown().await;
+        result
+    }
+    async fn drive(&mut self) -> crate::Result<()> {
         let mut interval = tokio::time::interval(Duration::from_millis(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut udp_buf = vec![0; if self.network.v4.is_some() { 65536 } else { 0 }];
-        let mut udp6_buf = vec![0; if self.network.v6.is_some() { 65536 } else { 0 }];
+        let size = if self.network.mode == UdpMode::Disabled {
+            0
+        } else {
+            65536
+        };
+        let mut udp_buf = vec![0; size];
+        let mut udp6_buf = vec![0; size];
         loop {
             tokio::select! {
-                _ = self.cancel.cancelled() => break,
                 Some(command) = self.commands.recv() => self.command(command).await,
                 packet = self.relay.incoming.recv() => {
-                    match packet { Some((key,data)) => self.incoming(key, data, None).await, None => break }
+                    match packet {Some((key,data))=>self.incoming(key,data,None).await,None=>return Err(Error::RelayUnavailable)}
                 }
                 Some(Ok(Some(target))) = self.network.lookups.join_next(), if !self.network.lookups.is_empty() => self.network.request(target),
                 packet = Network::recv(&self.network.v4,&mut udp_buf) => {
@@ -372,7 +425,7 @@ impl Actor {
             }
         });
         for queue in self.listeners.values() {
-            queue.revoke(peer);
+            queue.discard_invalid();
         }
         self.links.retain(|link| {
             if link.peer == peer {
@@ -386,8 +439,72 @@ impl Actor {
             retired.grant.invalidate().await;
         }
     }
+    async fn rebind(&mut self) -> crate::Result<()> {
+        self.probes.clear();
+        for peer in self.peers.values_mut() {
+            self.paths.set(PeerKey(peer.key), None);
+            peer.candidates = Candidates::default();
+        }
+        // A second wake must not extend an existing recovery deadline. Active
+        // TCP keepalives test each flow; no application payload is resubmitted.
+        let now = Instant::now();
+        for link in &mut self.links {
+            let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
+            if !matches!(socket.state(), State::Closed | State::TimeWait) {
+                link.recover_by.get_or_insert(now + self.recovery_timeout);
+                socket.set_keep_alive(Some(smoltcp::time::Duration::from_millis(500)));
+            }
+        }
+        self.relay.refresh();
+        self.network.lookups.shutdown().await;
+        let mode = self.network.mode;
+        let bound = Network::bind(mode).await;
+        let failed = bound.is_err();
+        self.network = bound.unwrap_or_else(|_| Network::empty(mode));
+        self.last_stun = now - Duration::from_secs(60);
+        self.last_advertise = self.last_stun;
+        if failed {
+            Err(Error::NetworkUnavailable)
+        } else {
+            Ok(())
+        }
+    }
+    // A restarted server has the same identity but has forgotten our discovery
+    // registration and tunnel. Retry those handshakes, never the application.
+    fn retry_registration(&mut self) {
+        let Some(key) = self.server else {
+            return;
+        };
+        if self.last_registration.elapsed() < Duration::from_secs(2)
+            || !self.links.iter().any(|link| {
+                link.recover_by.is_some()
+                    || (link.pending.is_some() && link.started.elapsed() >= Duration::from_secs(1))
+            })
+        {
+            return;
+        }
+        self.last_registration = Instant::now();
+        self.paths.set(PeerKey(key), None);
+        self.send_relay(
+            key,
+            protocol::encode_meow_ping(&self.key.public(), &self.key.discovery_key()),
+        );
+        let mut buf = [0; 256];
+        if let TunnResult::WriteToNetwork(frame) = self
+            .peers
+            .get_mut(&key)
+            .unwrap()
+            .tunnel
+            .format_handshake_initiation(&mut buf, false)
+        {
+            self.send_relay(key, frame.to_vec());
+        }
+    }
     async fn command(&mut self, command: Command) {
         match command {
+            Command::NetworkChanged(done) => {
+                let _ = done.send(self.rebind().await);
+            }
             Command::Access { peer, allow, done } => {
                 self.policy
                     .as_mut()
@@ -496,6 +613,12 @@ impl Actor {
             address: self.local,
             public_key: self.key.public_key(),
             derp_region_id: self.region.region_id,
+            udp_port: self
+                .network
+                .v4
+                .as_ref()
+                .and_then(|socket| socket.local_addr().ok())
+                .map(|addr| addr.port()),
             active_tcp_connections: self
                 .links
                 .iter()
@@ -608,7 +731,7 @@ impl Actor {
         let (inner, pipe) = tokio::io::duplex(BUFFER_SIZE);
         let (app, control) = Stream::new(inner, peer, slot.clone());
         self.streams.retain(StreamControl::live);
-        self.streams.push(control);
+        self.streams.push(control.clone());
         self.links.push(Link {
             peer,
             socket: self.sockets.add(socket),
@@ -620,6 +743,8 @@ impl Actor {
             write_closed: false,
             read_closed: false,
             started: Instant::now(),
+            control,
+            recover_by: None,
         });
     }
 
@@ -635,7 +760,7 @@ impl Actor {
         {
             return;
         }
-        if self.policy.is_some() {
+        if self.policy.is_some() || self.links.iter().any(|link| link.recover_by.is_some()) {
             let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
                 return;
             };
@@ -648,26 +773,33 @@ impl Actor {
             ) else {
                 return;
             };
-            if tcp.control == TcpControl::Syn && tcp.ack_number.is_none() {
-                let flow = (
-                    IpEndpoint::new(dest.into(), tcp.dst_port),
-                    IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
-                );
-                if !self.links.iter().any(|l| l.flow == flow)
-                    && let Some(queue) = self.listeners.get(&tcp.dst_port).map(|q| q.tx.clone())
-                    && let Ok(permit) = queue.clone().try_reserve_owned()
-                    && let Ok(slot) = self.slots.clone().try_acquire_owned()
-                {
-                    let mut socket = new_socket();
-                    if socket.listen(flow.0).is_ok() {
-                        self.insert_link(
-                            socket,
-                            flow,
-                            peer,
-                            slot,
-                            Delivery::Accept { queue, permit },
-                        );
-                    }
+            let flow = (
+                IpEndpoint::new(dest.into(), tcp.dst_port),
+                IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
+            );
+            if tcp.control != TcpControl::Rst
+                && tcp.ack_number.is_some()
+                && let Some(link) = self
+                    .links
+                    .iter_mut()
+                    .find(|l| l.flow == flow && l.recover_by.is_some())
+            {
+                link.recover_by = None;
+                self.sockets
+                    .get_mut::<tcp::Socket>(link.socket)
+                    .set_keep_alive(None);
+            }
+            if self.policy.is_some()
+                && tcp.control == TcpControl::Syn
+                && tcp.ack_number.is_none()
+                && !self.links.iter().any(|l| l.flow == flow)
+                && let Some(queue) = self.listeners.get(&tcp.dst_port).map(|q| q.tx.clone())
+                && let Ok(permit) = queue.clone().try_reserve_owned()
+                && let Ok(slot) = self.slots.clone().try_acquire_owned()
+            {
+                let mut socket = new_socket();
+                if socket.listen(flow.0).is_ok() {
+                    self.insert_link(socket, flow, peer, slot, Delivery::Accept { queue, permit });
                 }
             }
         }
@@ -733,6 +865,7 @@ impl Actor {
         }
         if self.last_timers.elapsed() >= Duration::from_millis(250) {
             self.last_timers = Instant::now();
+            self.retry_registration();
             for key in self.peers.keys().copied().collect::<Vec<_>>() {
                 let mut buf = vec![0; 65536 + 128];
                 if let TunnResult::WriteToNetwork(b) = self
@@ -785,8 +918,29 @@ impl Actor {
     fn poll_links(&mut self) {
         let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
         let mut remove = Vec::new();
+        let mut discard_invalid = false;
         for (index, link) in self.links.iter_mut().enumerate() {
             let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
+            let timed_out = link
+                .recover_by
+                .is_some_and(|deadline| Instant::now() >= deadline);
+            let reset = socket.state() == State::Closed
+                && link.pending.is_none()
+                && !link.write_closed
+                && !link.read_closed;
+            if timed_out || reset {
+                link.control.abort(if timed_out {
+                    std::io::ErrorKind::TimedOut
+                } else {
+                    std::io::ErrorKind::ConnectionReset
+                });
+                if let Some((_, Delivery::Dial(result))) = link.pending.take() {
+                    let _ = result.send(Err(Error::TimedOut));
+                }
+                discard_invalid = true;
+                remove.push(index);
+                continue;
+            }
             // A RST in SYN-RECEIVED returns a passive socket to LISTEN.
             // Its claim belongs to one SYN, not the next peer on this port.
             if link.pending.is_some()
@@ -890,6 +1044,11 @@ impl Actor {
                     let _ = result.send(Err(Error::ConnectionRefused));
                 }
                 remove.push(index);
+            }
+        }
+        if discard_invalid {
+            for queue in self.listeners.values() {
+                queue.discard_invalid();
             }
         }
         for index in remove.into_iter().rev() {
@@ -1432,7 +1591,8 @@ mod tests {
         actor.cancel.cancel();
         tokio::time::timeout(Duration::from_millis(200), actor.run())
             .await
-            .expect("actor failed to close");
+            .expect("actor failed to close")
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1608,8 +1768,8 @@ mod tests {
             let status = server.status().await.unwrap();
             assert_eq!(status.address, server.addr());
             assert!(status.peers[0].tx_bytes > 0 && status.peers[0].rx_bytes > 0);
-            client.close().await;
-            server.close().await;
+            client.close().await.unwrap();
+            server.close().await.unwrap();
         })
         .await
         .expect("native transfer timed out");
@@ -1646,8 +1806,8 @@ mod tests {
             peer.read_to_end(&mut received).await.unwrap();
             assert_eq!(received.len(), payload.len(), "received data was truncated");
             assert!(received == payload, "received data was corrupted");
-            client.close().await;
-            server.close().await;
+            client.close().await.unwrap();
+            server.close().await.unwrap();
         })
         .await
         .expect("deferred-read half-close test timed out");
@@ -1676,8 +1836,8 @@ mod tests {
         let mut config = ClientConfig::new(server.address()).approve_embedded();
         config.identity = allowed;
         let client = Client::connect(config).await.unwrap();
-        client.close().await;
-        server.close().await;
+        client.close().await.unwrap();
+        server.close().await.unwrap();
     }
 
     #[tokio::test]

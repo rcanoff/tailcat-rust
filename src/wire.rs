@@ -11,7 +11,6 @@ use rand::rngs::OsRng;
 use std::time::Duration;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    task::JoinHandle,
     time::timeout,
 };
 pub type Packet = ([u8; 32], Vec<u8>);
@@ -74,13 +73,6 @@ pub(crate) async fn write_frame_until<W: AsyncWrite + Unpin>(
     .await
     .context("DERP write timed out")??;
     Ok(())
-}
-
-pub(crate) struct ReaderTask(pub(crate) JoinHandle<()>);
-impl Drop for ReaderTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 /// NaCl's Curve25519/XSalsa20/Poly1305 box, including the 24-byte nonce.

@@ -41,7 +41,7 @@ fn main() -> Result<()> {
                         println!("{}", server.address().encode());
                         path_exchange(listener.accept().await?, |key| server.path(key)).await?;
                         server.drain_tcp(Duration::from_secs(5)).await?;
-                        server.close().await;
+                        server.close().await?;
                     } else {
                         let mut config =
                             ClientConfig::new(Address::parse(input.trim())?).approve_embedded();
@@ -49,7 +49,7 @@ fn main() -> Result<()> {
                         let client = Client::connect(config).await?;
                         path_exchange(client.dial(1234).await?, |key| client.path(key)).await?;
                         client.drain_tcp(Duration::from_secs(5)).await?;
-                        client.close().await;
+                        client.close().await?;
                     }
                     println!("{}", json!({"ok":true}));
                     Ok(())
@@ -113,7 +113,7 @@ async fn refusal(role: &str, input: &str) -> Result<()> {
                     .await
                     .is_err()
             );
-            client.close().await;
+            client.close().await?;
         }
         _ => bail!("invalid refusal case"),
     }
@@ -175,7 +175,7 @@ async fn server(input: &str) -> Result<()> {
         .peers
         .iter()
         .any(|p| p.direct_endpoint.is_some());
-    server.close().await;
+    server.close().await?;
     println!("{}", json!({"ok":true, "direct":direct}));
     Ok(())
 }
@@ -198,7 +198,7 @@ async fn client(config: ClientConfig) -> Result<()> {
         .peers
         .iter()
         .any(|p| p.direct_endpoint.is_some());
-    client.close().await;
+    client.close().await?;
     println!(
         "{}",
         json!({"ok":true, "direct":direct, "parks":parks, "CPUms":cpu, "PeakKiB":usage()?.1})

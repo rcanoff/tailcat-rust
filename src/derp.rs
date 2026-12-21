@@ -7,6 +7,7 @@
 use crate::wire;
 use crate::{Identity, Node, Region, wire::*};
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::StreamExt;
 use rand::{RngCore, rngs::OsRng};
 use rustls::{
     ClientConfig, DigitallySignedStruct, SignatureScheme,
@@ -50,17 +51,22 @@ pub struct DerpConnection {
     pub outgoing: mpsc::Sender<Outbound>,
     pub incoming: mpsc::Receiver<Packet>,
     task: JoinHandle<()>,
+    refresh: Arc<tokio::sync::Notify>,
 }
 
 impl DerpConnection {
-    pub fn close(&self) {
+    pub(crate) fn refresh(&self) {
+        self.refresh.notify_one();
+    }
+    pub(crate) async fn shutdown(&mut self) {
         self.task.abort();
+        let _ = (&mut self.task).await;
     }
 }
 
 impl Drop for DerpConnection {
     fn drop(&mut self) {
-        self.close();
+        self.task.abort();
     }
 }
 
@@ -85,13 +91,16 @@ pub async fn connect(
     let (tx, incoming) = mpsc::channel(256);
     let key = private_key.clone();
     let region = region.clone();
+    let refresh = Arc::new(tokio::sync::Notify::new());
+    let changed = refresh.clone();
     let task = tokio::spawn(async move {
-        relay_loop(stream, key, region, is_server, rx, tx).await;
+        relay_loop(stream, key, region, is_server, rx, tx, changed).await;
     });
     Ok(DerpConnection {
         outgoing,
         incoming,
         task,
+        refresh,
     })
 }
 
@@ -392,22 +401,17 @@ async fn relay_frames(
     recovering: &mut Option<tokio::time::Instant>,
     healthy: &tokio::sync::Notify,
 ) -> Result<()> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let (frames_tx, mut frames_rx) = mpsc::channel(64);
-    // Frame reads run in their own task: cancelling read_exact in select! could
-    // otherwise consume a partial header and corrupt the entire stream.
-    let _reader_task = ReaderTask(tokio::spawn(async move {
-        loop {
-            let frame = timeout(Duration::from_secs(125), read_frame(&mut reader))
-                .await
-                .context("DERP keepalive timeout")
-                .and_then(|r| r);
-            let failed = frame.is_err();
-            if frames_tx.send(frame).await.is_err() || failed {
-                break;
-            }
-        }
-    }));
+    let (reader, mut writer) = tokio::io::split(stream);
+    // Keep an incomplete read_exact alive across unrelated select branches.
+    // The session owns both halves: cancellation leaves no detached reader.
+    let frames = futures_util::stream::unfold(reader, |mut reader| async move {
+        let frame = timeout(Duration::from_secs(125), read_frame(&mut reader))
+            .await
+            .context("DERP keepalive timeout")
+            .and_then(|r| r);
+        Some((frame, reader))
+    });
+    tokio::pin!(frames);
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut pending = None;
@@ -422,8 +426,8 @@ async fn relay_frames(
                 let mut body = destination.to_vec(); body.extend(packet);
                 write_frame_until(&mut writer,4,&body,permit.revoked.cancelled()).await?;
             }
-            frame = frames_rx.recv() => {
-                let (kind, body) = frame.ok_or_else(|| anyhow!("DERP reader stopped"))??;
+            Some(frame)=frames.next()=> {
+                let (kind,body)=frame?;
                 match kind {
                     5 => {
                         if body.len() < 32 || body.len() > 32 + MAX_PACKET { bail!("invalid DERP packet length"); }
@@ -463,16 +467,18 @@ async fn relay_loop(
     is_server: bool,
     mut outgoing: mpsc::Receiver<Outbound>,
     incoming: mpsc::Sender<Packet>,
+    refresh: Arc<tokio::sync::Notify>,
 ) {
     use tokio::time::Instant;
     let mut delay = Duration::from_millis(100);
     let mut recovery_deadline = None;
     loop {
-        if relay_session(stream, &mut outgoing, &incoming, &mut recovery_deadline)
-            .await
-            .is_err()
-        {
-            tracing::debug!("DERP reconnecting");
+        tokio::select! {
+            biased;
+            _=refresh.notified()=>delay=Duration::from_millis(100),
+            result=relay_session(stream,&mut outgoing,&incoming,&mut recovery_deadline)=>{
+                if result.is_err(){tracing::debug!("DERP reconnecting");}
+            }
         }
         if outgoing.is_closed() || incoming.is_closed() {
             return;
@@ -485,6 +491,7 @@ async fn relay_loop(
         loop {
             tokio::select! {
                 _ = sleep(delay) => (),
+                _=refresh.notified()=>delay=Duration::from_millis(100),
                 _ = incoming.closed() => return,
                 _ = tokio::time::sleep_until(deadline) => return,
             }
@@ -492,12 +499,11 @@ async fn relay_loop(
                 return;
             }
             delay = (delay * 2).min(Duration::from_secs(10));
-            match tokio::time::timeout_at(
-                deadline.min(tokio::time::Instant::now() + Duration::from_secs(10)),
-                open_region(&key, &region, is_server),
-            )
-            .await
-            {
+            let attempt = tokio::select! {
+                _=refresh.notified()=>{delay=Duration::from_millis(100);continue;}
+                result=tokio::time::timeout_at(deadline.min(Instant::now()+Duration::from_secs(10)),open_region(&key,&region,is_server))=>result,
+            };
+            match attempt {
                 Ok(Ok(connected)) => {
                     stream = connected;
                     break;
