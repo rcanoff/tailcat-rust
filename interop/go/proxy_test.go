@@ -72,11 +72,19 @@ func policyProxy(t *testing.T, f *fixture, mode string) *proxyFixture {
 			json.NewEncoder(w).Encode(tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{7: &region}})
 			return
 		}
-		if r.Method != http.MethodConnect || r.Host != authority {
+		n := p.tunnels.Add(1)
+		expected := authority
+		if mode == "dual-stack" {
+			if r.Host == authority {
+				http.Error(w, "IPv4 unavailable", http.StatusBadGateway)
+				return
+			}
+			expected = fmt.Sprintf("[::1]:%d", f.region.Nodes[0].DERPPort)
+		}
+		if r.Method != http.MethodConnect || r.Host != expected {
 			http.Error(w, "unexpected destination", http.StatusForbidden)
 			return
 		}
-		n := p.tunnels.Add(1)
 		if mode == "denied" {
 			http.Error(w, "policy", http.StatusForbidden)
 			return
@@ -136,7 +144,7 @@ func untrustedRelay(t *testing.T) string {
 
 func TestProxy(t *testing.T) {
 	bin := buildPeer(t)
-	for _, mode := range []string{"client", "server", "map", "unapproved", "denied", "invalid-tls", "cancel"} {
+	for _, mode := range []string{"client", "server", "map", "unapproved", "denied", "invalid-tls", "cancel", "no-ipv4", "no-ipv6", "dual-stack"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -153,6 +161,22 @@ func TestProxy(t *testing.T) {
 				server = startPeer(t, ctx, bin, "Go", "server", string(region))
 			}
 			addr := server.line(t)
+			if mode == "no-ipv4" || mode == "no-ipv6" || mode == "dual-stack" {
+				info, err := tailcat.ParseAddr(tailcat.Addr(addr))
+				if err != nil {
+					t.Fatal("bad invitation")
+				}
+				node := info.Region[0].Nodes[0]
+				switch mode {
+				case "no-ipv4":
+					node.HostName, node.IPv4, node.IPv6 = "localhost", "none", ""
+				case "no-ipv6":
+					node.HostName, node.IPv4, node.IPv6 = "localhost", "", "none"
+				case "dual-stack":
+					node.IPv6 = "::1"
+				}
+				addr = string(info.Addr())
+			}
 			if mode == "map" {
 				info, err := tailcat.ParseAddr(tailcat.Addr(addr))
 				if err != nil {
@@ -164,21 +188,39 @@ func TestProxy(t *testing.T) {
 			if mode == "server" {
 				startPeer(t, ctx, bin, "Go", "client", addr).finish(t)
 			} else {
-				startPeer(t, ctx, bin, "Rust", "proxy-"+mode, p.addr+" "+addr).finish(t)
+				client := startPeer(t, ctx, bin, "Rust", "proxy-"+mode, p.addr+" "+addr)
+				if mode == "cancel" {
+					if client.line(t) != "cancelled" {
+						t.Fatal("peer did not cancel CONNECT")
+					}
+					select {
+					case <-p.cancelled:
+					case <-time.After(2 * time.Second):
+						t.Fatal("cancellation left CONNECT open")
+					}
+					if _, err := io.WriteString(client.in, "observed\n"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				client.finish(t)
 			}
 			switch mode {
-			case "client", "server", "map":
+			case "client", "server", "map", "dual-stack":
 				server.finish(t)
-				if p.tunnels.Load() != 2 || p.refused.Load() != 1 || p.websocket.Load() != 1 || f.data.Load() < size {
+				want := int64(2)
+				if mode == "dual-stack" {
+					want = 4
+				}
+				if p.tunnels.Load() != want || p.refused.Load() != 1 || p.websocket.Load() != 1 || f.data.Load() < size {
 					t.Fatal("expected DERP refusal, WebSocket upgrade and relay payload")
 				}
 				if mode == "map" && p.maps.Load() != 1 {
 					t.Fatal("map did not traverse configured proxy")
 				}
 				t.Logf("verified %d bytes each way via DERP WebSocket after HTTP upgrade refusal", size)
-			case "unapproved":
+			case "unapproved", "no-ipv4", "no-ipv6":
 				if p.tunnels.Load() != 0 {
-					t.Fatal("unapproved address reached proxy")
+					t.Fatal("unapproved or family-restricted destination reached proxy")
 				}
 			case "denied":
 				if p.tunnels.Load() != 1 || p.refused.Load() != 0 {
@@ -187,12 +229,6 @@ func TestProxy(t *testing.T) {
 			case "invalid-tls":
 				if p.tunnels.Load() != 2 || p.refused.Load() != 1 || p.websocket.Load() != 0 {
 					t.Fatal("expected TLS rejection on WebSocket retry")
-				}
-			case "cancel":
-				select {
-				case <-p.cancelled:
-				case <-time.After(2 * time.Second):
-					t.Fatal("cancellation left CONNECT open")
 				}
 			}
 			if f.accepted.Load() != 1 {

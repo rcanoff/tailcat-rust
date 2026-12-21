@@ -66,6 +66,7 @@ func buildPeer(t *testing.T) string {
 type peer struct {
 	cmd *exec.Cmd
 	out *bufio.Scanner
+	in  io.WriteCloser
 }
 
 func startPeer(t *testing.T, ctx context.Context, bin, language, role, input string) *peer {
@@ -76,7 +77,10 @@ func startPeer(t *testing.T, ctx context.Context, bin, language, role, input str
 	cmd := exec.CommandContext(ctx, bin)
 	cmd.Env = append(os.Environ(), "TAILCAT_TEST_ROLE="+role, "IN_TS_TEST=true", "TS_DEBUG_TAILCAT_LOCAL_DERP=0", "TS_DEBUG_ADDR=0", "NO_PROXY=*")
 	// Never put the PSK-bearing invitation in the process list or the test log.
-	cmd.Stdin = bytes.NewBufferString(input + "\n")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +94,10 @@ func startPeer(t *testing.T, ctx context.Context, bin, language, role, input str
 			cmd.Wait()
 		}
 	})
-	return &peer{cmd, bufio.NewScanner(out)}
+	if _, err := io.WriteString(in, input+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	return &peer{cmd, bufio.NewScanner(out), in}
 }
 
 func (p *peer) line(t *testing.T) string {

@@ -271,21 +271,58 @@ async fn connect_proxy(proxy: SocketAddr, node: &Node) -> Result<TcpStream> {
     let port = port_of(node)?;
     // Use approved IP overrides without resolving the relay locally. Otherwise
     // send the validated DNS name to the proxy, not the certificate override.
-    let target = [&node.ipv4, &node.ipv6]
+    let mut targets = [&node.ipv4, &node.ipv6]
+        .map(|s| s.parse::<IpAddr>().ok())
         .into_iter()
-        .find_map(|s| s.parse::<IpAddr>().ok())
-        .map(|ip| SocketAddr::new(ip, port).to_string())
-        .unwrap_or_else(|| authority(&node.host_name, port));
+        .flatten()
+        .peekable();
+    if targets.peek().is_none() {
+        // CONNECT has no portable way to constrain the proxy's DNS family.
+        // Never send a name when doing so could reach an excluded address.
+        if node.ipv4 == "none" || node.ipv6 == "none" {
+            let ip = node
+                .host_name
+                .parse::<IpAddr>()
+                .context("proxy cannot enforce the requested address family")?;
+            if (ip.is_ipv4() && node.ipv4 == "none") || (ip.is_ipv6() && node.ipv6 == "none") {
+                bail!("excluded relay family");
+            }
+        }
+        return tunnel(proxy, &authority(&node.host_name, port))
+            .await?
+            .context("proxy cannot reach relay");
+    }
+    while let Some(ip) = targets.next() {
+        let target = SocketAddr::new(ip, port).to_string();
+        let attempt = tunnel(proxy, &target);
+        let result = if targets.peek().is_some() {
+            // Reserve time for the other approved literal within the node's
+            // existing deadline. Policy denials, unlike 502-504, are terminal.
+            match timeout(Duration::from_secs(1), attempt).await {
+                Ok(result) => result?,
+                Err(_) => continue,
+            }
+        } else {
+            attempt.await?
+        };
+        if let Some(stream) = result {
+            return Ok(stream);
+        }
+    }
+    bail!("proxy cannot reach relay")
+}
+async fn tunnel(proxy: SocketAddr, target: &str) -> Result<Option<TcpStream>> {
     let mut stream = TcpStream::connect(proxy).await?;
     stream.set_nodelay(true)?;
     stream
         .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
         .await?;
     let (status, _) = http_headers(&mut stream).await?;
-    if status != 200 {
-        bail!("proxy refused CONNECT");
+    match status {
+        200 => Ok(Some(stream)),
+        502..=504 => Ok(None),
+        _ => bail!("proxy refused CONNECT"),
     }
-    Ok(stream)
 }
 fn authority(host: &str, port: u16) -> String {
     if host.contains(':') {

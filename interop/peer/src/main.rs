@@ -77,26 +77,38 @@ fn main() -> Result<()> {
                         config = config.approve_embedded();
                     }
                     match role {
-                        "proxy-client" | "proxy-map" => return client(config).await,
+                        "proxy-client" | "proxy-map" | "proxy-dual-stack" => {
+                            return client(config).await;
+                        }
                         "proxy-unapproved" => ensure!(matches!(
                             Client::connect(config).await,
                             Err(Error::UnapprovedRelay)
                         )),
-                        "proxy-denied" => ensure!(matches!(
+                        "proxy-denied" | "proxy-no-ipv4" | "proxy-no-ipv6" => ensure!(matches!(
                             Client::connect(config).await,
                             Err(Error::ProxyUnavailable)
                         )),
                         "proxy-invalid-tls" => {
                             ensure!(matches!(Client::connect(config).await, Err(Error::Tls)))
                         }
-                        "proxy-cancel" => ensure!(
-                            tokio::time::timeout(
-                                Duration::from_millis(500),
-                                Client::connect(config)
-                            )
-                            .await
-                            .is_err()
-                        ),
+                        "proxy-cancel" => {
+                            ensure!(
+                                tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    Client::connect(config)
+                                )
+                                .await
+                                .is_err()
+                            );
+                            // Stay alive so process teardown cannot masquerade as cancellation.
+                            println!("cancelled");
+                            let reply = tokio::task::spawn_blocking(|| {
+                                let mut line = String::new();
+                                io::stdin().read_line(&mut line).map(|_| line)
+                            })
+                            .await??;
+                            ensure!(reply.trim() == "observed");
+                        }
                         _ => bail!("unknown proxy role"),
                     }
                     println!("{}", json!({"ok":true}));
