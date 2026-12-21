@@ -271,45 +271,47 @@ async fn connect_proxy(proxy: SocketAddr, node: &Node) -> Result<TcpStream> {
     let port = port_of(node)?;
     // Use approved IP overrides without resolving the relay locally. Otherwise
     // send the validated DNS name to the proxy, not the certificate override.
-    let mut targets = [&node.ipv4, &node.ipv6]
-        .map(|s| s.parse::<IpAddr>().ok())
-        .into_iter()
-        .flatten()
-        .peekable();
-    if targets.peek().is_none() {
-        // CONNECT has no portable way to constrain the proxy's DNS family.
-        // Never send a name when doing so could reach an excluded address.
-        if node.ipv4 == "none" || node.ipv6 == "none" {
-            let ip = node
-                .host_name
-                .parse::<IpAddr>()
-                .context("proxy cannot enforce the requested address family")?;
-            if (ip.is_ipv4() && node.ipv4 == "none") || (ip.is_ipv6() && node.ipv6 == "none") {
-                bail!("excluded relay family");
-            }
-        }
-        return tunnel(proxy, &authority(&node.host_name, port))
-            .await?
-            .context("proxy cannot reach relay");
-    }
-    while let Some(ip) = targets.next() {
-        let target = SocketAddr::new(ip, port).to_string();
-        let attempt = tunnel(proxy, &target);
-        let result = if targets.peek().is_some() {
-            // Reserve time for the other approved literal within the node's
-            // existing deadline. Policy denials, unlike 502-504, are terminal.
-            match timeout(Duration::from_secs(1), attempt).await {
-                Ok(result) => result?,
-                Err(_) => continue,
-            }
-        } else {
-            attempt.await?
-        };
-        if let Some(stream) = result {
-            return Ok(stream);
+    let [v4, v6] =
+        [&node.ipv4, &node.ipv6].map(|s| s.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()));
+    let target = v4.or(v6);
+    if node.ipv4 == "none" || node.ipv6 == "none" {
+        // CONNECT cannot restrict proxy-side DNS to one address family.
+        let ip = target
+            .or_else(|| {
+                node.host_name
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| ip.to_canonical())
+            })
+            .context("proxy cannot enforce the requested address family")?;
+        if (ip.is_ipv4() && node.ipv4 == "none") || (ip.is_ipv6() && node.ipv6 == "none") {
+            bail!("excluded relay family");
         }
     }
-    bail!("proxy cannot reach relay")
+    let primary = target
+        .map(|ip| SocketAddr::new(ip, port).to_string())
+        .unwrap_or_else(|| authority(&node.host_name, port));
+    let first = tunnel(proxy, &primary);
+    tokio::pin!(first);
+    let Some(other) = v6.filter(|ip| v4.is_some() && Some(*ip) != v4) else {
+        return first.await?.context("proxy cannot reach relay");
+    };
+    // Stagger the alternate literal, but keep both viable until the common
+    // node deadline. A proxy policy denial is terminal, not a routing failure.
+    let alternate = SocketAddr::new(other, port).to_string();
+    let second = tunnel(proxy, &alternate);
+    tokio::pin!(second);
+    let stream = match timeout(Duration::from_millis(250), &mut first).await {
+        Ok(result) => match result? {
+            Some(stream) => Some(stream),
+            None => second.await?,
+        },
+        Err(_) => tokio::select! {
+            result=&mut first=>match result?{Some(stream)=>Some(stream),None=>second.await?},
+            result=&mut second=>match result?{Some(stream)=>Some(stream),None=>first.await?},
+        },
+    };
+    stream.context("proxy cannot reach relay")
 }
 async fn tunnel(proxy: SocketAddr, target: &str) -> Result<Option<TcpStream>> {
     let mut stream = TcpStream::connect(proxy).await?;

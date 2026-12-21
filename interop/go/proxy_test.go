@@ -64,6 +64,7 @@ func policyProxy(t *testing.T, f *fixture, mode string) *proxyFixture {
 		retry = untrustedRelay(t)
 	}
 	authority := fmt.Sprintf("127.0.0.1:%d", f.region.Nodes[0].DERPPort)
+	alternate := make(chan struct{}, 1)
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if mode == "map" && r.Method == http.MethodGet && r.URL.String() == "http://127.0.0.1:1/map" {
 			p.maps.Add(1)
@@ -80,6 +81,21 @@ func policyProxy(t *testing.T, f *fixture, mode string) *proxyFixture {
 				return
 			}
 			expected = fmt.Sprintf("[::1]:%d", f.region.Nodes[0].DERPPort)
+		}
+		if mode == "slow-first" {
+			if r.Host == fmt.Sprintf("[::1]:%d", f.region.Nodes[0].DERPPort) {
+				http.Error(w, "IPv6 unavailable", http.StatusBadGateway)
+				alternate <- struct{}{}
+				return
+			}
+			// IPv4 only completes after IPv6 has been attempted. Abandoning
+			// IPv4 at the stagger deadline must not strand this connection.
+			select {
+			case <-alternate:
+			case <-time.After(2 * time.Second):
+				t.Error("alternate CONNECT missing")
+				return
+			}
 		}
 		if r.Method != http.MethodConnect || r.Host != expected {
 			http.Error(w, "unexpected destination", http.StatusForbidden)
@@ -144,7 +160,7 @@ func untrustedRelay(t *testing.T) string {
 
 func TestProxy(t *testing.T) {
 	bin := buildPeer(t)
-	for _, mode := range []string{"client", "server", "map", "unapproved", "denied", "invalid-tls", "cancel", "no-ipv4", "no-ipv6", "dual-stack"} {
+	for _, mode := range []string{"client", "server", "map", "unapproved", "denied", "invalid-tls", "cancel", "no-ipv4", "no-ipv6", "dual-stack", "slow-first", "mapped", "mapped-host"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -161,7 +177,8 @@ func TestProxy(t *testing.T) {
 				server = startPeer(t, ctx, bin, "Go", "server", string(region))
 			}
 			addr := server.line(t)
-			if mode == "no-ipv4" || mode == "no-ipv6" || mode == "dual-stack" {
+			switch mode {
+			case "no-ipv4", "no-ipv6", "dual-stack", "slow-first", "mapped", "mapped-host":
 				info, err := tailcat.ParseAddr(tailcat.Addr(addr))
 				if err != nil {
 					t.Fatal("bad invitation")
@@ -172,7 +189,11 @@ func TestProxy(t *testing.T) {
 					node.HostName, node.IPv4, node.IPv6 = "localhost", "none", ""
 				case "no-ipv6":
 					node.HostName, node.IPv4, node.IPv6 = "localhost", "", "none"
-				case "dual-stack":
+				case "mapped":
+					node.IPv4, node.IPv6 = "none", "::ffff:127.0.0.1"
+				case "mapped-host":
+					node.HostName, node.IPv4, node.IPv6 = "::ffff:127.0.0.1", "none", ""
+				case "dual-stack", "slow-first":
 					node.IPv6 = "::1"
 				}
 				addr = string(info.Addr())
@@ -205,10 +226,10 @@ func TestProxy(t *testing.T) {
 				client.finish(t)
 			}
 			switch mode {
-			case "client", "server", "map", "dual-stack":
+			case "client", "server", "map", "dual-stack", "slow-first":
 				server.finish(t)
 				want := int64(2)
-				if mode == "dual-stack" {
+				if mode == "dual-stack" || mode == "slow-first" {
 					want = 4
 				}
 				if p.tunnels.Load() != want || p.refused.Load() != 1 || p.websocket.Load() != 1 || f.data.Load() < size {
@@ -218,7 +239,7 @@ func TestProxy(t *testing.T) {
 					t.Fatal("map did not traverse configured proxy")
 				}
 				t.Logf("verified %d bytes each way via DERP WebSocket after HTTP upgrade refusal", size)
-			case "unapproved", "no-ipv4", "no-ipv6":
+			case "unapproved", "no-ipv4", "no-ipv6", "mapped", "mapped-host":
 				if p.tunnels.Load() != 0 {
 					t.Fatal("unapproved or family-restricted destination reached proxy")
 				}

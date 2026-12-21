@@ -77,14 +77,15 @@ fn main() -> Result<()> {
                         config = config.approve_embedded();
                     }
                     match role {
-                        "proxy-client" | "proxy-map" | "proxy-dual-stack" => {
+                        "proxy-client" | "proxy-map" | "proxy-dual-stack" | "proxy-slow-first" => {
                             return client(config).await;
                         }
                         "proxy-unapproved" => ensure!(matches!(
                             Client::connect(config).await,
                             Err(Error::UnapprovedRelay)
                         )),
-                        "proxy-denied" | "proxy-no-ipv4" | "proxy-no-ipv6" => ensure!(matches!(
+                        "proxy-denied" | "proxy-no-ipv4" | "proxy-no-ipv6" | "proxy-mapped"
+                        | "proxy-mapped-host" => ensure!(matches!(
                             Client::connect(config).await,
                             Err(Error::ProxyUnavailable)
                         )),
