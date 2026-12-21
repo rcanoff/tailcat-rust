@@ -13,7 +13,7 @@ use crate::{
     protocol::{self, ConnInfo, DISCO_MAGIC, Identity, Region, open_disco, seal_disco},
     stream::{
         PipeReady, StreamControl,
-        limits::{BUFFER_SIZE, MAX_CONNECTIONS, TCP_RX, TCP_TX},
+        limits::{MAX_CONNECTIONS, TCP_RX, TCP_TX},
     },
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -37,7 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
 };
 use tokio_util::sync::CancellationToken;
@@ -169,9 +169,9 @@ enum Delivery {
     },
 }
 impl Delivery {
-    fn cancelled(&self) -> bool {
+    fn cancelled(&mut self, cx: &mut Context<'_>) -> bool {
         match self {
-            Self::Dial(tx) => tx.is_closed(),
+            Self::Dial(tx) => tx.poll_closed(cx).is_ready(),
             Self::Accept { queue, .. } => queue.is_closed(),
         }
     }
@@ -183,7 +183,7 @@ struct Link {
     // A listening smoltcp socket has no remote endpoint until it accepts its
     // SYN. Remember the intended flow now to deduplicate retransmissions.
     flow: (IpEndpoint, IpEndpoint),
-    pipe: DuplexStream,
+    pipe: Stream,
     tail: VecDeque<u8>,
     pending: Option<(Stream, Delivery)>,
     _slot: Arc<OwnedSemaphorePermit>,
@@ -638,6 +638,11 @@ impl Actor {
                 if result.is_closed() {
                     return;
                 }
+                // The command and a cancelled dial's wake may both be ready.
+                // Reap the cancelled slot before rejecting its replacement.
+                if self.slots.available_permits() == 0 {
+                    self.poll_tcp(self.tcp_now());
+                }
                 let Ok(slot) = self.slots.clone().try_acquire_owned() else {
                     let _ = result.send(Err(Error::Capacity));
                     return;
@@ -821,8 +826,7 @@ impl Actor {
         delivery: Delivery,
     ) {
         let slot = Arc::new(permit);
-        let (inner, pipe) = tokio::io::duplex(BUFFER_SIZE);
-        let (app, control) = Stream::new(inner, peer, slot.clone());
+        let (app, pipe, control) = Stream::pair(peer, slot.clone());
         self.streams.retain(StreamControl::live);
         self.streams.push(control.clone());
         self.links.push(Link {
@@ -887,9 +891,15 @@ impl Actor {
                     && link.idle_reply == Some((tcp.seq_number, ack));
                 link.recovery_packet = Some((socket.send_queue(), socket.recv_queue(), idle));
             }
-            if self.policy.is_some()
-                && tcp.control == TcpControl::Syn
-                && tcp.ack_number.is_none()
+            let opening =
+                self.policy.is_some() && tcp.control == TcpControl::Syn && tcp.ack_number.is_none();
+            if opening && !self.device.incoming.is_empty() {
+                // A preceding RST can return a half-open socket to LISTEN.
+                // Retire that reservation before admitting the next SYN;
+                // smoltcp must not handshake it on the previous peer's slot.
+                self.poll_tcp(self.tcp_now());
+            }
+            if opening
                 && !self.links.iter().any(|l| l.flow == flow)
                 && let Some(queue) = self.listeners.get(&tcp.dst_port).map(|q| q.tx.clone())
                 && let Ok(permit) = queue.clone().try_reserve_owned()
@@ -924,7 +934,7 @@ impl Actor {
         // smoltcp emits the final handshake ACK on egress. Commit delivery
         // (or abort) after processing the SYN-ACK and before sending that ACK.
         self.poll_ingress(now);
-        self.poll_links();
+        let retire = self.poll_links();
         // smoltcp 0.14 expires even quiet, established sockets at timeout.
         // Arm one idle probe at a time: leaving a long periodic timer armed
         // would prevent network_changed() from requesting an immediate probe.
@@ -944,6 +954,12 @@ impl Actor {
             }
         }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        // Keep aborted sockets alive through egress so the peer receives the
+        // RST. Release their buffers and permits in this same actor turn.
+        for index in retire.into_iter().rev() {
+            let link = self.links.swap_remove(index);
+            self.sockets.remove(link.socket);
+        }
         if !self.device.outgoing.is_empty() && self.links.iter().any(|l| l.recover_by.is_some()) {
             for bytes in &self.device.outgoing {
                 // smoltcp probes an idle socket at SND.NXT-1 with one byte.
@@ -1067,7 +1083,7 @@ impl Actor {
             }
         }
     }
-    fn poll_links(&mut self) {
+    fn poll_links(&mut self) -> Vec<usize> {
         let waker = futures_util::task::waker_ref(&self.ready);
         let mut cx = Context::from_waker(&waker);
         let mut remove = Vec::new();
@@ -1102,6 +1118,7 @@ impl Actor {
                 && !link.received_fin
                 && !link.read_closed;
             if timed_out || reset {
+                socket.abort();
                 link.control.abort(if timed_out {
                     std::io::ErrorKind::TimedOut
                 } else {
@@ -1125,11 +1142,12 @@ impl Actor {
                 remove.push(index);
                 continue;
             }
-            if let Some((_, delivery)) = &link.pending
+            if let Some((_, delivery)) = &mut link.pending
                 && socket.state() != State::Closed
-                && (delivery.cancelled() || link.started.elapsed() > Duration::from_secs(20))
+                && (delivery.cancelled(&mut cx) || link.started.elapsed() > Duration::from_secs(20))
             {
                 socket.abort();
+                remove.push(index);
                 continue;
             }
             if matches!(socket.state(), State::Established | State::CloseWait)
@@ -1144,6 +1162,7 @@ impl Actor {
                 if !delivered {
                     link.read_closed = true;
                     socket.abort();
+                    remove.push(index);
                     continue;
                 }
             }
@@ -1235,10 +1254,7 @@ impl Actor {
                 queue.discard_invalid();
             }
         }
-        for index in remove.into_iter().rev() {
-            let link = self.links.swap_remove(index);
-            self.sockets.remove(link.socket);
-        }
+        remove
     }
     async fn advertise(&mut self) {
         self.last_advertise = Instant::now();
@@ -1460,6 +1476,7 @@ impl Device for PacketDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::limits::BUFFER_SIZE;
     use crate::{Address, Admission, Client, ClientConfig, Server};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1625,7 +1642,7 @@ mod tests {
             if let Some(deadline) = &mut client.links[0].recover_by {
                 *deadline = Instant::now();
             }
-            client.poll_links();
+            client.poll_tcp(SmolInstant::from_millis(8));
             if valid {
                 app.write_u8(9).await.unwrap();
             } else {
@@ -1757,6 +1774,63 @@ mod tests {
         assert!(listener.try_accept().is_none());
         assert_eq!(server.slots.available_permits(), MAX_CONNECTIONS);
         assert_eq!(server.listeners[&1234].tx.capacity(), ACCEPT_BACKLOG);
+    }
+
+    #[tokio::test]
+    async fn half_open_last_slot_is_reclaimed_before_a_racing_replacement_dial() {
+        use futures_util::FutureExt;
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        let mut held = Vec::new();
+        for i in 1..32 {
+            let now = 4 * i;
+            forward(&mut client, &mut server, now);
+            forward(&mut server, &mut client, now + 1);
+            held.push((
+                dial.try_recv().unwrap().unwrap(),
+                listener.try_accept().unwrap(),
+            ));
+            let (result, rx) = oneshot::channel();
+            client.command(Command::Dial { port: 1234, result }).await;
+            dial = rx;
+            forward(&mut client, &mut server, now + 2);
+            forward(&mut server, &mut client, now + 3);
+        }
+        // The last SYN-ACK is in flight: neither endpoint has committed it.
+        let syn_ack = client.device.incoming.pop_front().unwrap();
+        client.start = Instant::now() - Duration::from_millis(128);
+        server.start = client.start;
+        assert_eq!(client.slots.available_permits(), 0);
+        assert_eq!(server.slots.available_permits(), 0);
+        assert!(listener.try_accept().is_none());
+        let (result, rx) = oneshot::channel();
+        client.command(Command::Dial { port: 1234, result }).await;
+        assert!(matches!(rx.await.unwrap(), Err(Error::Capacity)));
+        server.receive_ip(
+            client.key.public_key(),
+            &syn_packet(client.local, server.local, 5),
+        );
+        server.poll_tcp(SmolInstant::from_millis(128));
+        let refusal = server.device.outgoing.pop_front().unwrap();
+        assert!(TcpPacket::new_checked(&refusal[40..]).unwrap().rst());
+        assert_eq!(server.links.len(), MAX_CONNECTIONS);
+        while client.ready.0.notified().now_or_never().is_some() {}
+        drop(dial);
+        assert!(
+            client.ready.0.notified().now_or_never().is_some(),
+            "cancelling the SYN did not wake the actor"
+        );
+        client.device.incoming.push_back(syn_ack);
+        // Simulate select choosing a queued command before the cancellation
+        // wake. The cancelled slot must be free without a timer tick.
+        let (result, mut rx) = oneshot::channel();
+        client.command(Command::Dial { port: 1234, result }).await;
+        for ms in [129, 131, 133] {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        let _connected = rx.try_recv().unwrap().unwrap();
+        let _accepted = listener.try_accept().unwrap();
+        assert!(listener.try_accept().is_none());
     }
 
     #[tokio::test]

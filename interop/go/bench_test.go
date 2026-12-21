@@ -34,7 +34,11 @@ func measure(b *testing.B, role string) measurement {
 	if f.data.Load() < 2*size {
 		b.Fatal("missing relay payload")
 	}
-	b.Logf("%s -> Go: idle %.3fs, %.3f%% core, %.2f wakes/s, %d KiB payload cap/stream, %d KiB peak RSS, %.3f ms close; %d bytes each way", role, s.Seconds, s.CPU, s.Wakes, s.Payload/1024, s.PeakKiB, s.CloseMs, s.Bytes)
+	boundary := "joined close"
+	if role == "reference" {
+		boundary = "cancellation signal only"
+	}
+	b.Logf("%s -> Go: idle %.3fs, %.3f%% core, %.2f wakes/s, %d KiB payload cap/stream, %d KiB peak RSS, %.3f ms %s; %d bytes each way", role, s.Seconds, s.CPU, s.Wakes, s.Payload/1024, s.PeakKiB, s.CloseMs, boundary, s.Bytes)
 	return s
 }
 

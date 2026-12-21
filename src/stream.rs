@@ -1,13 +1,15 @@
 pub(crate) mod limits;
 use crate::PeerKey;
+use limits::BUFFER_SIZE;
 use std::{
+    collections::VecDeque,
     io,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::OwnedSemaphorePermit,
 };
 
@@ -21,8 +23,26 @@ impl futures_util::task::ArcWake for PipeReady {
     }
 }
 
+// A ring never shifts or reallocates when the reader consumes a prefix and
+// the writer fills it again. Only one side can be blocked at once: the
+// reader on empty or the writer on full.
+#[derive(Default)]
+struct Ring {
+    bytes: VecDeque<u8>,
+    closed: bool,
+    waiter: Option<Waker>,
+}
+impl Drop for Ring {
+    fn drop(&mut self) {
+        // Revocation drops the live buffers after releasing the state lock.
+        if let Some(w) = self.waiter.take() {
+            w.wake();
+        }
+    }
+}
+
 struct Live {
-    pipe: DuplexStream,
+    rings: [Ring; 2],
     // Remains charged until both the application and TCP actor release their buffers.
     _slot: Arc<OwnedSemaphorePermit>,
 }
@@ -57,35 +77,80 @@ impl StreamControl {
 pub struct Stream {
     state: Arc<State>,
     peer: PeerKey,
+    rx: usize,
 }
 impl Stream {
     pub(crate) fn is_open(&self) -> bool {
         self.state.lock().unwrap().is_ok()
     }
-    pub(crate) fn new(
-        pipe: DuplexStream,
+    pub(crate) fn pair(
         peer: PeerKey,
         slot: Arc<OwnedSemaphorePermit>,
-    ) -> (Self, StreamControl) {
-        let state = Arc::new(Mutex::new(Ok(Live { pipe, _slot: slot })));
+    ) -> (Self, Self, StreamControl) {
+        let state = Arc::new(Mutex::new(Ok(Live {
+            rings: Default::default(),
+            _slot: slot,
+        })));
         let control = StreamControl {
             peer,
             state: Arc::downgrade(&state),
         };
-        (Self { state, peer }, control)
+        let app = Self {
+            state: state.clone(),
+            peer,
+            rx: 0,
+        };
+        let actor = Self { state, peer, rx: 1 };
+        (app, actor, control)
     }
-    // Revoke and each nonblocking I/O poll are serialized; never hold across await.
+
+    // Serialize each poll with revocation. Never invoke a waker under the lock.
     fn poll_io<T>(
         &self,
-        op: impl FnOnce(Pin<&mut DuplexStream>) -> Poll<io::Result<T>>,
+        channel: usize,
+        cx: &Context<'_>,
+        op: impl FnOnce(&mut Ring) -> Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         let mut state = self.state.lock().unwrap();
         let live = state.as_mut().map_err(|reason| io::Error::from(*reason))?;
-        op(Pin::new(&mut live.pipe))
+        let ring = &mut live.rings[channel];
+        let result = op(ring);
+        if result.is_pending() {
+            if !ring
+                .waiter
+                .as_ref()
+                .is_some_and(|w| w.will_wake(cx.waker()))
+            {
+                let old = ring.waiter.replace(cx.waker().clone());
+                drop(state);
+                drop(old);
+            }
+        } else {
+            let wake = ring.waiter.take();
+            drop(state);
+            if let Some(w) = wake {
+                w.wake();
+            }
+        }
+        result
     }
     /// The identity of the WireGuard peer that authenticated this stream.
     pub fn peer_key(&self) -> PeerKey {
         self.peer
+    }
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        let Ok(live) = state.as_mut() else { return };
+        let wake = live.rings.each_mut().map(|ring| {
+            ring.closed = true;
+            ring.waiter.take()
+        });
+        drop(state);
+        for w in wake.into_iter().flatten() {
+            w.wake();
+        }
     }
 }
 impl AsyncRead for Stream {
@@ -94,7 +159,18 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.poll_io(|pipe| pipe.poll_read(cx, buf))
+        self.poll_io(self.rx, cx, |ring| {
+            let count = buf.remaining().min(ring.bytes.len());
+            if count == 0 && !ring.closed && buf.remaining() != 0 {
+                return Poll::Pending;
+            }
+            let (a, b) = ring.bytes.as_slices();
+            let first = count.min(a.len());
+            buf.put_slice(&a[..first]);
+            buf.put_slice(&b[..count - first]);
+            ring.bytes.drain(..count);
+            Poll::Ready(Ok(()))
+        })
     }
 }
 impl AsyncWrite for Stream {
@@ -103,12 +179,73 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.poll_io(|pipe| pipe.poll_write(cx, buf))
+        self.poll_io(1 - self.rx, cx, |ring| {
+            if ring.closed {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let n = buf.len().min(BUFFER_SIZE - ring.bytes.len());
+            if n == 0 && !buf.is_empty() {
+                return Poll::Pending;
+            }
+            if n > 0 && ring.bytes.capacity() == 0 {
+                ring.bytes.reserve_exact(BUFFER_SIZE);
+            }
+            ring.bytes.extend(&buf[..n]);
+            Poll::Ready(Ok(n))
+        })
     }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_io(|pipe| pipe.poll_flush(cx))
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(
+            self.state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|_| ())
+                .map_err(|kind| io::Error::from(*kind)),
+        )
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_io(|pipe| pipe.poll_shutdown(cx))
+        self.poll_io(1 - self.rx, cx, |ring| {
+            ring.closed = true;
+            Poll::Ready(Ok(()))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::Semaphore,
+    };
+
+    #[tokio::test]
+    async fn repeated_partial_drains_do_not_grow_either_backing_allocation() {
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let key = crate::Identity::generate().public_key();
+        let (mut a, mut b, _) = Stream::pair(key, Arc::new(slot));
+        let data = vec![42; BUFFER_SIZE];
+        a.write_all(&data).await.unwrap();
+        b.write_all(&data).await.unwrap();
+        for n in 1..=512 {
+            let mut chunk = [0; 512];
+            a.read_exact(&mut chunk[..n]).await.unwrap();
+            assert_eq!(chunk[..n], data[..n]);
+            b.write_all(&chunk[..n]).await.unwrap();
+            b.read_exact(&mut chunk[..n]).await.unwrap();
+            assert_eq!(chunk[..n], data[..n]);
+            a.write_all(&chunk[..n]).await.unwrap();
+            let guard = a.state.lock().unwrap();
+            let rings = &guard.as_ref().unwrap().rings;
+            for ring in rings {
+                assert_eq!(ring.bytes.len(), BUFFER_SIZE);
+                assert_eq!(ring.bytes.capacity(), BUFFER_SIZE);
+            }
+        }
+        let mut write = std::pin::pin!(a.write_u8(0));
+        assert!(futures_util::poll!(&mut write).is_pending());
+        drop(b);
+        assert_eq!(write.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
 }
