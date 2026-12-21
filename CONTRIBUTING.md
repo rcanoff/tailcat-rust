@@ -15,6 +15,8 @@ cargo +1.91.0 check --locked --lib
 
 Only reference checks require Go (1.27.4 or newer). From `interop/go`, `go list -m github.com/tailscale/tailcat` must report `github.com/tailscale/tailcat v0.8.0`. Keep test peers outside the crate. Never use public relays for CI or put live addresses or credentials in fixtures.
 
+Run the loopback compatibility matrix on macOS or Linux with `cd interop/go && go test -count=1 -timeout 5m -v ./...`. Prebuild the test-only peer with `cargo +stable build --locked --target-dir target/interop --manifest-path interop/peer/Cargo.toml` from the root on a cold machine. Rust and Go run in separate processes; the harness filters endpoint advertisements and counts relayed data frames. The short idle sample reports runtime parks, not OS timer interrupts.
+
 ## Pull requests
 
 Start from `main` and submit one issue per branch (`feat/<issue>-<topic>`). Link the issue, explain the behavior, include focused regression coverage and report checks and untested platforms. Get an independent review before merging. Discuss protocol, dependency or compiler-floor changes before implementing them.
