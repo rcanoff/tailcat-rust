@@ -20,7 +20,10 @@ use rustls::{
 use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -45,13 +48,75 @@ impl RelayPermit {
         let _idle = self.writing.lock().await;
     }
 }
+// Only the actor enqueues. Each queued or in-flight item holds one reference.
+// The flag survives a session restart, including cancellation mid-write.
+#[derive(Clone, Default)]
+pub(crate) struct Writes(Arc<AtomicBool>);
+
+impl Writes {
+    pub(crate) fn packet(
+        &self,
+        key: [u8; 32],
+        data: Vec<u8>,
+        permit: Arc<RelayPermit>,
+    ) -> Outbound {
+        Outbound::Packet(
+            key,
+            data,
+            permit,
+            Receipt {
+                writes: self.clone(),
+                writing: false,
+            },
+        )
+    }
+
+    pub(crate) fn drain(
+        &mut self,
+        slot: mpsc::Permit<'_, Outbound>,
+        done: watch::Sender<crate::Result<()>>,
+    ) {
+        if Arc::get_mut(&mut self.0).is_some() {
+            // Nothing is queued or being written. Direct-only connections do
+            // not have to wait for an unrelated relay reconnect.
+            self.complete(done);
+        } else {
+            slot.send(Outbound::Drain(self.clone(), done));
+        }
+    }
+
+    fn complete(&self, done: watch::Sender<crate::Result<()>>) {
+        let result = if self.0.swap(false, Ordering::Relaxed) {
+            Err(crate::Error::RelayUnavailable)
+        } else {
+            Ok(())
+        };
+        if done.send(result).is_err() && result.is_err() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) struct Receipt {
+    writes: Writes,
+    writing: bool,
+}
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        if self.writing {
+            self.writes.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) enum Outbound {
-    Packet([u8; 32], Vec<u8>, Arc<RelayPermit>),
-    Drain(watch::Sender<()>),
+    Packet([u8; 32], Vec<u8>, Arc<RelayPermit>, Receipt),
+    Drain(Writes, watch::Sender<crate::Result<()>>),
 }
 
 pub struct DerpConnection {
     pub outgoing: mpsc::Sender<Outbound>,
+    pub(crate) writes: Writes,
     pub incoming: mpsc::Receiver<Packet>,
     task: JoinHandle<()>,
     refresh: Arc<tokio::sync::Notify>,
@@ -110,6 +175,7 @@ pub async fn connect(
     });
     Ok(DerpConnection {
         outgoing,
+        writes: Writes::default(),
         incoming,
         task,
         refresh,
@@ -589,21 +655,22 @@ async fn relay_frames(
     loop {
         tokio::select! {
             packet = outgoing.recv() => {
-                let (destination, packet, permit) = match packet {
+                let (destination, packet, permit, mut receipt) = match packet {
                     None => return Ok(()),
-                    Some(Outbound::Drain(done)) => {
-                        // write_frame_until flushes every frame before the next
-                        // item is dequeued. This marker never goes on the wire.
-                        let _ = done.send(());
+                    Some(Outbound::Drain(writes, done)) => {
+                        // This FIFO marker never goes on the wire.
+                        writes.complete(done);
                         continue;
                     }
-                    Some(Outbound::Packet(key, bytes, grant)) => (key, bytes, grant),
+                    Some(Outbound::Packet(key, bytes, grant, receipt)) => (key, bytes, grant, receipt),
                 };
                 let _writing=permit.writing.lock().await;
                 if permit.revoked.is_cancelled(){continue;}
+                receipt.writing = true;
                 if packet.len() > MAX_PACKET { tracing::warn!(length = packet.len(), "discarding oversized DERP packet"); continue; }
                 let mut body = destination.to_vec(); body.extend(packet);
                 write_frame_until(&mut writer,4,&body,permit.revoked.cancelled()).await?;
+                receipt.writing = false;
             }
             Some(frame)=frames.next()=> {
                 let (kind,body)=frame?;
@@ -703,14 +770,56 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn an_interrupted_relay_write_fails_the_next_drain_across_reconnect() {
+        let (send, mut outgoing) = mpsc::channel(2);
+        let (incoming, _recv) = mpsc::channel(1);
+        let mut writes = Writes::default();
+        let (stream, _stalled) = tokio::io::duplex(8);
+        let (done, mut flushed) = watch::channel(Ok(()));
+        send.try_send(writes.packet([1; 32], vec![7; 64], Arc::default()))
+            .unwrap();
+        writes.drain(send.try_reserve().unwrap(), done);
+        let mut deadline = None;
+        let result = relay_session(
+            BufReader::new(Box::new(stream)),
+            &mut outgoing,
+            &incoming,
+            &mut deadline,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!flushed.has_changed().unwrap());
+        let (stream, _reconnected) = tokio::io::duplex(128);
+        let (session, ()) = tokio::join!(
+            relay_session(
+                BufReader::new(Box::new(stream)),
+                &mut outgoing,
+                &incoming,
+                &mut deadline
+            ),
+            async {
+                flushed.changed().await.unwrap();
+                assert_eq!(*flushed.borrow(), Err(crate::Error::RelayUnavailable));
+                let (done, mut next) = watch::channel(Ok(()));
+                writes.drain(send.try_reserve().unwrap(), done);
+                next.changed().await.unwrap();
+                assert_eq!(*next.borrow(), Ok(()));
+                drop(send);
+            }
+        );
+        session.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn drain_waits_for_the_preceding_frame_on_a_stalled_writer() {
         let (send, mut outgoing) = mpsc::channel(2);
         let (incoming, _recv) = mpsc::channel(1);
         let (stream, mut reader) = tokio::io::duplex(8);
-        let (done, mut flushed) = watch::channel(());
-        send.try_send(Outbound::Packet([1; 32], vec![7; 64], Arc::default()))
+        let mut writes = Writes::default();
+        let (done, mut flushed) = watch::channel(Ok(()));
+        send.try_send(writes.packet([1; 32], vec![7; 64], Arc::default()))
             .unwrap();
-        send.try_send(Outbound::Drain(done)).unwrap();
+        writes.drain(send.try_reserve().unwrap(), done);
         drop(send);
         let mut deadline = None;
         let (result, ()) = tokio::join!(
@@ -730,6 +839,7 @@ mod tests {
                 assert_eq!(kind, 4);
                 assert_eq!(&body[32..], &[7; 64]);
                 flushed.changed().await.unwrap();
+                assert_eq!(*flushed.borrow(), Ok(()));
             }
         );
         result.unwrap();
@@ -752,15 +862,15 @@ mod tests {
                 ),
                 async {
                     let revoked = Arc::new(RelayPermit::default());
-                    send.send(Outbound::Packet([1; 32], vec![1], Arc::default()))
+                    send.send(Writes::default().packet([1; 32], vec![1], Arc::default()))
                         .await
                         .unwrap();
-                    send.send(Outbound::Packet([2; 32], vec![2], revoked.clone()))
+                    send.send(Writes::default().packet([2; 32], vec![2], revoked.clone()))
                         .await
                         .unwrap();
                     // Capacity one: this enqueue requires the writer to have
                     // taken the second packet before we invalidate its grant.
-                    send.send(Outbound::Packet([1; 32], vec![3], Arc::default()))
+                    send.send(Writes::default().packet([1; 32], vec![3], Arc::default()))
                         .await
                         .unwrap();
                     revoked.invalidate().await;
@@ -786,9 +896,9 @@ mod tests {
             let (incoming, _recv) = mpsc::channel(1);
             let peer = [7; 32];
             let prior = Arc::new(RelayPermit::default());
-            send.try_send(Outbound::Packet(peer, vec![1; 1024], prior.clone()))
+            send.try_send(Writes::default().packet(peer, vec![1; 1024], prior.clone()))
                 .unwrap();
-            send.try_send(Outbound::Packet(peer, b"queued".to_vec(), prior.clone()))
+            send.try_send(Writes::default().packet(peer, b"queued".to_vec(), prior.clone()))
                 .unwrap();
             let (stream, mut stalled) = tokio::io::duplex(8);
             let mut deadline = None;
@@ -808,7 +918,7 @@ mod tests {
                 result.is_err(),
                 "a partially written frame requires a fresh session"
             );
-            send.try_send(Outbound::Packet(peer, b"new".to_vec(), Arc::default()))
+            send.try_send(Writes::default().packet(peer, b"new".to_vec(), Arc::default()))
                 .unwrap();
             drop(send);
             let (stream, mut recovered) = tokio::io::duplex(2048);
@@ -965,11 +1075,11 @@ mod tests {
         let mut second = connect(&b, &region, true, None).await.unwrap();
         first
             .outgoing
-            .send(Outbound::Packet(
-                b.public(),
-                b"hello".to_vec(),
-                Arc::default(),
-            ))
+            .send(
+                first
+                    .writes
+                    .packet(b.public(), b"hello".to_vec(), Arc::default()),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -981,11 +1091,11 @@ mod tests {
         );
         second
             .outgoing
-            .send(Outbound::Packet(
-                a.public(),
-                b"world".to_vec(),
-                Arc::default(),
-            ))
+            .send(
+                second
+                    .writes
+                    .packet(a.public(), b"world".to_vec(), Arc::default()),
+            )
             .await
             .unwrap();
         assert_eq!(

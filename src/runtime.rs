@@ -114,7 +114,8 @@ impl Handle {
                 .await
                 .map_err(|_| Error::Closed)?;
             let mut flushed = rx.await.map_err(|_| Error::Closed)?;
-            flushed.changed().await.map_err(|_| Error::Closed)
+            flushed.changed().await.map_err(|_| Error::Closed)?;
+            *flushed.borrow()
         })
         .await
         .map_err(|_| Error::TimedOut)?
@@ -162,7 +163,7 @@ pub(crate) enum Command {
         disco: bool,
         result: oneshot::Sender<Result<PingResult>>,
     },
-    Drain(oneshot::Sender<watch::Receiver<()>>),
+    Drain(oneshot::Sender<watch::Receiver<crate::Result<()>>>),
 }
 enum Delivery {
     Dial(oneshot::Sender<crate::Result<Stream>>),
@@ -256,7 +257,7 @@ pub(crate) struct Actor {
     pings: Vec<PendingPing>,
     // Transactions bind a direct-path candidate to an authenticated pong.
     probes: HashMap<[u8; 12], ([u8; 32], SocketAddr, Instant)>,
-    drain: Option<watch::Sender<()>>,
+    drain: Option<watch::Sender<crate::Result<()>>>,
     last_stun: Instant,
     last_registration: Instant,
     recovery_timeout: Duration,
@@ -454,7 +455,7 @@ impl Actor {
                 permit = outgoing.reserve(), if self.drain_ready() => {
                     let permit = permit.map_err(|_| Error::RelayUnavailable)?;
                     if let Some(done) = self.drain.take() {
-                        permit.send(derp::Outbound::Drain(done));
+                        self.relay.writes.drain(permit, done);
                     }
                 }
                 packet = self.relay.incoming.recv() => {
@@ -723,7 +724,7 @@ impl Actor {
             Command::Drain(tx) => {
                 // One signal per drain cycle, regardless of how many callers
                 // time out or cancel while a TCP stream is still open.
-                let drain = self.drain.get_or_insert_with(|| watch::Sender::new(()));
+                let drain = self.drain.get_or_insert_with(|| watch::Sender::new(Ok(())));
                 let _ = tx.send(drain.subscribe());
             }
         }
@@ -986,11 +987,13 @@ impl Actor {
         self.send_relay(key, packet.into());
     }
     fn send_relay(&self, key: [u8; 32], packet: Vec<u8>) {
-        let grant = self.peers[&key].grant.clone();
-        let _ = self
-            .relay
-            .outgoing
-            .try_send(derp::Outbound::Packet(key, packet, grant));
+        if let Ok(slot) = self.relay.outgoing.try_reserve() {
+            slot.send(
+                self.relay
+                    .writes
+                    .packet(key, packet, self.peers[&key].grant.clone()),
+            );
+        }
     }
     fn poll_tcp(&mut self, now: SmolInstant) {
         // smoltcp emits the final handshake ACK on egress. Commit delivery
@@ -2352,7 +2355,7 @@ mod tests {
         let Some(Command::Drain(tx)) = rx.recv().await else {
             panic!()
         };
-        let (writer, wait) = watch::channel(());
+        let (writer, wait) = watch::channel(Ok(()));
         tx.send(wait).unwrap();
         assert_eq!(pending.await, Err(Error::TimedOut));
         assert!(writer.is_closed());
@@ -2363,9 +2366,9 @@ mod tests {
         let Some(Command::Drain(tx)) = rx.recv().await else {
             panic!()
         };
-        let (writer, wait) = watch::channel(());
+        let (writer, wait) = watch::channel(Ok(()));
         tx.send(wait).unwrap();
-        writer.send(()).unwrap();
+        writer.send(Ok(())).unwrap();
         ready.await.unwrap();
         assert!(start.elapsed() < budget);
     }
@@ -2401,7 +2404,7 @@ mod tests {
     #[tokio::test]
     async fn full_relay_queue_cannot_stall_meow_or_close() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
-        let (mut actor, _handle) = Actor::new(
+        let (mut actor, mut handle) = Actor::new(
             Identity::generate(),
             region,
             Some(ServerConfig {
@@ -2417,15 +2420,10 @@ mod tests {
         let peer = Identity::generate();
         actor.add_peer(peer.public(), peer.discovery_key());
         actor.server = Some(peer.public());
-        let (outgoing, _receiver) = mpsc::channel(1);
-        outgoing
-            .try_send(derp::Outbound::Packet(
-                peer.public(),
-                vec![],
-                Arc::default(),
-            ))
-            .unwrap();
-        actor.relay.outgoing = outgoing;
+        let (outgoing, mut receiver) = mpsc::channel(1);
+        // Keep the original relay session alive while its outbound queue is stalled.
+        let _session = std::mem::replace(&mut actor.relay.outgoing, outgoing);
+        actor.send_relay(peer.public(), vec![]);
         let (result, _received) = oneshot::channel();
         let mut ping = PendingPing {
             started: Instant::now(),
@@ -2446,8 +2444,20 @@ mod tests {
         )
         .await
         .expect("full relay queue stalled peer registration");
-        actor.cancel.cancel();
-        tokio::time::timeout(Duration::from_millis(200), actor.run())
+        handle.task = Some(tokio::spawn(async move { actor.run().await }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut stalled = std::pin::pin!(handle.drain(Duration::from_millis(100)));
+            assert!(futures_util::poll!(&mut stalled).is_pending());
+            assert_eq!(handle.status().await.unwrap().active_tcp_connections, 0);
+            assert_eq!(stalled.await, Err(Error::TimedOut));
+            // No writer is polling the channel during a reconnect. Once
+            // there is no preceding work, drain must not depend on it.
+            drop(receiver.try_recv().unwrap());
+            handle.drain(Duration::from_millis(250)).await.unwrap();
+        })
+        .await
+        .expect("relay backpressure stalled the endpoint actor");
+        tokio::time::timeout(Duration::from_secs(1), handle.close())
             .await
             .expect("actor failed to close")
             .unwrap();
