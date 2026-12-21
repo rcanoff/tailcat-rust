@@ -37,7 +37,7 @@ mod listener_tests {
             .unwrap();
             let mut listener = server.listen("tcp", 0).await.unwrap();
             let port = listener.port();
-            let client = Client::connect(&server.tailcat_addr(), None, None)
+            let client = Client::connect(ClientConfig::new(server.address()).approve_embedded())
                 .await
                 .unwrap();
             let mut stream = client.dial_tcp_port(port).await.unwrap();
@@ -64,9 +64,9 @@ mod listener_tests {
         .await
         .unwrap();
         let mut listener = server.listen("tcp", 1234).await.unwrap();
-        let mut address = protocol::parse_addr(&server.tailcat_addr()).unwrap();
-        address.preshared_key = Some([99; 32]);
-        let client = Client::connect(&address.addr().unwrap(), None, None)
+        let mut address = server.address();
+        address.0.preshared_key = Some([99; 32]);
+        let client = Client::connect(ClientConfig::new(address).approve_embedded())
             .await
             .unwrap();
         assert!(

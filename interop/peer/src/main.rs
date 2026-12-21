@@ -5,10 +5,11 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
-use tailcat::{Client, Server, ServerConfig};
+use tailcat::{Address, Client, ClientConfig, Error, Identity, Server, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 static PARKS: AtomicUsize = AtomicUsize::new(0);
+static BLOCKING_THREADS: AtomicUsize = AtomicUsize::new(0);
 const SIZE: usize = 2 << 20;
 
 fn main() -> Result<()> {
@@ -16,6 +17,9 @@ fn main() -> Result<()> {
     io::stdin().read_line(&mut input)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .on_thread_start(|| {
+            BLOCKING_THREADS.fetch_add(1, Ordering::Relaxed);
+        })
         .on_thread_park(|| {
             PARKS.fetch_add(1, Ordering::Relaxed);
         })
@@ -23,7 +27,22 @@ fn main() -> Result<()> {
         .block_on(async {
             match std::env::var("TAILCAT_TEST_ROLE")?.as_str() {
                 "server" => server(input.trim()).await,
-                "client" => client(input.trim()).await,
+                "client" => {
+                    client(ClientConfig::new(Address::parse(input.trim())?).approve_embedded())
+                        .await
+                }
+                "map" => {
+                    let (url, addr) = input
+                        .trim()
+                        .split_once(' ')
+                        .ok_or_else(|| anyhow::anyhow!("missing map URL"))?;
+                    let mut config = ClientConfig::new(Address::parse(addr)?);
+                    config.derp_map_url = Some(url.to_owned());
+                    client(config).await
+                }
+                role @ ("unapproved" | "invalid-tls" | "wrong-psk") => {
+                    refusal(role, input.trim()).await
+                }
                 "fixture" => fixture(input.trim()),
                 _ => bail!("unknown test role"),
             }
@@ -31,15 +50,46 @@ fn main() -> Result<()> {
 }
 
 fn fixture(input: &str) -> Result<()> {
-    let Ok(info) = tailcat::parse_addr(input) else {
+    let Ok(info) = Address::parse_allowing_no_psk(input) else {
         println!("rejected");
         return Ok(());
     };
-    let key = tailcat::PrivateKey([0x40; 32]);
-    ensure!(info.server_public == key.public());
-    ensure!(info.server_disco_public == Some(key.disco_public()));
-    ensure!(key.public() != key.disco_public());
-    println!("{}", info.addr()?);
+    let key = Identity::from_secret([0x40; 32])?;
+    ensure!(info.peer_key() == key.public_key());
+    ensure!(info.discovery_key() == key.discovery_key());
+    println!("{}", info.encode());
+    Ok(())
+}
+
+async fn refusal(role: &str, input: &str) -> Result<()> {
+    let config = ClientConfig::new(Address::parse(input)?);
+    match role {
+        "unapproved" => {
+            ensure!(matches!(
+                Client::connect(config).await,
+                Err(Error::UnapprovedRelay)
+            ));
+            // On a fresh current-thread runtime Tokio resolves "localhost" using
+            // a blocking worker; the Go side independently counts TCP accepts.
+            ensure!(BLOCKING_THREADS.load(Ordering::Relaxed) == 0);
+        }
+        "invalid-tls" => ensure!(matches!(
+            Client::connect(config.approve_embedded()).await,
+            Err(Error::Tls)
+        )),
+        "wrong-psk" => {
+            let client = Client::connect(config.approve_embedded()).await?;
+            client.ping().await?;
+            ensure!(
+                tokio::time::timeout(Duration::from_secs(1), client.dial_tcp_port(1234))
+                    .await
+                    .is_err()
+            );
+            client.close().await;
+        }
+        _ => bail!("invalid refusal case"),
+    }
+    println!("{}", json!({"ok":true}));
     Ok(())
 }
 
@@ -50,7 +100,7 @@ async fn server(input: &str) -> Result<()> {
     })
     .await?;
     let mut listener = server.listen("tcp", 1234).await?;
-    println!("{}", server.tailcat_addr());
+    println!("{}", server.address().encode());
     let mut stream = listener.accept().await?;
     receive(&mut stream, 53).await?;
     send(&mut stream, 167).await?;
@@ -66,8 +116,8 @@ async fn server(input: &str) -> Result<()> {
     Ok(())
 }
 
-async fn client(addr: &str) -> Result<()> {
-    let client = Client::connect(addr, None, None).await?;
+async fn client(config: ClientConfig) -> Result<()> {
+    let client = Client::connect(config).await?;
     let mut stream = client.dial_tcp_port(1234).await?;
     tokio::time::sleep(Duration::from_millis(250)).await;
     let start = usage()?.0;

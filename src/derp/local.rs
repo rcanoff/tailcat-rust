@@ -44,11 +44,14 @@ pub async fn start_local_relay() -> Result<(Region, LocalRelayGuard)> {
             ipv6: "none".into(),
             stun_port: -1,
             derp_port: i32::from(port),
-            insecure_for_tests: true,
+            cert_name: format!(
+                "sha256-raw:{}",
+                hex::encode(Sha256::digest(certified.cert.der()))
+            ),
             ..Default::default()
         }],
     };
-    let key = PrivateKey::new();
+    let key = Identity::generate();
     let clients: Arc<
         tokio::sync::Mutex<std::collections::HashMap<[u8; 32], mpsc::Sender<Packet>>>,
     > = Arc::default();
@@ -85,7 +88,7 @@ type LocalClients =
 
 async fn local_relay_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
-    key: PrivateKey,
+    key: Identity,
     clients: LocalClients,
 ) -> Result<()> {
     let mut greeting = DERP_MAGIC.to_vec();

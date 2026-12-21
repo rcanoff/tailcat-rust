@@ -3,9 +3,11 @@
 //! Unpublished extraction for interoperability verification. These reference
 //! interfaces are not the library's stable API.
 
-pub mod derp;
-pub mod protocol;
+mod derp;
+mod error;
+mod protocol;
 pub mod runtime;
 
-pub use protocol::{PrivateKey, parse_addr};
-pub use runtime::{Client, Server, ServerConfig};
+pub use error::{Error, Result};
+pub use protocol::{Address, Identity, Node, PeerKey, Region};
+pub use runtime::{Client, ClientConfig, Server, ServerConfig};
