@@ -523,19 +523,16 @@ impl Actor {
             self.send_relay(key, frame.to_vec());
         }
     }
-    fn dial_address(&mut self) -> IpEndpoint {
-        loop {
-            let port = self.next_port;
-            self.next_port = port.checked_add(1).unwrap_or(32768);
-            if !self.links.iter().any(|link| link.flow.0.port == port) {
-                return IpEndpoint::new(self.local.into(), port);
-            }
+    fn dial_address(&self, mut port: u16) -> IpEndpoint {
+        while self.links.iter().any(|link| link.flow.0.port == port) {
+            port = port.wrapping_add(1) | 0x8000;
         }
+        IpEndpoint::new(self.local.into(), port)
     }
     // After a process restart the opposite endpoint can still own the old
     // tuple. Try one other port, only while the original SYN is unaccepted.
     // Retain the delivery channel, absolute dial deadline and capacity slot.
-    fn retry_stalled_syns(&mut self) {
+    fn retry_stalled_syns(&mut self, now: SmolInstant) {
         for i in 0..self.links.len() {
             let link = &self.links[i];
             if link.retried_syn
@@ -545,11 +542,17 @@ impl Actor {
             {
                 continue;
             }
-            let local = self.dial_address();
+            // Use the opposite half of the ephemeral range, not a neighbor
+            // that a previous instance likely allocated in the same burst.
+            let local = self.dial_address(link.flow.0.port ^ 0x4000);
             let link = &mut self.links[i];
-            let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
-            socket.abort();
-            socket
+            self.sockets.get_mut::<tcp::Socket>(link.socket).abort();
+            // connect() clears the old tuple. Dispatch its RST first to free
+            // the peer's half-open reservation before the next SYN.
+            self.iface
+                .poll_egress(now, &mut self.device, &mut self.sockets);
+            self.sockets
+                .get_mut::<tcp::Socket>(link.socket)
                 .connect(self.iface.context(), link.flow.1, local)
                 .expect("valid peer and fresh local port");
             link.flow.0 = local;
@@ -602,7 +605,8 @@ impl Actor {
                 };
                 let peer = self.server.expect("dial is client-only");
                 let target = IpEndpoint::new(protocol::tc_addr_for_key(&peer).into(), remote);
-                let local = self.dial_address();
+                let local = self.dial_address(self.next_port);
+                self.next_port = local.port.wrapping_add(1) | 0x8000;
                 let mut socket = new_socket();
                 if socket.connect(self.iface.context(), target, local).is_err() {
                     let _ = result.send(Err(Error::ConnectionRefused));
@@ -927,6 +931,10 @@ impl Actor {
         self.listeners.retain(|_, q| !q.tx.is_closed());
         let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
         self.poll_tcp(now);
+        let timers_due = self.last_timers.elapsed() >= Duration::from_millis(250);
+        if timers_due && self.server.is_some() {
+            self.retry_stalled_syns(now);
+        }
         while let Some(packet) = self.device.outgoing.pop_front() {
             if packet.len() < 40 {
                 continue;
@@ -951,12 +959,9 @@ impl Actor {
                 }
             }
         }
-        if self.last_timers.elapsed() >= Duration::from_millis(250) {
+        if timers_due {
             self.last_timers = Instant::now();
             self.retry_registration();
-            if self.server.is_some() {
-                self.retry_stalled_syns();
-            }
             for key in self.peers.keys().copied().collect::<Vec<_>>() {
                 let mut buf = vec![0; 65536 + 128];
                 if let TunnResult::WriteToNetwork(b) = self
@@ -1542,7 +1547,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restarted_dial_can_reselect_an_occupied_source_port_once() {
+    async fn port_retry_releases_the_old_syn_before_using_the_last_listener_slot() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        let delayed = client.device.incoming.pop_front().unwrap();
+        let queue = server.listeners[&1234].tx.clone();
+        let _held = queue.try_reserve_many(ACCEPT_BACKLOG - 1).unwrap();
+        assert_eq!(queue.capacity(), 0);
+        client.links[0].started -= Duration::from_secs(4);
+        client.retry_stalled_syns(SmolInstant::from_millis(3));
+        // Flush this turn's reset before the replacement SYN is eligible.
+        while let Some(packet) = client.device.outgoing.pop_front() {
+            server.receive_ip(client.key.public_key(), &packet);
+        }
+        server.poll_tcp(SmolInstant::from_millis(4));
+        assert_eq!(queue.capacity(), 1);
+        client.receive_ip(server.key.public_key(), &delayed);
+        for ms in (5..13).step_by(2) {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let mut accepted = listener.try_accept().unwrap();
+        app.write_u8(33).await.unwrap();
+        forward(&mut client, &mut server, 13);
+        forward(&mut server, &mut client, 14);
+        assert_eq!(accepted.read_u8().await.unwrap(), 33);
+        assert!(listener.try_accept().is_none());
+    }
+
+    #[tokio::test]
+    async fn restarted_dial_skips_two_occupied_adjacent_ports() {
         let (mut client, mut server, mut listener, mut first) = pending_tcp().await;
         forward(&mut client, &mut server, 3);
         forward(&mut server, &mut client, 4);
@@ -1550,28 +1584,43 @@ mod tests {
         let _still_open = listener.try_accept().unwrap();
         let old = client.links.pop().unwrap();
         client.sockets.remove(old.socket);
+        let (result, mut adjacent) = oneshot::channel();
+        client.command(Command::Dial { port: 1234, result }).await;
+        for ms in (5..11).step_by(2) {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        let _adjacent = adjacent.try_recv().unwrap().unwrap();
+        let _other_open = listener.try_accept().unwrap();
+        let neighbor = client.links.pop().unwrap();
+        client.sockets.remove(neighbor.socket);
+        assert_eq!(
+            neighbor.flow.0.port,
+            old.flow.0.port.wrapping_add(1) | 0x8000
+        );
         client.next_port = old.flow.0.port;
         let (result, mut second) = oneshot::channel();
         client.command(Command::Dial { port: 1234, result }).await;
         assert_eq!(old.flow, client.links[0].flow);
-        forward(&mut client, &mut server, 5);
-        server.poll_tcp(SmolInstant::from_millis(6));
+        forward(&mut client, &mut server, 11);
+        server.poll_tcp(SmolInstant::from_millis(12));
         assert!(listener.try_accept().is_none());
         client.links[0].started -= Duration::from_secs(4);
-        client.retry_stalled_syns();
+        client.retry_stalled_syns(SmolInstant::from_millis(13));
         let new_flow = client.links[0].flow;
         assert_ne!(old.flow, new_flow);
-        client.retry_stalled_syns();
+        assert_ne!(neighbor.flow, new_flow);
+        client.retry_stalled_syns(SmolInstant::from_millis(14));
         assert_eq!(client.links[0].flow, new_flow);
-        for ms in (7..15).step_by(2) {
+        for ms in (15..23).step_by(2) {
             forward(&mut client, &mut server, ms);
             forward(&mut server, &mut client, ms + 1);
         }
         let mut app = second.try_recv().unwrap().unwrap();
         let mut accepted = listener.try_accept().unwrap();
         app.write_u8(8).await.unwrap();
-        forward(&mut client, &mut server, 15);
-        forward(&mut server, &mut client, 16);
+        forward(&mut client, &mut server, 23);
+        forward(&mut server, &mut client, 24);
         assert_eq!(accepted.read_u8().await.unwrap(), 8);
         assert!(listener.try_accept().is_none());
     }
