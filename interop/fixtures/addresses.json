@@ -1,0 +1,37 @@
+[
+  {
+    "Name": "embedded",
+    "Go": "tcpGFwWCDXtegdM25XixO41wboLQYeMDjJa85mzc9Q1Wa5bdu6EGFrWCDFR9lg2ddF_qug7Xju2J2aKWIqYWdzKxxSvbCH977xVGFxWCABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIGFygaFhToGlYWhtcmVsYXkuaW52YWxpZGE0aTEyNy4wLjAuMWE2ZG5vbmVhcyBhZBkg-w",
+    "Rust": "tcpGFwWCDXtegdM25XixO41wboLQYeMDjJa85mzc9Q1Wa5bdu6EGFrWCDFR9lg2ddF_qug7Xju2J2aKWIqYWdzKxxSvbCH977xVGFxWCABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIGFygaFhToGlYWhtcmVsYXkuaW52YWxpZGE0aTEyNy4wLjAuMWE2ZG5vbmVhcyBhZBkg-w",
+    "ReferenceRust": "classic",
+    "Policy": "classic"
+  },
+  {
+    "Name": "region-id",
+    "Go": "tcpGFwWCDXtegdM25XixO41wboLQYeMDjJa85mzc9Q1Wa5bdu6EGFrWCDFR9lg2ddF_qug7Xju2J2aKWIqYWdzKxxSvbCH977xVGFxWCABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIGFpBw",
+    "Rust": "tcpGFwWCDXtegdM25XixO41wboLQYeMDjJa85mzc9Q1Wa5bdu6EGFrWCDFR9lg2ddF_qug7Xju2J2aKWIqYWdzKxxSvbCH977xVGFxWCABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fIGFpBw",
+    "ReferenceRust": "classic",
+    "Policy": "classic"
+  },
+  {
+    "Name": "no-psk",
+    "Go": "tco2FwWCDXtegdM25XixO41wboLQYeMDjJa85mzc9Q1Wa5bdu6EGFrWCDFR9lg2ddF_qug7Xju2J2aKWIqYWdzKxxSvbCH977xVGFpBw",
+    "Rust": "tco2FwWCDXtegdM25XixO41wboLQYeMDjJa85mzc9Q1Wa5bdu6EGFrWCDFR9lg2ddF_qug7Xju2J2aKWIqYWdzKxxSvbCH977xVGFpBw",
+    "ReferenceRust": "classic",
+    "Policy": "opt-in"
+  },
+  {
+    "Name": "hybrid",
+    "Go": "tcpWFwWCDXtegdM25XixO41wboLQYeMDjJa85mzc9Q1Wa5bdu6EGFrWCDFR9lg2ddF_qug7Xju2J2aKWIqYWdzKxxSvbCH977xVGFxUAECAwQFBgcICQoLDA0ODxBhefVhaQc",
+    "Rust": "",
+    "ReferenceRust": "rejected",
+    "Policy": "reject-hybrid"
+  },
+  {
+    "Name": "hybrid-no-psk",
+    "Go": "tcpGFwWCDXtegdM25XixO41wboLQYeMDjJa85mzc9Q1Wa5bdu6EGFrWCDFR9lg2ddF_qug7Xju2J2aKWIqYWdzKxxSvbCH977xVGF59WFpBw",
+    "Rust": "",
+    "ReferenceRust": "treated-as-classic",
+    "Policy": "reject-hybrid"
+  }
+]
