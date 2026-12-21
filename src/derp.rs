@@ -394,13 +394,16 @@ async fn relay_session(
     recovering: &mut Option<tokio::time::Instant>,
 ) -> Result<()> {
     let healthy = tokio::sync::Notify::new();
-    let mut session = std::pin::pin!(relay_frames(stream, outgoing, incoming, &healthy));
-    if let Some(deadline) = *recovering {
+    let deadline = *recovering;
+    let mut session = std::pin::pin!(relay_frames(
+        stream, outgoing, incoming, recovering, &healthy
+    ));
+    if let Some(deadline) = deadline {
         // Bound the entire session, including writes and channel backpressure.
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(deadline) => bail!("relay recovery timed out"),
-            _ = healthy.notified() => *recovering = None,
+            _ = healthy.notified() => (),
             result = &mut session => return result,
         }
     }
@@ -411,6 +414,7 @@ async fn relay_frames(
     stream: RelayStream,
     outgoing: &mut mpsc::Receiver<Packet>,
     incoming: &mpsc::Sender<Packet>,
+    recovering: &mut Option<tokio::time::Instant>,
     healthy: &tokio::sync::Notify,
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -456,7 +460,8 @@ async fn relay_frames(
                         // Authentication alone isn't recovery. Require a live round trip
                         // after the first heartbeat interval, not just an open socket.
                         pending = None;
-                        healthy.notify_one();
+                        // Commit before polling a possible buffered restart or EOF.
+                        if recovering.take().is_some() { healthy.notify_one(); }
                     }
                     0x14 if !body.is_empty() => tracing::warn!("DERP health warning"),
                     0x15 => bail!("DERP server restarting"),
@@ -555,6 +560,27 @@ mod tests {
         }
         assert!(start.elapsed() >= Duration::from_secs(45));
         assert!(start.elapsed() < Duration::from_secs(46));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matched_heartbeat_resets_recovery_before_a_buffered_restart() {
+        let (_send, mut outgoing) = mpsc::channel(1);
+        let (incoming, _recv) = mpsc::channel(1);
+        let mut recovering = Some(tokio::time::Instant::now() + Duration::from_secs(17));
+        let (socket, mut relay) = tokio::io::duplex(128);
+        let stream = BufReader::new(Box::new(socket) as Box<dyn IoStream>);
+        let restart = async {
+            let (kind, ping) = read_frame(&mut relay).await.unwrap();
+            assert_eq!(kind, 0x12);
+            write_frame(&mut relay, 0x13, &ping).await.unwrap();
+            write_frame(&mut relay, 0x15, &[]).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            relay_session(stream, &mut outgoing, &incoming, &mut recovering),
+            restart
+        );
+        assert!(result.is_err());
+        assert!(recovering.is_none());
     }
 
     #[tokio::test(start_paused = true)]
