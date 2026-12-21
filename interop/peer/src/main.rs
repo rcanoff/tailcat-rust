@@ -88,8 +88,13 @@ fn main() -> Result<()> {
                             Client::connect(config).await,
                             Err(Error::UnapprovedRelay)
                         )),
-                        "proxy-denied" | "proxy-truncated" | "proxy-no-ipv4" | "proxy-no-ipv6"
-                        | "proxy-mapped" | "proxy-mapped-host" => ensure!(matches!(
+                        "proxy-denied"
+                        | "proxy-truncated"
+                        | "proxy-delayed-denial"
+                        | "proxy-no-ipv4"
+                        | "proxy-no-ipv6"
+                        | "proxy-mapped"
+                        | "proxy-mapped-host" => ensure!(matches!(
                             Client::connect(config).await,
                             Err(Error::ProxyUnavailable)
                         )),

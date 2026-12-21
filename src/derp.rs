@@ -292,46 +292,53 @@ async fn connect_proxy(proxy: SocketAddr, node: &Node) -> Result<TcpStream> {
         .map(|ip| SocketAddr::new(ip, port).to_string())
         .unwrap_or_else(|| authority(&node.host_name, port));
     let Some(other) = v6.filter(|ip| v4.is_some() && Some(*ip) != v4) else {
-        return tunnel(proxy, &primary)
+        return connect_response(request_connect(proxy, &primary).await)
             .await?
             .context("proxy cannot reach relay");
     };
-    // Stagger the alternate literal, but keep both viable until the common
-    // node deadline. A proxy policy denial is terminal, not a routing failure.
+    // Race only until the first response byte. Once a proxy starts replying,
+    // parse its entire decision before considering any alternate. The node
+    // deadline bounds both the race and a stalled or truncated response.
     let alternate = SocketAddr::new(other, port).to_string();
-    let first = tunnel(proxy, &primary);
+    let first = request_connect(proxy, &primary);
     tokio::pin!(first);
-    let second = tunnel(proxy, &alternate);
+    let second = request_connect(proxy, &alternate);
     tokio::pin!(second);
     let (result, remaining) = match timeout(Duration::from_millis(250), &mut first).await {
         Ok(result) => (result, second),
         Err(_) => tokio::select! {
+            biased;
             result = &mut first => (result, second),
             result = &mut second => (result, first),
         },
     };
-    match result? {
+    match connect_response(result).await? {
         Some(stream) => Ok(stream),
-        None => remaining.await?.context("proxy cannot reach relay"),
+        None => connect_response(remaining.await)
+            .await?
+            .context("proxy cannot reach relay"),
     }
 }
-async fn tunnel(proxy: SocketAddr, target: &str) -> Result<Option<TcpStream>> {
-    match request_connect(proxy, target).await {
-        Ok((200, stream)) => Ok(Some(stream)),
-        Ok((502..=504, _)) => Ok(None),
-        Ok(_) => bail!("proxy refused CONNECT"),
-        Err(e) if e.is::<std::io::Error>() => Ok(None),
-        Err(e) => Err(e),
+async fn connect_response(ready: std::io::Result<TcpStream>) -> Result<Option<TcpStream>> {
+    let Ok(mut stream) = ready else {
+        return Ok(None);
+    };
+    match http_headers(&mut stream).await?.0 {
+        200 => Ok(Some(stream)),
+        502..=504 => Ok(None),
+        _ => bail!("proxy refused CONNECT"),
     }
 }
-async fn request_connect(proxy: SocketAddr, target: &str) -> Result<(u16, TcpStream)> {
+async fn request_connect(proxy: SocketAddr, target: &str) -> std::io::Result<TcpStream> {
     let mut stream = TcpStream::connect(proxy).await?;
     stream.set_nodelay(true)?;
     stream
         .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
         .await?;
-    let (status, _) = http_headers(&mut stream).await?;
-    Ok((status, stream))
+    if stream.peek(&mut [0]).await? == 0 {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(stream)
 }
 fn authority(host: &str, port: u16) -> String {
     if host.contains(':') {
@@ -459,13 +466,7 @@ async fn http_headers<R: AsyncRead + Unpin>(stream: &mut R) -> Result<(u16, Stri
         if headers.len() >= 16384 {
             bail!("DERP HTTP headers too large");
         }
-        match stream.read_u8().await {
-            Ok(byte) => headers.push(byte),
-            // Only a failure before any response is a transport failure.
-            // A partial status or header block must never authorize a retry.
-            Err(_) if !headers.is_empty() => bail!("truncated HTTP response"),
-            Err(error) => return Err(error.into()),
-        }
+        headers.push(stream.read_u8().await?);
     }
     let text = String::from_utf8(headers).context("invalid HTTP headers")?;
     let mut status = text
