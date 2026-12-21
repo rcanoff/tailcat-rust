@@ -150,6 +150,10 @@ func goPeer(ctx context.Context, role string) error {
 	if !scan.Scan() {
 		return io.ErrUnexpectedEOF
 	}
+	path := role == "path-server" || role == "path-client"
+	if path {
+		role = role[len("path-"):]
+	}
 	if role == "server" || role == "identity" {
 		var region tailcfg.DERPRegion
 		if err := json.Unmarshal(scan.Bytes(), &region); err != nil {
@@ -176,6 +180,13 @@ func goPeer(ctx context.Context, role string) error {
 		if err != nil {
 			return err
 		}
+		if path {
+			if err := echoPath(ctx, conn); err != nil {
+				return err
+			}
+			ln.Close()
+			return s.DrainTCP(ctx)
+		}
 		if err := exchange(ctx, conn, false); err != nil {
 			return err
 		}
@@ -192,6 +203,12 @@ func goPeer(ctx context.Context, role string) error {
 	conn, err := c.DialTCPPort(ctx, 1234)
 	if err != nil {
 		return err
+	}
+	if path {
+		if err := echoPath(ctx, conn); err != nil {
+			return err
+		}
+		return c.DrainTCP(ctx)
 	}
 	if err := exchange(ctx, conn, true); err != nil {
 		return err

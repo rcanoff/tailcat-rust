@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 pub struct ClientConfig {
     address: Address,
     approved: bool,
-    pub relay_only: bool,
+    pub udp: crate::UdpMode,
     pub identity: Identity,
     pub derp_map_url: Option<String>,
 }
@@ -22,7 +22,7 @@ impl ClientConfig {
         Self {
             address,
             approved: false,
-            relay_only: false,
+            udp: crate::UdpMode::Auto,
             identity: Identity::generate(),
             derp_map_url: None,
         }
@@ -53,7 +53,7 @@ impl Client {
         region.validate()?;
         let key = config.identity;
         let public_key = key.public_key();
-        let handle = Actor::start(key, region, None, Some(info), config.relay_only)
+        let handle = Actor::start(key, region, None, Some(info), config.udp)
             .await
             .map_err(connection_error)?;
         let client = Self { handle, public_key };
@@ -62,6 +62,10 @@ impl Client {
     }
     pub fn public_key(&self) -> PeerKey {
         self.public_key
+    }
+    /// Selected route for a known peer. Direct paths expire without fresh proof.
+    pub fn path(&self, peer: PeerKey) -> Option<crate::Path> {
+        self.handle.path(peer)
     }
     pub async fn status(&self) -> Result<RuntimeStatus> {
         self.handle.status().await

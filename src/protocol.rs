@@ -295,14 +295,15 @@ pub struct Node {
 }
 
 impl Node {
-    pub(crate) fn stun_target(&self) -> Option<(&str, u16)> {
-        if self.stun_port < 0 || self.ipv4 == "none" {
+    pub(crate) fn stun_target(&self, v6: bool) -> Option<(&str, u16)> {
+        let address = if v6 { &self.ipv6 } else { &self.ipv4 };
+        if self.stun_port < 0 || address == "none" {
             return None;
         }
-        let host = if self.ipv4.is_empty() {
+        let host = if address.is_empty() {
             &self.host_name
         } else {
-            &self.ipv4
+            address
         };
         Some((
             host,
@@ -831,18 +832,19 @@ pub async fn pick_best_region(dm: &DerpMap) -> Option<i64> {
         for node in region
             .nodes
             .iter()
-            .filter(|n| n.stun_target().is_some())
+            .filter(|n| n.stun_target(false).is_some())
             .take(2)
         {
             let id = *id;
             let node = node.clone();
             tasks.spawn(async move {
                 tokio::time::timeout(Duration::from_secs(2), async {
-                    let target =
-                        tokio::net::lookup_host(node.stun_target().expect("filtered STUN target"))
-                            .await?
-                            .find(SocketAddr::is_ipv4)
-                            .ok_or_else(|| anyhow!("no IPv4 STUN address"))?;
+                    let target = tokio::net::lookup_host(
+                        node.stun_target(false).expect("filtered STUN target"),
+                    )
+                    .await?
+                    .find(SocketAddr::is_ipv4)
+                    .ok_or_else(|| anyhow!("no IPv4 STUN address"))?;
                     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
                     let mut request = [0u8; 20];
                     request[1] = 1;

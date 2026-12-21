@@ -28,6 +28,32 @@ fn main() -> Result<()> {
         .build()?
         .block_on(async {
             match std::env::var("TAILCAT_TEST_ROLE")?.as_str() {
+                role @ ("path-server" | "path-client") => {
+                    if role == "path-server" {
+                        let server = Server::start(ServerConfig {
+                            region: Some(serde_json::from_str(input.trim())?),
+                            admission: Admission::Any,
+                            udp: tailcat::UdpMode::StunOnly,
+                            ..Default::default()
+                        })
+                        .await?;
+                        let mut listener = server.listen(1234).await?;
+                        println!("{}", server.address().encode());
+                        path_exchange(listener.accept().await?, |key| server.path(key)).await?;
+                        server.drain_tcp(Duration::from_secs(5)).await?;
+                        server.close().await;
+                    } else {
+                        let mut config =
+                            ClientConfig::new(Address::parse(input.trim())?).approve_embedded();
+                        config.udp = tailcat::UdpMode::StunOnly;
+                        let client = Client::connect(config).await?;
+                        path_exchange(client.dial(1234).await?, |key| client.path(key)).await?;
+                        client.drain_tcp(Duration::from_secs(5)).await?;
+                        client.close().await;
+                    }
+                    println!("{}", json!({"ok":true}));
+                    Ok(())
+                }
                 "server" => server(input.trim()).await,
                 "client" => {
                     client(ClientConfig::new(Address::parse(input.trim())?).approve_embedded())
@@ -92,6 +118,41 @@ async fn refusal(role: &str, input: &str) -> Result<()> {
         _ => bail!("invalid refusal case"),
     }
     println!("{}", json!({"ok":true}));
+    Ok(())
+}
+
+async fn path_exchange(
+    mut stream: Stream,
+    path: impl Fn(tailcat::PeerKey) -> Option<tailcat::Path>,
+) -> Result<()> {
+    let key = stream.peer_key();
+    let mut reply = vec![0; 64 * 1024];
+    for phase in 0..3 {
+        let observed = tokio::time::timeout(Duration::from_secs(22), async {
+            loop {
+                match path(key) {
+                    Some(tailcat::Path::Direct(endpoint)) if phase != 1 => {
+                        break if endpoint.is_ipv4() { "IPv4" } else { "IPv6" };
+                    }
+                    Some(tailcat::Path::Relay) if phase == 1 => break "Relay",
+                    _ => tokio::time::sleep(Duration::from_millis(25)).await,
+                }
+            }
+        })
+        .await?;
+        let expected = (0..reply.len())
+            .map(|n| (n + phase * 31) as u8)
+            .collect::<Vec<_>>();
+        stream.write_all(&expected).await?;
+        stream.read_exact(&mut reply).await?;
+        ensure!(reply == expected, "path exchange mismatch");
+        println!("{observed}");
+    }
+    stream.shutdown().await?;
+    ensure!(
+        stream.read(&mut [0]).await? == 0,
+        "unexpected data after last exchange"
+    );
     Ok(())
 }
 

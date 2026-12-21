@@ -10,7 +10,7 @@ use tokio::{
 
 fn client_config(server: &Server) -> ClientConfig {
     let mut config = ClientConfig::new(server.address()).approve_embedded();
-    config.relay_only = true;
+    config.udp = tailcat_rust::UdpMode::Disabled;
     config
 }
 
@@ -19,7 +19,7 @@ async fn empty_admission_is_not_allow_any() {
     let (region, _relay) = start_local_relay().await.unwrap();
     let server = Server::start(ServerConfig {
         region: Some(region),
-        relay_only: true,
+        udp: tailcat_rust::UdpMode::Disabled,
         ..Default::default()
     })
     .await
@@ -49,7 +49,7 @@ async fn concurrent_streams_keep_the_authenticated_identity_after_listener_reuse
         let b = Identity::generate();
         let server = Server::start(ServerConfig {
             region: Some(region),
-            relay_only: true,
+            udp: tailcat_rust::UdpMode::Disabled,
             admission: Admission::Only([a.public_key(), b.public_key()].into()),
             ..Default::default()
         })
@@ -102,7 +102,7 @@ async fn cancel_and_refuse_before_filling_the_accept_queue() {
         let (region, _relay) = start_local_relay().await.unwrap();
         let server = Server::start(ServerConfig {
             region: Some(region),
-            relay_only: true,
+            udp: tailcat_rust::UdpMode::Disabled,
             admission: Admission::Any,
             ..Default::default()
         })
