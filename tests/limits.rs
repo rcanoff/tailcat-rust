@@ -2,7 +2,9 @@ mod support;
 
 use std::time::Duration;
 use support::start_local_relay;
-use tailcat_rust::{Admission, Client, ClientConfig, Error, Server, ServerConfig, UdpMode};
+use tailcat_rust::{
+    Admission, Client, ClientConfig, Error, Server, ServerConfig, TcpBufferSize, UdpMode,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,
@@ -10,20 +12,41 @@ use tokio::{
 
 #[tokio::test]
 async fn transport_09_pending_and_active_share_capacity_without_blocking_another_peer() {
+    check_backpressure(None, 3 * 1024 * 1024).await;
+}
+
+#[tokio::test]
+async fn asymmetric_tcp_buffers_bound_writes_until_the_reader_resumes() {
+    // Both 64 KiB application pipes plus the client's 256 KiB transmit
+    // and server's 128 KiB receive rings can hold at most 512 KiB.
+    // Falling back to the default on either end would accept this write.
+    check_backpressure(
+        Some((TcpBufferSize::KiB256, TcpBufferSize::KiB128)),
+        512 * 1024 + 1,
+    )
+    .await;
+}
+
+async fn check_backpressure(sizes: Option<(TcpBufferSize, TcpBufferSize)>, bytes: u32) {
     timeout(Duration::from_secs(20), async {
         let (region, _relay) = start_local_relay().await.unwrap();
-        let server = Server::start(ServerConfig {
+        let mut server_config = ServerConfig {
             region: Some(region),
             udp: UdpMode::Disabled,
             admission: Admission::Any,
             ..Default::default()
-        })
-        .await
-        .unwrap();
+        };
+        if let Some((_, size)) = sizes {
+            server_config.tcp_buffer_size = size;
+        }
+        let server = Server::start(server_config).await.unwrap();
         let mut listener = server.listen(1234).await.unwrap();
         let config = || {
             let mut cfg = ClientConfig::new(server.address()).approve_embedded();
             cfg.udp = UdpMode::Disabled;
+            if let Some((size, _)) = sizes {
+                cfg.tcp_buffer_size = size;
+            }
             cfg
         };
         let (busy, other) =
@@ -49,7 +72,7 @@ async fn transport_09_pending_and_active_share_capacity_without_blocking_another
             Err(Error::ConnectionRefused)
         ));
         assert_eq!(server.status().await.unwrap().active_tcp_connections, 32);
-        let payload = (0..524288u32)
+        let payload = (0..bytes)
             .map(|i| (i.wrapping_mul(65537) >> 16) as u8)
             .collect::<Vec<_>>();
         let mut write = std::pin::pin!(writer.write_all(&payload));

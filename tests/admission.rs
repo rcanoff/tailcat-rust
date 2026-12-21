@@ -50,7 +50,7 @@ async fn exercise(admission: Admission) {
     let writing = tokio::spawn(async move {
         // The remote reader is idle. More than the combined windows on both
         // endpoints cannot be accepted, even if the actor drains a pipe.
-        let bytes = vec![42; 1024 * 1024];
+        let bytes = vec![42; 3 * 1024 * 1024];
         let mut waiting = std::pin::pin!(write.write_all(&bytes));
         assert!(futures_util::poll!(&mut waiting).is_pending());
         write_started.send(()).unwrap();
