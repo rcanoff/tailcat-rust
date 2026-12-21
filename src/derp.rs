@@ -76,25 +76,34 @@ type RelayStream = BufReader<Box<dyn IoStream>>;
 
 /// Connect and authenticate before returning. Subsequent failures reconnect to
 /// any relay in the region without changing the channel handles.
+struct Relay {
+    key: Identity,
+    region: Region,
+    is_server: bool,
+    proxy: Option<SocketAddr>,
+}
+
 pub async fn connect(
     private_key: &Identity,
     region: &Region,
     is_server: bool,
+    proxy: Option<SocketAddr>,
 ) -> Result<DerpConnection> {
-    let stream = timeout(
-        Duration::from_secs(10),
-        open_region(private_key, region, is_server),
-    )
-    .await
-    .context("DERP connection timed out")??;
+    let relay = Relay {
+        key: private_key.clone(),
+        region: region.clone(),
+        is_server,
+        proxy,
+    };
+    let stream = timeout(Duration::from_secs(10), open_region(&relay))
+        .await
+        .context("DERP connection timed out")??;
     let (outgoing, rx) = mpsc::channel(256);
     let (tx, incoming) = mpsc::channel(256);
-    let key = private_key.clone();
-    let region = region.clone();
     let refresh = Arc::new(tokio::sync::Notify::new());
     let changed = refresh.clone();
     let task = tokio::spawn(async move {
-        relay_loop(stream, key, region, is_server, rx, tx, changed).await;
+        relay_loop(stream, relay, rx, tx, changed).await;
     });
     Ok(DerpConnection {
         outgoing,
@@ -104,10 +113,16 @@ pub async fn connect(
     })
 }
 
-async fn open_region(key: &Identity, region: &Region, is_server: bool) -> Result<RelayStream> {
+async fn open_region(relay: &Relay) -> Result<RelayStream> {
+    let region = &relay.region;
     let mut last_error = anyhow!("DERP region {} has no relay nodes", region.region_id);
     for node in region.nodes.iter().filter(|n| !n.stun_only) {
-        match timeout(Duration::from_secs(5), open_node(key, node, is_server)).await {
+        match timeout(
+            Duration::from_secs(5),
+            open_node(&relay.key, node, relay.is_server, relay.proxy),
+        )
+        .await
+        {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(error)) => last_error = error.context(format!("DERP node {}", node.host_name)),
             Err(_) => last_error = anyhow!("DERP node {} timed out", node.host_name),
@@ -252,11 +267,78 @@ fn verifier() -> Result<Arc<WebPkiServerVerifier>> {
     Ok(v)
 }
 
-async fn open_node(key: &Identity, node: &Node, is_server: bool) -> Result<RelayStream> {
+async fn connect_proxy(proxy: SocketAddr, node: &Node) -> Result<TcpStream> {
+    let port = port_of(node)?;
+    // Use approved IP overrides without resolving the relay locally. Otherwise
+    // send the validated DNS name to the proxy, not the certificate override.
+    let target = [&node.ipv4, &node.ipv6]
+        .into_iter()
+        .find_map(|s| s.parse::<IpAddr>().ok())
+        .map(|ip| SocketAddr::new(ip, port).to_string())
+        .unwrap_or_else(|| authority(&node.host_name, port));
+    let mut stream = TcpStream::connect(proxy).await?;
+    stream.set_nodelay(true)?;
+    stream
+        .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await?;
+    let (status, _) = http_headers(&mut stream).await?;
+    if status != 200 {
+        bail!("proxy refused CONNECT");
+    }
+    Ok(stream)
+}
+fn authority(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+async fn websocket(tls: impl IoStream + 'static, host: &str) -> Result<RelayStream> {
+    use bytes::Bytes;
+    use futures_util::SinkExt;
+    use std::{future::ready, io};
+    use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
+    use tokio_websockets::{ClientBuilder, Limits, Message};
+    let (ws, response) = ClientBuilder::new()
+        .uri(&format!("wss://{host}/derp"))?
+        .limits(Limits::default().max_payload_len(Some(128 << 10)))
+        .add_header("sec-websocket-protocol".parse()?, "derp".parse()?)?
+        .connect_on(tls)
+        .await?;
+    if response
+        .headers()
+        .get("sec-websocket-protocol")
+        .is_none_or(|value| value != "derp")
+    {
+        bail!("DERP WebSocket subprotocol was not negotiated");
+    }
+    let (write, read) = ws.split();
+    let read = StreamReader::new(read.filter_map(|message| {
+        ready(match message {
+            Ok(m) if m.is_binary() => Some(Ok(Bytes::from(m.into_payload()))),
+            Ok(m) if m.is_ping() || m.is_pong() => None,
+            Ok(m) if m.is_close() => Some(Err(io::Error::from(io::ErrorKind::UnexpectedEof))),
+            _ => Some(Err(io::Error::from(io::ErrorKind::InvalidData))),
+        })
+    }));
+    let write = write
+        .sink_map_err(io::Error::other)
+        .with(|bytes: Bytes| ready(Ok::<_, io::Error>(Message::binary(bytes))));
+    let io = tokio::io::join(read, SinkWriter::new(CopyToBytes::new(write)));
+    Ok(BufReader::new(Box::new(io)))
+}
+
+async fn open_node(
+    key: &Identity,
+    node: &Node,
+    is_server: bool,
+    proxy: Option<SocketAddr>,
+) -> Result<RelayStream> {
     if node.host_name.contains(['\r', '\n']) {
         bail!("invalid DERP hostname");
     }
-    let tcp = tcp_connect(node).await?;
     let mut expected_hash = None;
     let mut expected_name = None;
     if let Some(hash) = node.cert_name.strip_prefix("sha256-raw:") {
@@ -282,11 +364,20 @@ async fn open_node(key: &Identity, node: &Node, is_server: bool) -> Result<Relay
     .with_no_client_auth();
     let server_name =
         ServerName::try_from(node.host_name.clone()).context("invalid DERP hostname")?;
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(server_name, tcp)
-        .await
-        .map_err(|_| crate::Error::Tls)?;
-    let mut stream = BufReader::new(Box::new(tls) as Box<dyn IoStream>);
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let connect = || async {
+        let tcp = match proxy {
+            Some(addr) => connect_proxy(addr, node)
+                .await
+                .map_err(|_| crate::Error::ProxyUnavailable)?,
+            None => tcp_connect(node).await?,
+        };
+        connector
+            .connect(server_name.clone(), tcp)
+            .await
+            .map_err(|_| anyhow!(crate::Error::Tls))
+    };
+    let mut stream = BufReader::new(Box::new(connect().await?) as Box<dyn IoStream>);
     let host = if node.host_name.contains(':') {
         format!("[{}]", node.host_name)
     } else {
@@ -306,12 +397,17 @@ async fn open_node(key: &Identity, node: &Node, is_server: bool) -> Result<Relay
         )
         .await?;
     stream.flush().await?;
-    read_http_upgrade(&mut stream).await?;
+    if !read_http_upgrade(&mut stream).await? {
+        // Retry only an HTTP refusal, never failed TLS or DERP authentication.
+        // A new tunnel repeats the original destination and certificate checks.
+        drop(stream);
+        stream = websocket(connect().await?, &host).await?;
+    }
     authenticate(&mut stream, key, is_server).await?;
     Ok(stream)
 }
 
-async fn read_http_upgrade<R: AsyncRead + Unpin>(stream: &mut R) -> Result<()> {
+async fn http_headers<R: AsyncRead + Unpin>(stream: &mut R) -> Result<(u16, String)> {
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
         if headers.len() >= 16384 {
@@ -319,10 +415,28 @@ async fn read_http_upgrade<R: AsyncRead + Unpin>(stream: &mut R) -> Result<()> {
         }
         headers.push(stream.read_u8().await?);
     }
-    let text = std::str::from_utf8(&headers).context("invalid DERP HTTP response")?;
-    let status = text.lines().next().unwrap_or_default();
-    if status.split_whitespace().nth(1) != Some("101") {
-        bail!("DERP HTTP upgrade rejected: {status}");
+    let text = String::from_utf8(headers).context("invalid HTTP headers")?;
+    let mut status = text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_ascii_whitespace();
+    if !matches!(status.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
+        bail!("invalid HTTP version");
+    }
+    let code = status
+        .next()
+        .filter(|s| s.len() == 3)
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|code| (100..=599).contains(code))
+        .context("invalid HTTP status")?;
+    Ok((code, text))
+}
+
+async fn read_http_upgrade<R: AsyncRead + Unpin>(stream: &mut R) -> Result<bool> {
+    let (status, text) = http_headers(stream).await?;
+    if status != 101 {
+        return Ok(false);
     }
     let upgraded = text
         .lines()
@@ -334,7 +448,7 @@ async fn read_http_upgrade<R: AsyncRead + Unpin>(stream: &mut R) -> Result<()> {
     if !upgraded {
         bail!("DERP HTTP response lacks Upgrade: DERP");
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
@@ -462,9 +576,7 @@ async fn relay_frames(
 
 async fn relay_loop(
     mut stream: RelayStream,
-    key: Identity,
-    region: Region,
-    is_server: bool,
+    relay: Relay,
     mut outgoing: mpsc::Receiver<Outbound>,
     incoming: mpsc::Sender<Packet>,
     refresh: Arc<tokio::sync::Notify>,
@@ -501,7 +613,7 @@ async fn relay_loop(
             delay = (delay * 2).min(Duration::from_secs(10));
             let attempt = tokio::select! {
                 _=refresh.notified()=>{delay=Duration::from_millis(100);continue;}
-                result=tokio::time::timeout_at(deadline.min(Instant::now()+Duration::from_secs(10)),open_region(&key,&region,is_server))=>result,
+                result=tokio::time::timeout_at(deadline.min(Instant::now()+Duration::from_secs(10)),open_region(&relay))=>result,
             };
             match attempt {
                 Ok(Ok(connected)) => {
@@ -735,10 +847,10 @@ mod tests {
     #[tokio::test]
     async fn http_upgrade_preserves_following_protocol_bytes() {
         let mut data: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n\x01\x02";
-        read_http_upgrade(&mut data).await.unwrap();
+        assert!(read_http_upgrade(&mut data).await.unwrap());
         assert_eq!(data, &[1, 2]);
         let mut rejected: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
-        assert!(read_http_upgrade(&mut rejected).await.is_err());
+        assert!(!read_http_upgrade(&mut rejected).await.unwrap());
     }
 
     #[tokio::test]
@@ -746,8 +858,8 @@ mod tests {
         let (region, _guard) = start_local_relay().await.unwrap();
         let a = Identity::generate();
         let b = Identity::generate();
-        let mut first = connect(&a, &region, false).await.unwrap();
-        let mut second = connect(&b, &region, true).await.unwrap();
+        let mut first = connect(&a, &region, false, None).await.unwrap();
+        let mut second = connect(&b, &region, true, None).await.unwrap();
         first
             .outgoing
             .send((b.public(), b"hello".to_vec(), Arc::default()))

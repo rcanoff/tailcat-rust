@@ -8,7 +8,7 @@ use crate::{
     Error, Listener, Path, PeerKey, ServerConfig, Stream, UdpMode,
     admission::Policy,
     derp,
-    discovery::{Candidates, MAX_CANDIDATES, Network, PROBE_TTL, Paths, usable_endpoint},
+    discovery::{Candidates, MAX_CANDIDATES, Network, PROBE_TTL, Paths, Route, usable_endpoint},
     listener::Queue,
     protocol::{self, ConnInfo, DISCO_MAGIC, Identity, Region, open_disco, seal_disco},
     stream::StreamControl,
@@ -253,10 +253,10 @@ impl Actor {
         region: Region,
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
-        mode: UdpMode,
+        route: Route,
         recovery_timeout: Option<Duration>,
     ) -> Result<Handle> {
-        let (mut actor, mut handle) = Self::new(key, region, config, server, mode).await?;
+        let (mut actor, mut handle) = Self::new(key, region, config, server, route).await?;
         if let Some(timeout) = recovery_timeout {
             actor.recovery_timeout = actor.recovery_timeout.min(timeout);
         }
@@ -269,10 +269,10 @@ impl Actor {
         region: Region,
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
-        mode: UdpMode,
+        route: Route,
     ) -> Result<(Self, Handle)> {
-        let relay = derp::connect(&key, &region, config.is_some()).await?;
-        let network = Network::bind(mode).await.context("bind UDP")?;
+        let relay = derp::connect(&key, &region, config.is_some(), route.proxy).await?;
+        let network = Network::bind(route.udp).await.context("bind UDP")?;
         let paths = Paths::default();
         let local = protocol::tc_addr_for_key(&key.public());
         let mut device = PacketDevice::default();
@@ -1429,7 +1429,7 @@ mod tests {
             region.clone(),
             None,
             None,
-            UdpMode::Disabled,
+            Route::new(UdpMode::Disabled, None),
         )
         .await
         .unwrap();
@@ -1438,7 +1438,7 @@ mod tests {
             region,
             Some(ServerConfig::default()),
             None,
-            UdpMode::Disabled,
+            Route::new(UdpMode::Disabled, None),
         )
         .await
         .unwrap();
@@ -1766,7 +1766,7 @@ mod tests {
             region,
             Some(ServerConfig::default()),
             None,
-            UdpMode::Auto,
+            Route::new(UdpMode::Auto, None),
         )
         .await
         .unwrap();
@@ -1857,7 +1857,7 @@ mod tests {
                 ..Default::default()
             }),
             None,
-            UdpMode::Auto,
+            Route::new(UdpMode::Auto, None),
         )
         .await
         .unwrap();
@@ -1899,10 +1899,15 @@ mod tests {
     #[tokio::test]
     async fn pending_pings_are_bounded_and_cancellation_reclaims_capacity() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
-        let (mut actor, _handle) =
-            Actor::new(Identity::generate(), region, None, None, UdpMode::Auto)
-                .await
-                .unwrap();
+        let (mut actor, _handle) = Actor::new(
+            Identity::generate(),
+            region,
+            None,
+            None,
+            Route::new(UdpMode::Auto, None),
+        )
+        .await
+        .unwrap();
         let mut receivers = Vec::new();
         for _ in 0..MAX_PENDING_PINGS {
             let (result, received) = oneshot::channel();
@@ -1962,7 +1967,7 @@ mod tests {
             region,
             Some(ServerConfig::default()),
             None,
-            UdpMode::Auto,
+            Route::new(UdpMode::Auto, None),
         )
         .await
         .unwrap();
