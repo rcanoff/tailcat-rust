@@ -35,6 +35,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const BUFFER_SIZE: usize = 64 * 1024;
+// Reserve one extra receive window for unread bytes at TIME-WAIT.
+// Two application pipes + two RX windows + one TX window = 256 KiB.
+const TCP_RX: usize = 48 * 1024;
+const TCP_TX: usize = 32 * 1024;
 // A TCP window can arrive as a burst of encrypted UDP packets. Small socket
 // defaults drop these bursts before the actor can receive them.
 const UDP_RECEIVE_BUFFER_SIZE: usize = 512 * 1024;
@@ -151,6 +155,7 @@ struct Link {
     // SYN. Remember the intended flow now to deduplicate retransmissions.
     flow: (IpEndpoint, IpEndpoint),
     pipe: DuplexStream,
+    tail: VecDeque<u8>,
     pending: Option<(Stream, Delivery)>,
     _slot: Arc<OwnedSemaphorePermit>,
     write_closed: bool,
@@ -591,6 +596,7 @@ impl Actor {
             socket: self.sockets.add(socket),
             flow,
             pipe,
+            tail: VecDeque::new(),
             pending: Some((app, delivery)),
             _slot: slot,
             write_closed: false,
@@ -662,12 +668,24 @@ impl Actor {
         // TCP/WireGuard retransmit dropped packets.
         let _ = self.relay.outgoing.try_send((key, packet));
     }
-    async fn tick(&mut self) {
-        self.listeners.retain(|_, tx| !tx.is_closed());
-        let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
+    fn poll_tcp(&mut self, now: SmolInstant) {
+        // Abort before processing ingress: a queued SYN-ACK must not produce a
+        // final ACK for a dial whose future has already been dropped.
+        for link in &self.links {
+            if let Some((_, delivery)) = &link.pending
+                && (delivery.cancelled() || link.started.elapsed() > Duration::from_secs(20))
+            {
+                self.sockets.get_mut::<tcp::Socket>(link.socket).abort();
+            }
+        }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.poll_links();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+    }
+    async fn tick(&mut self) {
+        self.listeners.retain(|_, tx| !tx.is_closed());
+        let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
+        self.poll_tcp(now);
         while let Some(packet) = self.device.outgoing.pop_front() {
             if packet.len() < 40 {
                 continue;
@@ -746,12 +764,15 @@ impl Actor {
         let mut remove = Vec::new();
         for (index, link) in self.links.iter_mut().enumerate() {
             let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
-            if let Some((_, delivery)) = &link.pending
-                && socket.state() != State::Closed
-                && (delivery.cancelled() || link.started.elapsed() > Duration::from_secs(20))
+            // A RST in SYN-RECEIVED returns a passive socket to LISTEN.
+            // Its claim belongs to one SYN, not the next peer on this port.
+            if link.pending.is_some()
+                && (socket.state() == State::Listen
+                    || socket.state() != State::Closed
+                        && (socket.local_endpoint(), socket.remote_endpoint())
+                            != (Some(link.flow.0), Some(link.flow.1)))
             {
-                socket.abort();
-                // The next interface poll sends RST before the slot is reclaimed.
+                remove.push(index);
                 continue;
             }
             if matches!(socket.state(), State::Established | State::CloseWait)
@@ -800,7 +821,27 @@ impl Actor {
                         },
                     );
             }
+            // smoltcp clears the receive ring when TIME-WAIT expires, even
+            // when the application is backpressured. Keep only the unread tail.
+            if socket.state() == State::TimeWait && socket.can_recv() && !link.read_closed {
+                let mut tail = vec![0; socket.recv_queue()];
+                socket.recv_slice(&mut tail).expect("readable TCP ring");
+                link.tail = tail.into();
+            }
+            if !link.tail.is_empty() {
+                match Pin::new(&mut link.pipe).poll_write(&mut cx, link.tail.as_slices().0) {
+                    Poll::Ready(Ok(n)) => {
+                        link.tail.drain(..n);
+                    }
+                    Poll::Ready(Err(_)) => {
+                        link.read_closed = true;
+                        link.tail.clear();
+                    }
+                    Poll::Pending => {}
+                }
+            }
             if !socket.may_recv()
+                && link.tail.is_empty()
                 && !link.read_closed
                 && link.pending.is_none()
                 && Pin::new(&mut link.pipe).poll_shutdown(&mut cx).is_ready()
@@ -810,7 +851,11 @@ impl Actor {
             // The TCP close handshake can finish while received bytes are
             // still queued behind a full application pipe. Preserve them until
             // the application drains them (or drops its read side).
-            if socket.state() == State::Closed && (!socket.can_recv() || link.read_closed) {
+            if socket.state() == State::Closed
+                && (link.pending.is_some()
+                    || link.read_closed
+                    || (!socket.can_recv() && link.tail.is_empty()))
+            {
                 if let Some((_, Delivery::Dial(result))) = link.pending.take() {
                     let _ = result.send(Err(Error::ConnectionRefused));
                 }
@@ -1061,8 +1106,8 @@ fn bind_udp6(port: u16) -> std::io::Result<UdpSocket> {
 
 fn new_socket() -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
-        tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
+        tcp::SocketBuffer::new(vec![0; TCP_RX]),
+        tcp::SocketBuffer::new(vec![0; TCP_TX]),
     );
     socket.set_congestion_control(tcp::CongestionControl::Cubic);
     socket.set_nagle_enabled(false);
@@ -1160,6 +1205,128 @@ mod tests {
         tcp.set_window_len(65535);
         tcp.fill_checksum(&source.into(), &destination.into());
         bytes
+    }
+
+    // Advance real smoltcp stacks without scheduling the endpoint tasks. This
+    // places cancellation exactly between SYN-ACK and the final ACK, and lets
+    // the TIME-WAIT clock advance without a wall-clock sleep.
+    async fn pending_tcp() -> (
+        Actor,
+        Actor,
+        Listener,
+        oneshot::Receiver<crate::Result<Stream>>,
+    ) {
+        let (region, _relay) = derp::start_local_relay().await.unwrap();
+        let (mut client, _c) = Actor::new(Identity::generate(), region.clone(), None, None, true)
+            .await
+            .unwrap();
+        let (mut server, _s) = Actor::new(
+            Identity::generate(),
+            region,
+            Some(ServerConfig::default()),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        client.server = Some(server.key.public());
+        let (result, listener) = oneshot::channel();
+        server.command(Command::Listen { port: 1234, result }).await;
+        let (result, dial) = oneshot::channel();
+        client.command(Command::Dial { port: 1234, result }).await;
+        forward(&mut client, &mut server, 1);
+        forward(&mut server, &mut client, 2);
+        assert_eq!(
+            server
+                .sockets
+                .get::<tcp::Socket>(server.links[0].socket)
+                .state(),
+            State::SynReceived
+        );
+        (client, server, listener.await.unwrap().unwrap(), dial)
+    }
+
+    fn forward(from: &mut Actor, to: &mut Actor, ms: i64) {
+        from.poll_tcp(SmolInstant::from_millis(ms));
+        while let Some(packet) = from.device.outgoing.pop_front() {
+            to.receive_ip(from.key.public_key(), &packet);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_syn_ack_never_reaches_accept_or_pins_a_listening_slot() {
+        let (mut client, mut server, mut listener, dial) = pending_tcp().await;
+        drop(dial);
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        assert!(listener.incoming.try_recv().is_err());
+        assert_eq!(server.slots.available_permits(), MAX_CONNECTIONS);
+        // A reset passive socket must never be reused with its old identity.
+        client.key = Identity::generate();
+        client.local = protocol::tc_addr_for_key(&client.key.public());
+        client
+            .iface
+            .update_ip_addrs(|ips| ips[0] = IpCidr::new(client.local.into(), 128));
+        let (result, mut dial) = oneshot::channel();
+        client.command(Command::Dial { port: 1234, result }).await;
+        forward(&mut client, &mut server, 5);
+        forward(&mut server, &mut client, 6);
+        forward(&mut client, &mut server, 7);
+        forward(&mut server, &mut client, 8);
+        assert!(dial.try_recv().unwrap().is_ok());
+        assert_eq!(
+            listener.incoming.try_recv().unwrap().peer_key(),
+            client.key.public_key()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_listener_discards_in_flight_data_and_releases_capacity() {
+        let (mut client, mut server, listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        let mut stream = dial.try_recv().unwrap().unwrap();
+        stream.write_all(b"in flight").await.unwrap();
+        forward(&mut client, &mut server, 4);
+        drop(listener);
+        forward(&mut server, &mut client, 5);
+        forward(&mut server, &mut client, 6);
+        assert_eq!(server.slots.available_permits(), MAX_CONNECTIONS);
+    }
+
+    #[tokio::test]
+    async fn active_closer_keeps_the_response_after_time_wait_expires() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        app.shutdown().await.unwrap();
+        forward(&mut client, &mut server, 4);
+        forward(&mut server, &mut client, 5);
+        let mut peer = listener.incoming.try_recv().unwrap();
+        let payload = vec![42; BUFFER_SIZE + BUFFER_SIZE / 2];
+        peer.write_all(&payload[..BUFFER_SIZE]).await.unwrap();
+        for ms in 6..50 {
+            forward(&mut server, &mut client, ms);
+            forward(&mut client, &mut server, ms);
+        }
+        peer.write_all(&payload[BUFFER_SIZE..]).await.unwrap();
+        peer.shutdown().await.unwrap();
+        for ms in 50..120 {
+            forward(&mut server, &mut client, ms);
+            forward(&mut client, &mut server, ms);
+        }
+        assert_eq!(
+            client
+                .sockets
+                .get::<tcp::Socket>(client.links[0].socket)
+                .state(),
+            State::TimeWait
+        );
+        client.poll_tcp(SmolInstant::from_secs(12));
+        let mut reply = vec![0; BUFFER_SIZE];
+        app.read_exact(&mut reply).await.unwrap();
+        client.poll_tcp(SmolInstant::from_secs(13));
+        app.read_to_end(&mut reply).await.unwrap();
+        assert!(reply == payload, "truncated reply: {} bytes", reply.len());
     }
 
     #[tokio::test]
