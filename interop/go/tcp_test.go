@@ -69,7 +69,7 @@ type peer struct {
 	in  io.WriteCloser
 }
 
-func startPeer(t *testing.T, ctx context.Context, bin, language, role, input string) *peer {
+func startPeer(t testing.TB, ctx context.Context, bin, language, role, input string) *peer {
 	t.Helper()
 	if language == "Go" {
 		bin = os.Args[0]
@@ -100,7 +100,7 @@ func startPeer(t *testing.T, ctx context.Context, bin, language, role, input str
 	return &peer{cmd, bufio.NewScanner(out), in}
 }
 
-func (p *peer) line(t *testing.T) string {
+func (p *peer) line(t testing.TB) string {
 	t.Helper()
 	if !p.out.Scan() {
 		err := p.cmd.Wait()
@@ -109,7 +109,7 @@ func (p *peer) line(t *testing.T) string {
 	return p.out.Text()
 }
 
-func (p *peer) finish(t *testing.T) {
+func (p *peer) finish(t testing.TB) {
 	t.Helper()
 	var result struct {
 		OK      bool
@@ -142,7 +142,12 @@ func TestMain(m *testing.M) {
 	netcheck.HookStartCaptivePortalDetection.SetForTest(func(context.Context, *netcheck.Client, *tailcfg.DERPMap, tailcfg.DERPRegionID, func(bool)) (<-chan struct{}, func()) {
 		return syncs.ClosedChan(), func() {}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	deadline := 40 * time.Second
+	if role == "benchmark-server" {
+		deadline = 90 * time.Second
+		role = "server"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	err := goPeer(ctx, role)
 	cancel()
 	if err != nil {

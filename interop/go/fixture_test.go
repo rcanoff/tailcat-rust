@@ -34,7 +34,7 @@ type fixture struct {
 
 // Terminate TLS on loopback and forward the upgraded connection to the real
 // DERP server. Filter only disco frames, never inspect application plaintext.
-func localRelay(t *testing.T) *fixture {
+func localRelay(t testing.TB) *fixture {
 	f := &fixture{region: integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1").Regions[1]}
 	node := f.region.Nodes[0]
 	f.upstream = fmt.Sprintf("127.0.0.1:%d", node.DERPPort)
