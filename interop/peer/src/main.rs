@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
-use tailcat::{AcceptedConnection, Client, Server, ServerConfig};
+use tailcat::{Client, Server, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 static PARKS: AtomicUsize = AtomicUsize::new(0);
@@ -51,9 +51,7 @@ async fn server(input: &str) -> Result<()> {
     .await?;
     let mut listener = server.listen("tcp", 1234).await?;
     println!("{}", server.tailcat_addr());
-    let AcceptedConnection::Tcp(mut stream) = listener.accept().await? else {
-        bail!("expected TCP")
-    };
+    let mut stream = listener.accept().await?;
     receive(&mut stream, 53).await?;
     send(&mut stream, 167).await?;
     server.drain_tcp(Duration::from_secs(5)).await?;
