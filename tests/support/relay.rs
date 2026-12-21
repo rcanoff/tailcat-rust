@@ -12,6 +12,13 @@ use tokio::{
     time::timeout,
 };
 
+struct ReaderTask(JoinHandle<()>);
+impl Drop for ReaderTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Loopback relay owned by a single test.
 pub struct LocalRelayGuard {
     task: JoinHandle<()>,

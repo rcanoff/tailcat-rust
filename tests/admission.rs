@@ -99,7 +99,7 @@ async fn exercise(admission: Admission) {
             .is_err()
     );
 
-    a.close().await;
+    a.close().await.unwrap();
     assert!(
         timeout(
             Duration::from_millis(350),
@@ -119,9 +119,9 @@ async fn exercise(admission: Admission) {
         buffered.write_u8(1).await.unwrap_err().kind(),
         ErrorKind::PermissionDenied
     );
-    fresh.close().await;
-    b.close().await;
-    server.close().await;
+    fresh.close().await.unwrap();
+    b.close().await.unwrap();
+    server.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -167,9 +167,9 @@ async fn revocation_frees_a_full_backlog_before_returning() {
         server.revoke(a.public_key()).await.unwrap();
         let _good = b.dial(3456).await.unwrap();
         assert_eq!(listener.accept().await.unwrap().peer_key(), b.public_key());
-        a.close().await;
-        b.close().await;
-        server.close().await;
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+        server.close().await.unwrap();
     })
     .await
     .unwrap();

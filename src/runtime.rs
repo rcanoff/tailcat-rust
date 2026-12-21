@@ -21,7 +21,8 @@ use smoltcp::{
     socket::tcp::{self, State},
     time::Instant as SmolInstant,
     wire::{
-        HardwareAddress, IpCidr, IpEndpoint, IpProtocol, Ipv6Packet, TcpControl, TcpPacket, TcpRepr,
+        HardwareAddress, IpCidr, IpEndpoint, IpProtocol, Ipv6Packet, TcpControl, TcpPacket,
+        TcpRepr, TcpSeqNumber,
     },
 };
 use std::{
@@ -66,6 +67,8 @@ pub struct RuntimeStatus {
     pub address: Ipv6Addr,
     pub public_key: PeerKey,
     pub derp_region_id: i64,
+    /// Local UDP port, or None when using only the relay.
+    pub udp_port: Option<u16>,
     pub active_tcp_connections: usize,
     pub peers: Vec<PeerStatus>,
 }
@@ -84,6 +87,7 @@ pub(crate) struct Handle {
     pub(crate) commands: mpsc::Sender<Command>,
     cancel: CancellationToken,
     paths: Paths,
+    task: Option<tokio::task::JoinHandle<crate::Result<()>>>,
 }
 impl Handle {
     pub(crate) fn path(&self, peer: PeerKey) -> Option<Path> {
@@ -114,8 +118,21 @@ impl Handle {
         tokio::time::sleep(Duration::from_millis(50)).await;
         Ok(())
     }
-    pub(crate) async fn close(&self) {
+    pub(crate) async fn network_changed(&self) -> crate::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::NetworkChanged(tx))
+            .await
+            .map_err(|_| Error::Closed)?;
+        rx.await.map_err(|_| Error::Closed)?
+    }
+    pub(crate) async fn close(mut self) -> crate::Result<()> {
         self.cancel.cancel();
+        self.task
+            .take()
+            .expect("running endpoint")
+            .await
+            .map_err(|_| Error::Closed)?
     }
 }
 impl Drop for Handle {
@@ -125,6 +142,7 @@ impl Drop for Handle {
 }
 
 pub(crate) enum Command {
+    NetworkChanged(oneshot::Sender<crate::Result<()>>),
     Access {
         peer: PeerKey,
         allow: bool,
@@ -174,6 +192,12 @@ struct Link {
     write_closed: bool,
     read_closed: bool,
     started: Instant,
+    received_fin: bool,
+    control: StreamControl,
+    recover_by: Option<Instant>,
+    recovery_packet: Option<(usize, usize, bool)>,
+    idle_reply: Option<(TcpSeqNumber, TcpSeqNumber)>,
+    retried_syn: bool,
 }
 struct Peer {
     key: [u8; 32],
@@ -219,6 +243,9 @@ pub(crate) struct Actor {
     probes: HashMap<[u8; 12], ([u8; 32], SocketAddr, Instant)>,
     drains: Vec<oneshot::Sender<()>>,
     last_stun: Instant,
+    last_registration: Instant,
+    recovery_timeout: Duration,
+    bind_retry: Option<(Instant, u8)>,
 }
 impl Actor {
     pub(crate) async fn start(
@@ -227,11 +254,13 @@ impl Actor {
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
         mode: UdpMode,
+        recovery_timeout: Option<Duration>,
     ) -> Result<Handle> {
-        let (mut actor, handle) = Self::new(key, region, config, server, mode).await?;
-        tokio::spawn(async move {
-            actor.run().await;
-        });
+        let (mut actor, mut handle) = Self::new(key, region, config, server, mode).await?;
+        if let Some(timeout) = recovery_timeout {
+            actor.recovery_timeout = actor.recovery_timeout.min(timeout);
+        }
+        handle.task = Some(tokio::spawn(async move { actor.run().await }));
         Ok(handle)
     }
 
@@ -282,7 +311,8 @@ impl Actor {
             cancel: cancel.clone(),
             relay,
             network,
-            next_port: 32768,
+            next_port: rand::random::<u16>() | 0x8000,
+            bind_retry: None,
             start: Instant::now(),
             last_timers: Instant::now(),
             last_advertise: Instant::now() - Duration::from_secs(60),
@@ -290,6 +320,8 @@ impl Actor {
             probes: HashMap::new(),
             drains: vec![],
             last_stun: Instant::now() - Duration::from_secs(60),
+            last_registration: Instant::now() - Duration::from_secs(2),
+            recovery_timeout: Duration::from_secs(60),
         };
         if let Some(info) = server {
             actor.add_peer(info.server_public, info.server_disco_public.unwrap());
@@ -300,6 +332,7 @@ impl Actor {
                 commands: tx,
                 paths,
                 cancel,
+                task: None,
             },
         ))
     }
@@ -314,14 +347,7 @@ impl Actor {
             return;
         }
         let index = (self.peers.len() + 1) as u32;
-        let tunnel = Tunn::new(
-            self.key.0.into(),
-            key.into(),
-            self.preshared_key,
-            Some(25),
-            index,
-            None,
-        );
+        let tunnel = fresh_tunnel(&self.key, key, self.preshared_key, index);
         self.paths.set(PeerKey(key), None);
         self.peers.insert(
             key,
@@ -334,17 +360,44 @@ impl Actor {
             },
         );
     }
-    async fn run(&mut self) {
+    async fn run(&mut self) -> crate::Result<()> {
+        let cancel = self.cancel.clone();
+        let result = tokio::select! {
+            biased;
+            _=cancel.cancelled()=>Ok(()),
+            result=self.drive()=>result,
+        };
+        self.commands.close();
+        let reason = if result.is_err() {
+            std::io::ErrorKind::NetworkUnreachable
+        } else {
+            std::io::ErrorKind::ConnectionAborted
+        };
+        for stream in self.streams.drain(..) {
+            stream.abort(reason);
+        }
+        for queue in self.listeners.values() {
+            queue.discard_invalid();
+        }
+        self.relay.shutdown().await;
+        self.network.lookups.shutdown().await;
+        result
+    }
+    async fn drive(&mut self) -> crate::Result<()> {
         let mut interval = tokio::time::interval(Duration::from_millis(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut udp_buf = vec![0; if self.network.v4.is_some() { 65536 } else { 0 }];
-        let mut udp6_buf = vec![0; if self.network.v6.is_some() { 65536 } else { 0 }];
+        let size = if self.network.mode == UdpMode::Disabled {
+            0
+        } else {
+            65536
+        };
+        let mut udp_buf = vec![0; size];
+        let mut udp6_buf = vec![0; size];
         loop {
             tokio::select! {
-                _ = self.cancel.cancelled() => break,
                 Some(command) = self.commands.recv() => self.command(command).await,
                 packet = self.relay.incoming.recv() => {
-                    match packet { Some((key,data)) => self.incoming(key, data, None).await, None => break }
+                    match packet {Some((key,data))=>self.incoming(key,data,None).await,None=>return Err(Error::RelayUnavailable)}
                 }
                 Some(Ok(Some(target))) = self.network.lookups.join_next(), if !self.network.lookups.is_empty() => self.network.request(target),
                 packet = Network::recv(&self.network.v4,&mut udp_buf) => {
@@ -372,7 +425,7 @@ impl Actor {
             }
         });
         for queue in self.listeners.values() {
-            queue.revoke(peer);
+            queue.discard_invalid();
         }
         self.links.retain(|link| {
             if link.peer == peer {
@@ -386,8 +439,131 @@ impl Actor {
             retired.grant.invalidate().await;
         }
     }
+    async fn rebind(&mut self) -> crate::Result<()> {
+        self.probes.clear();
+        for (index, peer) in self.peers.values_mut().enumerate() {
+            self.paths.set(PeerKey(peer.key), None);
+            peer.candidates = Candidates::default();
+            // A packet queued on the previous network must never prove
+            // recovery. Keep identity and TCP state but require a new, mutual
+            // WireGuard handshake before an interrupted flow can make progress.
+            if self.links.iter().any(|link| link.peer == PeerKey(peer.key)) {
+                peer.tunnel =
+                    fresh_tunnel(&self.key, peer.key, self.preshared_key, (index + 1) as u32);
+            }
+        }
+        // A second wake must not extend an existing recovery deadline. Active
+        // TCP keepalives test each flow; no application payload is resubmitted.
+        let now = Instant::now();
+        for link in &mut self.links {
+            let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
+            if !matches!(socket.state(), State::Closed | State::TimeWait) {
+                link.recover_by.get_or_insert(now + self.recovery_timeout);
+                link.recovery_packet = None;
+                link.idle_reply = None;
+                socket.set_keep_alive(Some(smoltcp::time::Duration::from_millis(500)));
+            }
+        }
+        self.relay.refresh();
+        self.network.lookups.shutdown().await;
+        self.bind_network(0).await
+    }
+    async fn bind_network(&mut self, attempt: u8) -> crate::Result<()> {
+        let mode = self.network.mode;
+        match Network::bind(mode).await {
+            Ok(network) => {
+                self.network = network;
+                self.bind_retry = None;
+                self.last_stun = Instant::now() - Duration::from_secs(60);
+                self.last_advertise = self.last_stun;
+                Ok(())
+            }
+            Err(_) => {
+                // A wake can precede usable local interfaces. Keep the relay
+                // usable and retry locally without extending any flow deadline.
+                self.network = Network::empty(mode);
+                self.bind_retry = (attempt < 7).then(|| {
+                    (
+                        Instant::now() + Duration::from_millis(100 << attempt),
+                        attempt + 1,
+                    )
+                });
+                Err(Error::NetworkUnavailable)
+            }
+        }
+    }
+    // A restarted server has the same identity but has forgotten our discovery
+    // registration and tunnel. Retry those handshakes, never the application.
+    fn retry_registration(&mut self) {
+        let Some(key) = self.server else {
+            return;
+        };
+        if self.last_registration.elapsed() < Duration::from_secs(2)
+            || !self.links.iter().any(|link| {
+                link.recover_by.is_some()
+                    || (link.pending.is_some() && link.started.elapsed() >= Duration::from_secs(1))
+            })
+        {
+            return;
+        }
+        self.last_registration = Instant::now();
+        self.paths.set(PeerKey(key), None);
+        self.send_relay(
+            key,
+            protocol::encode_meow_ping(&self.key.public(), &self.key.discovery_key()),
+        );
+        let mut buf = [0; 256];
+        if let TunnResult::WriteToNetwork(frame) = self
+            .peers
+            .get_mut(&key)
+            .unwrap()
+            .tunnel
+            .format_handshake_initiation(&mut buf, false)
+        {
+            self.send_relay(key, frame.to_vec());
+        }
+    }
+    fn dial_address(&self, mut port: u16) -> IpEndpoint {
+        while self.links.iter().any(|link| link.flow.0.port == port) {
+            port = port.wrapping_add(1) | 0x8000;
+        }
+        IpEndpoint::new(self.local.into(), port)
+    }
+    // After a process restart the opposite endpoint can still own the old
+    // tuple. Try one other port, only while the original SYN is unaccepted.
+    // Retain the delivery channel, absolute dial deadline and capacity slot.
+    fn retry_stalled_syns(&mut self, now: SmolInstant) {
+        for i in 0..self.links.len() {
+            let link = &self.links[i];
+            if link.retried_syn
+                || link.started.elapsed() < Duration::from_secs(3)
+                || !matches!(&link.pending,Some((_,Delivery::Dial(reply))) if !reply.is_closed())
+                || self.sockets.get::<tcp::Socket>(link.socket).state() != State::SynSent
+            {
+                continue;
+            }
+            // Use the opposite half of the ephemeral range, not a neighbor
+            // that a previous instance likely allocated in the same burst.
+            let local = self.dial_address(link.flow.0.port ^ 0x4000);
+            let link = &mut self.links[i];
+            self.sockets.get_mut::<tcp::Socket>(link.socket).abort();
+            // connect() clears the old tuple. Dispatch its RST first to free
+            // the peer's half-open reservation before the next SYN.
+            self.iface
+                .poll_egress(now, &mut self.device, &mut self.sockets);
+            self.sockets
+                .get_mut::<tcp::Socket>(link.socket)
+                .connect(self.iface.context(), link.flow.1, local)
+                .expect("valid peer and fresh local port");
+            link.flow.0 = local;
+            link.retried_syn = true;
+        }
+    }
     async fn command(&mut self, command: Command) {
         match command {
+            Command::NetworkChanged(done) => {
+                let _ = done.send(self.rebind().await);
+            }
             Command::Access { peer, allow, done } => {
                 self.policy
                     .as_mut()
@@ -429,13 +605,8 @@ impl Actor {
                 };
                 let peer = self.server.expect("dial is client-only");
                 let target = IpEndpoint::new(protocol::tc_addr_for_key(&peer).into(), remote);
-                let local = loop {
-                    let port = self.next_port;
-                    self.next_port = port.checked_add(1).unwrap_or(32768);
-                    if !self.links.iter().any(|link| link.flow.0.port == port) {
-                        break IpEndpoint::new(self.local.into(), port);
-                    }
-                };
+                let local = self.dial_address(self.next_port);
+                self.next_port = local.port.wrapping_add(1) | 0x8000;
                 let mut socket = new_socket();
                 if socket.connect(self.iface.context(), target, local).is_err() {
                     let _ = result.send(Err(Error::ConnectionRefused));
@@ -496,6 +667,12 @@ impl Actor {
             address: self.local,
             public_key: self.key.public_key(),
             derp_region_id: self.region.region_id,
+            udp_port: self
+                .network
+                .v4
+                .as_ref()
+                .and_then(|socket| socket.local_addr().ok())
+                .map(|addr| addr.port()),
             active_tcp_connections: self
                 .links
                 .iter()
@@ -608,7 +785,7 @@ impl Actor {
         let (inner, pipe) = tokio::io::duplex(BUFFER_SIZE);
         let (app, control) = Stream::new(inner, peer, slot.clone());
         self.streams.retain(StreamControl::live);
-        self.streams.push(control);
+        self.streams.push(control.clone());
         self.links.push(Link {
             peer,
             socket: self.sockets.add(socket),
@@ -619,7 +796,13 @@ impl Actor {
             _slot: slot,
             write_closed: false,
             read_closed: false,
+            received_fin: false,
+            recovery_packet: None,
+            idle_reply: None,
+            retried_syn: false,
             started: Instant::now(),
+            control,
+            recover_by: None,
         });
     }
 
@@ -635,7 +818,7 @@ impl Actor {
         {
             return;
         }
-        if self.policy.is_some() {
+        if self.policy.is_some() || self.links.iter().any(|link| link.recover_by.is_some()) {
             let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
                 return;
             };
@@ -648,26 +831,34 @@ impl Actor {
             ) else {
                 return;
             };
-            if tcp.control == TcpControl::Syn && tcp.ack_number.is_none() {
-                let flow = (
-                    IpEndpoint::new(dest.into(), tcp.dst_port),
-                    IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
-                );
-                if !self.links.iter().any(|l| l.flow == flow)
-                    && let Some(queue) = self.listeners.get(&tcp.dst_port).map(|q| q.tx.clone())
-                    && let Ok(permit) = queue.clone().try_reserve_owned()
-                    && let Ok(slot) = self.slots.clone().try_acquire_owned()
-                {
-                    let mut socket = new_socket();
-                    if socket.listen(flow.0).is_ok() {
-                        self.insert_link(
-                            socket,
-                            flow,
-                            peer,
-                            slot,
-                            Delivery::Accept { queue, permit },
-                        );
-                    }
+            let flow = (
+                IpEndpoint::new(dest.into(), tcp.dst_port),
+                IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
+            );
+            if tcp.control != TcpControl::Rst
+                && let Some(ack) = tcp.ack_number
+                && let Some(link) = self
+                    .links
+                    .iter_mut()
+                    .find(|l| l.flow == flow && l.recover_by.is_some())
+            {
+                let socket = self.sockets.get::<tcp::Socket>(link.socket);
+                let idle = tcp.control == TcpControl::None
+                    && tcp.payload.is_empty()
+                    && link.idle_reply == Some((tcp.seq_number, ack));
+                link.recovery_packet = Some((socket.send_queue(), socket.recv_queue(), idle));
+            }
+            if self.policy.is_some()
+                && tcp.control == TcpControl::Syn
+                && tcp.ack_number.is_none()
+                && !self.links.iter().any(|l| l.flow == flow)
+                && let Some(queue) = self.listeners.get(&tcp.dst_port).map(|q| q.tx.clone())
+                && let Ok(permit) = queue.clone().try_reserve_owned()
+                && let Ok(slot) = self.slots.clone().try_acquire_owned()
+            {
+                let mut socket = new_socket();
+                if socket.listen(flow.0).is_ok() {
+                    self.insert_link(socket, flow, peer, slot, Delivery::Accept { queue, permit });
                 }
             }
         }
@@ -696,6 +887,34 @@ impl Actor {
         self.poll_ingress(now);
         self.poll_links();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        if !self.device.outgoing.is_empty() && self.links.iter().any(|l| l.recover_by.is_some()) {
+            for bytes in &self.device.outgoing {
+                // smoltcp probes an idle socket at SND.NXT-1 with one byte.
+                // Only its exact in-window response is evidence on an idle flow.
+                let Ok(ip) = Ipv6Packet::new_checked(bytes.as_slice()) else {
+                    continue;
+                };
+                if ip.next_header() != IpProtocol::Tcp {
+                    continue;
+                }
+                let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+                    continue;
+                };
+                if tcp.payload() != [0] || !tcp.ack() {
+                    continue;
+                }
+                let local = IpEndpoint::new(ip.src_addr().into(), tcp.src_port());
+                let remote = IpEndpoint::new(ip.dst_addr().into(), tcp.dst_port());
+                if let Some(link) = self
+                    .links
+                    .iter_mut()
+                    .find(|l| l.flow == (local, remote) && l.recover_by.is_some())
+                    && self.sockets.get::<tcp::Socket>(link.socket).send_queue() == 0
+                {
+                    link.idle_reply = Some((tcp.ack_number(), tcp.seq_number() + 1));
+                }
+            }
+        }
     }
     fn poll_ingress(&mut self, now: SmolInstant) {
         while !self.device.incoming.is_empty() {
@@ -704,9 +923,18 @@ impl Actor {
         }
     }
     async fn tick(&mut self) {
+        if let Some((at, attempt)) = self.bind_retry
+            && at <= Instant::now()
+        {
+            let _ = self.bind_network(attempt).await;
+        }
         self.listeners.retain(|_, q| !q.tx.is_closed());
         let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
         self.poll_tcp(now);
+        let timers_due = self.last_timers.elapsed() >= Duration::from_millis(250);
+        if timers_due && self.server.is_some() {
+            self.retry_stalled_syns(now);
+        }
         while let Some(packet) = self.device.outgoing.pop_front() {
             if packet.len() < 40 {
                 continue;
@@ -731,8 +959,9 @@ impl Actor {
                 }
             }
         }
-        if self.last_timers.elapsed() >= Duration::from_millis(250) {
+        if timers_due {
             self.last_timers = Instant::now();
+            self.retry_registration();
             for key in self.peers.keys().copied().collect::<Vec<_>>() {
                 let mut buf = vec![0; 65536 + 128];
                 if let TunnResult::WriteToNetwork(b) = self
@@ -764,7 +993,7 @@ impl Actor {
         if self.last_advertise.elapsed() > Duration::from_secs(5) {
             self.advertise().await;
         }
-        if self.last_stun.elapsed() >= Duration::from_secs(25) {
+        if self.network.v4.is_some() && self.last_stun.elapsed() >= Duration::from_secs(25) {
             self.last_stun = Instant::now();
             self.network.resolve(&self.region);
         }
@@ -785,8 +1014,49 @@ impl Actor {
     fn poll_links(&mut self) {
         let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
         let mut remove = Vec::new();
+        let mut discard_invalid = false;
         for (index, link) in self.links.iter_mut().enumerate() {
             let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
+            let had_fin = link.received_fin;
+            link.received_fin |= matches!(
+                socket.state(),
+                State::CloseWait | State::Closing | State::LastAck | State::TimeWait
+            );
+            // Inspect smoltcp after ingress, never declare recovery in the raw
+            // packet parser. For an idle flow the authenticated post-wake
+            // keepalive reply suffices; queued writes need actual TCP progress.
+            if let Some((tx, rx, idle)) = link.recovery_packet.take()
+                && !matches!(
+                    socket.state(),
+                    State::Closed | State::SynSent | State::SynReceived | State::Listen
+                )
+                && (socket.send_queue() < tx
+                    || (tx == 0
+                        && (idle || socket.recv_queue() > rx || link.received_fin && !had_fin)))
+            {
+                link.recover_by = None;
+                socket.set_keep_alive(None);
+            }
+            let timed_out = link
+                .recover_by
+                .is_some_and(|deadline| Instant::now() >= deadline);
+            let reset = socket.state() == State::Closed
+                && link.pending.is_none()
+                && !link.received_fin
+                && !link.read_closed;
+            if timed_out || reset {
+                link.control.abort(if timed_out {
+                    std::io::ErrorKind::TimedOut
+                } else {
+                    std::io::ErrorKind::ConnectionReset
+                });
+                if let Some((_, Delivery::Dial(result))) = link.pending.take() {
+                    let _ = result.send(Err(Error::TimedOut));
+                }
+                discard_invalid = true;
+                remove.push(index);
+                continue;
+            }
             // A RST in SYN-RECEIVED returns a passive socket to LISTEN.
             // Its claim belongs to one SYN, not the next peer on this port.
             if link.pending.is_some()
@@ -890,6 +1160,11 @@ impl Actor {
                     let _ = result.send(Err(Error::ConnectionRefused));
                 }
                 remove.push(index);
+            }
+        }
+        if discard_invalid {
+            for queue in self.listeners.values() {
+                queue.discard_invalid();
             }
         }
         for index in remove.into_iter().rev() {
@@ -1053,6 +1328,10 @@ impl Actor {
     }
 }
 
+fn fresh_tunnel(key: &Identity, remote: [u8; 32], psk: Option<[u8; 32]>, index: u32) -> Tunn {
+    Tunn::new(key.0.into(), remote.into(), psk, Some(25), index, None)
+}
+
 fn new_socket() -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; TCP_RX]),
@@ -1185,6 +1464,187 @@ mod tests {
         while let Some(packet) = from.device.outgoing.pop_front() {
             to.receive_ip(from.key.public_key(), &packet);
         }
+    }
+
+    #[tokio::test]
+    async fn reset_after_local_fin_is_not_end_of_response() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let _request = listener.try_accept().unwrap();
+        let retired = server.links.pop().unwrap();
+        server.sockets.remove(retired.socket);
+        app.shutdown().await.unwrap();
+        forward(&mut client, &mut server, 5);
+        forward(&mut server, &mut client, 6);
+        client.poll_tcp(SmolInstant::from_millis(7));
+        assert_eq!(
+            app.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+    }
+
+    fn encrypted_ack(client: &mut Actor, server: &mut Actor, ack: &[u8]) -> Vec<u8> {
+        let server_key = server.key.public();
+        let client_key = client.key.public();
+        client.add_peer(server_key, server.key.discovery_key());
+        server.add_peer(client_key, client.key.discovery_key());
+        let from = &mut server.peers.get_mut(&client_key).unwrap().tunnel;
+        let to = &mut client.peers.get_mut(&server_key).unwrap().tunnel;
+        let (mut a, mut b) = ([0; 2048], [0; 2048]);
+        let TunnResult::WriteToNetwork(init) = from.format_handshake_initiation(&mut a, false)
+        else {
+            panic!()
+        };
+        let TunnResult::WriteToNetwork(response) = to.decapsulate(None, init, &mut b) else {
+            panic!()
+        };
+        let TunnResult::WriteToNetwork(proof) = from.decapsulate(None, response, &mut a) else {
+            panic!()
+        };
+        let _ = to.decapsulate(None, proof, &mut b);
+        let TunnResult::WriteToNetwork(frame) = from.encapsulate(ack, &mut a) else {
+            panic!()
+        };
+        frame.to_vec()
+    }
+
+    #[tokio::test]
+    async fn only_the_matching_keepalive_ack_restores_an_idle_flow() {
+        for valid in [false, true] {
+            let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+            forward(&mut client, &mut server, 3);
+            forward(&mut server, &mut client, 4);
+            let mut app = dial.try_recv().unwrap().unwrap();
+            let _peer = listener.try_accept().unwrap();
+            client.rebind().await.unwrap();
+            forward(&mut client, &mut server, 5);
+            server.poll_tcp(SmolInstant::from_millis(6));
+            let mut ack = server.device.outgoing.pop_front().unwrap();
+            if !valid {
+                let mut tcp = TcpPacket::new_checked(&mut ack[40..]).unwrap();
+                tcp.set_ack_number(tcp.ack_number() + 1000);
+                tcp.fill_checksum(&server.local.into(), &client.local.into());
+            }
+            let encrypted = encrypted_ack(&mut client, &mut server, &ack);
+            client.incoming(server.key.public(), encrypted, None).await;
+            client.poll_tcp(SmolInstant::from_millis(7));
+            if let Some(deadline) = &mut client.links[0].recover_by {
+                *deadline = Instant::now();
+            }
+            client.poll_links();
+            if valid {
+                app.write_u8(9).await.unwrap();
+            } else {
+                let error = tokio::time::timeout(Duration::from_secs(1), app.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn port_retry_releases_the_old_syn_before_using_the_last_listener_slot() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        let delayed = client.device.incoming.pop_front().unwrap();
+        let queue = server.listeners[&1234].tx.clone();
+        let _held = queue.try_reserve_many(ACCEPT_BACKLOG - 1).unwrap();
+        assert_eq!(queue.capacity(), 0);
+        client.links[0].started -= Duration::from_secs(4);
+        client.retry_stalled_syns(SmolInstant::from_millis(3));
+        // Flush this turn's reset before the replacement SYN is eligible.
+        while let Some(packet) = client.device.outgoing.pop_front() {
+            server.receive_ip(client.key.public_key(), &packet);
+        }
+        server.poll_tcp(SmolInstant::from_millis(4));
+        assert_eq!(queue.capacity(), 1);
+        client.receive_ip(server.key.public_key(), &delayed);
+        for ms in (5..13).step_by(2) {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let mut accepted = listener.try_accept().unwrap();
+        app.write_u8(33).await.unwrap();
+        forward(&mut client, &mut server, 13);
+        forward(&mut server, &mut client, 14);
+        assert_eq!(accepted.read_u8().await.unwrap(), 33);
+        assert!(listener.try_accept().is_none());
+    }
+
+    #[tokio::test]
+    async fn restarted_dial_skips_two_occupied_adjacent_ports() {
+        let (mut client, mut server, mut listener, mut first) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        drop(first.try_recv().unwrap().unwrap());
+        let _still_open = listener.try_accept().unwrap();
+        let old = client.links.pop().unwrap();
+        client.sockets.remove(old.socket);
+        let (result, mut adjacent) = oneshot::channel();
+        client.command(Command::Dial { port: 1234, result }).await;
+        for ms in (5..11).step_by(2) {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        let _adjacent = adjacent.try_recv().unwrap().unwrap();
+        let _other_open = listener.try_accept().unwrap();
+        let neighbor = client.links.pop().unwrap();
+        client.sockets.remove(neighbor.socket);
+        assert_eq!(
+            neighbor.flow.0.port,
+            old.flow.0.port.wrapping_add(1) | 0x8000
+        );
+        client.next_port = old.flow.0.port;
+        let (result, mut second) = oneshot::channel();
+        client.command(Command::Dial { port: 1234, result }).await;
+        assert_eq!(old.flow, client.links[0].flow);
+        forward(&mut client, &mut server, 11);
+        server.poll_tcp(SmolInstant::from_millis(12));
+        assert!(listener.try_accept().is_none());
+        client.links[0].started -= Duration::from_secs(4);
+        client.retry_stalled_syns(SmolInstant::from_millis(13));
+        let new_flow = client.links[0].flow;
+        assert_ne!(old.flow, new_flow);
+        assert_ne!(neighbor.flow, new_flow);
+        client.retry_stalled_syns(SmolInstant::from_millis(14));
+        assert_eq!(client.links[0].flow, new_flow);
+        for ms in (15..23).step_by(2) {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        let mut app = second.try_recv().unwrap().unwrap();
+        let mut accepted = listener.try_accept().unwrap();
+        app.write_u8(8).await.unwrap();
+        forward(&mut client, &mut server, 23);
+        forward(&mut server, &mut client, 24);
+        assert_eq!(accepted.read_u8().await.unwrap(), 8);
+        assert!(listener.try_accept().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_delayed_pre_wake_wireguard_ack_cannot_cancel_the_deadline() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let _peer = listener.try_accept().unwrap();
+        app.write_u8(42).await.unwrap();
+        forward(&mut client, &mut server, 5);
+        server.poll_tcp(SmolInstant::from_millis(6));
+        let ack = server.device.outgoing.pop_front().unwrap();
+        let delayed = encrypted_ack(&mut client, &mut server, &ack);
+        client.recovery_timeout = Duration::ZERO;
+        client.rebind().await.unwrap();
+        client.incoming(server.key.public(), delayed, None).await;
+        client.poll_tcp(SmolInstant::from_millis(7));
+        let result = tokio::time::timeout(Duration::from_secs(1), app.read_u8())
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]
@@ -1432,7 +1892,8 @@ mod tests {
         actor.cancel.cancel();
         tokio::time::timeout(Duration::from_millis(200), actor.run())
             .await
-            .expect("actor failed to close");
+            .expect("actor failed to close")
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1608,8 +2069,8 @@ mod tests {
             let status = server.status().await.unwrap();
             assert_eq!(status.address, server.addr());
             assert!(status.peers[0].tx_bytes > 0 && status.peers[0].rx_bytes > 0);
-            client.close().await;
-            server.close().await;
+            client.close().await.unwrap();
+            server.close().await.unwrap();
         })
         .await
         .expect("native transfer timed out");
@@ -1646,8 +2107,8 @@ mod tests {
             peer.read_to_end(&mut received).await.unwrap();
             assert_eq!(received.len(), payload.len(), "received data was truncated");
             assert!(received == payload, "received data was corrupted");
-            client.close().await;
-            server.close().await;
+            client.close().await.unwrap();
+            server.close().await.unwrap();
         })
         .await
         .expect("deferred-read half-close test timed out");
@@ -1676,8 +2137,8 @@ mod tests {
         let mut config = ClientConfig::new(server.address()).approve_embedded();
         config.identity = allowed;
         let client = Client::connect(config).await.unwrap();
-        client.close().await;
-        server.close().await;
+        client.close().await.unwrap();
+        server.close().await.unwrap();
     }
 
     #[tokio::test]

@@ -13,6 +13,9 @@ pub struct ClientConfig {
     address: Address,
     approved: bool,
     pub udp: crate::UdpMode,
+    /// Maximum time for interrupted streams to recover after a network change.
+    /// Defaults to 60 seconds. Larger values are capped at 60 seconds.
+    pub recovery_timeout: Option<Duration>,
     pub identity: Identity,
     pub derp_map_url: Option<String>,
 }
@@ -23,6 +26,7 @@ impl ClientConfig {
             address,
             approved: false,
             udp: crate::UdpMode::Auto,
+            recovery_timeout: None,
             identity: Identity::generate(),
             derp_map_url: None,
         }
@@ -53,9 +57,16 @@ impl Client {
         region.validate()?;
         let key = config.identity;
         let public_key = key.public_key();
-        let handle = Actor::start(key, region, None, Some(info), config.udp)
-            .await
-            .map_err(connection_error)?;
+        let handle = Actor::start(
+            key,
+            region,
+            None,
+            Some(info),
+            config.udp,
+            config.recovery_timeout,
+        )
+        .await
+        .map_err(connection_error)?;
         let client = Self { handle, public_key };
         client.ping().await?;
         Ok(client)
@@ -108,7 +119,13 @@ impl Client {
     pub async fn drain_tcp(&self, timeout: Duration) -> Result<()> {
         self.handle.drain(timeout).await
     }
-    pub async fn close(&self) {
-        self.handle.close().await;
+    /// Notify the endpoint after a wake or route change. Returns once old
+    /// routes are invalidated and recovery has been scheduled, not after a dial.
+    pub async fn network_changed(&self) -> Result<()> {
+        self.handle.network_changed().await
+    }
+    /// Cancel outstanding operations, join the endpoint and release its sockets.
+    pub async fn close(self) -> Result<()> {
+        self.handle.close().await
     }
 }

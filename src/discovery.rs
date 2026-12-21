@@ -104,8 +104,8 @@ pub(crate) struct Network {
     requests: HashMap<[u8; 12], SocketAddr>,
 }
 impl Network {
-    pub(crate) async fn bind(mode: UdpMode) -> std::io::Result<Self> {
-        let mut net = Self {
+    pub(crate) fn empty(mode: UdpMode) -> Self {
+        Self {
             mode,
             v4: None,
             v6: None,
@@ -113,7 +113,10 @@ impl Network {
             observed: [None; 2],
             lookups: JoinSet::new(),
             requests: HashMap::new(),
-        };
+        }
+    }
+    pub(crate) async fn bind(mode: UdpMode) -> std::io::Result<Self> {
+        let mut net = Self::empty(mode);
         if mode == UdpMode::Disabled {
             return Ok(net);
         }

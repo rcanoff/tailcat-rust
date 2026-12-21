@@ -1,7 +1,7 @@
 // Copyright (c) 2020 Tailscale Inc & contributors.
 // SPDX-License-Identifier: BSD-3-Clause
 // Adapted from spullara/tailcat-rs b24e19b; see THIRD_PARTY_NOTICES.md.
-use crate::{Error, PeerKey, Result, Stream};
+use crate::{Error, Result, Stream};
 use std::{
     future::poll_fn,
     sync::{Arc, Mutex, Weak},
@@ -26,7 +26,7 @@ impl Queue {
             Listener { port, incoming },
         )
     }
-    pub(crate) fn revoke(&self, peer: PeerKey) {
+    pub(crate) fn discard_invalid(&self) {
         let Some(incoming) = self.incoming.upgrade() else {
             return;
         };
@@ -35,7 +35,7 @@ impl Queue {
         // retaining FIFO order and leaving half-open reservations untouched.
         for _ in 0..rx.len() {
             let stream = rx.try_recv().expect("queued connection");
-            if stream.peer_key() != peer {
+            if stream.is_open() {
                 self.tx.try_send(stream).expect("just released a slot");
             }
         }
@@ -91,8 +91,8 @@ mod listener_tests {
             assert_eq!(&bytes, b"hello");
             drop(listener);
             assert!(server.listen(port).await.is_ok());
-            client.close().await;
-            server.close().await;
+            client.close().await.unwrap();
+            server.close().await.unwrap();
         })
         .await
         .unwrap();
@@ -123,7 +123,7 @@ mod listener_tests {
                 .await
                 .is_err()
         );
-        client.close().await;
-        server.close().await;
+        client.close().await.unwrap();
+        server.close().await.unwrap();
     }
 }

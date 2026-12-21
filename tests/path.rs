@@ -32,8 +32,8 @@ async fn relay_policy_keeps_known_peers_distinct_from_unknown_peers() {
         let unknown = Identity::generate().public_key();
         assert_eq!(server.path(unknown), None);
         assert_eq!(client.path(unknown), None);
-        client.close().await;
-        server.close().await;
+        client.close().await.unwrap();
+        server.close().await.unwrap();
     })
     .await
     .unwrap();
@@ -84,5 +84,5 @@ async fn automatic_region_selection_respects_disabled_udp() {
             .is_err(),
         "automatic selection probed despite disabled UDP"
     );
-    server.close().await;
+    server.close().await.unwrap();
 }

@@ -19,18 +19,25 @@ type State = Mutex<Result<Live, io::ErrorKind>>;
 
 // A FIN may retire a socket before the application drains its bytes. Keep
 // weak handles to the application halves, never another owner of their data.
+#[derive(Clone)]
 pub(crate) struct StreamControl {
     pub(crate) peer: PeerKey,
     state: Weak<State>,
 }
 impl StreamControl {
     pub(crate) fn live(&self) -> bool {
-        self.state.strong_count() != 0
+        self.state
+            .upgrade()
+            .is_some_and(|s| s.lock().unwrap().is_ok())
     }
     pub(crate) fn abort(&self, reason: io::ErrorKind) {
         if let Some(state) = self.state.upgrade() {
-            let old = std::mem::replace(&mut *state.lock().unwrap(), Err(reason));
-            drop(old);
+            let mut state = state.lock().unwrap();
+            if state.is_ok() {
+                let old = std::mem::replace(&mut *state, Err(reason));
+                drop(state);
+                drop(old);
+            }
         }
     }
 }
@@ -41,6 +48,9 @@ pub struct Stream {
     peer: PeerKey,
 }
 impl Stream {
+    pub(crate) fn is_open(&self) -> bool {
+        self.state.lock().unwrap().is_ok()
+    }
     pub(crate) fn new(
         pipe: DuplexStream,
         peer: PeerKey,
