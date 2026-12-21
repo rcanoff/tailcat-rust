@@ -2,7 +2,7 @@ use crate::PeerKey;
 use std::{
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
 };
 use tokio::{
@@ -10,14 +10,58 @@ use tokio::{
     sync::OwnedSemaphorePermit,
 };
 
+struct Live {
+    pipe: DuplexStream,
+    // Remains charged until both the application and TCP actor release their buffers.
+    _slot: Arc<OwnedSemaphorePermit>,
+}
+type State = Mutex<Result<Live, io::ErrorKind>>;
+
+// A FIN may retire a socket before the application drains its bytes. Keep
+// weak handles to the application halves, never another owner of their data.
+pub(crate) struct StreamControl {
+    pub(crate) peer: PeerKey,
+    state: Weak<State>,
+}
+impl StreamControl {
+    pub(crate) fn live(&self) -> bool {
+        self.state.strong_count() != 0
+    }
+    pub(crate) fn abort(&self, reason: io::ErrorKind) {
+        if let Some(state) = self.state.upgrade() {
+            let old = std::mem::replace(&mut *state.lock().unwrap(), Err(reason));
+            drop(old);
+        }
+    }
+}
+
 /// A TCP byte stream. Shutting down the writer leaves the reader usable.
 pub struct Stream {
-    pub(crate) inner: DuplexStream,
-    pub(crate) peer: PeerKey,
-    // Remains charged until both the application and TCP actor release their buffers.
-    pub(crate) _slot: Arc<OwnedSemaphorePermit>,
+    state: Arc<State>,
+    peer: PeerKey,
 }
 impl Stream {
+    pub(crate) fn new(
+        pipe: DuplexStream,
+        peer: PeerKey,
+        slot: Arc<OwnedSemaphorePermit>,
+    ) -> (Self, StreamControl) {
+        let state = Arc::new(Mutex::new(Ok(Live { pipe, _slot: slot })));
+        let control = StreamControl {
+            peer,
+            state: Arc::downgrade(&state),
+        };
+        (Self { state, peer }, control)
+    }
+    // Revoke and each nonblocking I/O poll are serialized; never hold across await.
+    fn poll_io<T>(
+        &self,
+        op: impl FnOnce(Pin<&mut DuplexStream>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let mut state = self.state.lock().unwrap();
+        let live = state.as_mut().map_err(|reason| io::Error::from(*reason))?;
+        op(Pin::new(&mut live.pipe))
+    }
     /// The identity of the WireGuard peer that authenticated this stream.
     pub fn peer_key(&self) -> PeerKey {
         self.peer
@@ -25,25 +69,25 @@ impl Stream {
 }
 impl AsyncRead for Stream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        self.poll_io(|pipe| pipe.poll_read(cx, buf))
     }
 }
 impl AsyncWrite for Stream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        self.poll_io(|pipe| pipe.poll_write(cx, buf))
     }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_io(|pipe| pipe.poll_flush(cx))
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_io(|pipe| pipe.poll_shutdown(cx))
     }
 }

@@ -41,6 +41,9 @@ type Route = Option<(SocketAddr, Instant)>;
 #[derive(Clone, Default)]
 pub(crate) struct Paths(Arc<RwLock<HashMap<PeerKey, Route>>>);
 impl Paths {
+    pub(crate) fn remove(&self, peer: PeerKey) {
+        self.0.write().unwrap().remove(&peer);
+    }
     pub(crate) fn set(&self, key: PeerKey, endpoint: Option<SocketAddr>) {
         self.0
             .write()

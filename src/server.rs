@@ -2,32 +2,12 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Adapted from spullara/tailcat-rs b24e19b; see THIRD_PARTY_NOTICES.md.
 use crate::{
-    Address, Error, Identity, Listener, PeerKey, Region, Result, RuntimeStatus,
+    Address, Admission, Error, Identity, Listener, PeerKey, Region, Result, RuntimeStatus,
     protocol::{self, ConnInfo},
     runtime::{Actor, Command, Handle, connection_error},
 };
-use std::{collections::BTreeSet, net::Ipv6Addr, time::Duration};
+use std::{net::Ipv6Addr, time::Duration};
 use tokio::sync::oneshot;
-
-/// The default is an empty allowlist. Accepting any authenticated peer is explicit.
-#[derive(Clone)]
-pub enum Admission {
-    Only(BTreeSet<PeerKey>),
-    Any,
-}
-impl Default for Admission {
-    fn default() -> Self {
-        Self::Only(BTreeSet::new())
-    }
-}
-impl Admission {
-    pub(crate) fn permits(&self, peer: PeerKey) -> bool {
-        match self {
-            Self::Only(peers) => peers.contains(&peer),
-            Self::Any => true,
-        }
-    }
-}
 
 #[derive(Default, Clone)]
 pub struct ServerConfig {
@@ -100,6 +80,26 @@ impl Server {
             .await
             .map_err(|_| Error::Closed)?;
         rx.await.map_err(|_| Error::Closed)?
+    }
+    /// Admit future connections from this identity. Previously revoked streams stay closed.
+    pub async fn allow(&self, peer: PeerKey) -> Result<()> {
+        self.set_access(peer, true).await
+    }
+
+    /// Locally deny this identity and discard its undelivered data before returning.
+    /// This does not recall data already sent or guarantee remote notification.
+    pub async fn revoke(&self, peer: PeerKey) -> Result<()> {
+        self.set_access(peer, false).await
+    }
+
+    async fn set_access(&self, peer: PeerKey, allow: bool) -> Result<()> {
+        let (done, rx) = oneshot::channel();
+        self.handle
+            .commands
+            .send(Command::Access { peer, allow, done })
+            .await
+            .map_err(|_| Error::Closed)?;
+        rx.await.map_err(|_| Error::Closed)
     }
     pub fn address(&self) -> Address {
         Address(self.info.clone())

@@ -5,9 +5,13 @@
 //! Application streams are bounded duplex pipes; TCP FIN is propagated independently
 //! in each direction, and drain waits for outstanding packets before shutdown.
 use crate::{
-    Error, Listener, Path, PeerKey, ServerConfig, Stream, UdpMode, derp,
+    Error, Listener, Path, PeerKey, ServerConfig, Stream, UdpMode,
+    admission::Policy,
+    derp,
     discovery::{Candidates, MAX_CANDIDATES, Network, PROBE_TTL, Paths, usable_endpoint},
+    listener::Queue,
     protocol::{self, ConnInfo, DISCO_MAGIC, Identity, Region, open_disco, seal_disco},
+    stream::StreamControl,
 };
 use anyhow::{Context as _, Result, anyhow};
 use boringtun::noise::{Tunn, TunnResult};
@@ -121,6 +125,11 @@ impl Drop for Handle {
 }
 
 pub(crate) enum Command {
+    Access {
+        peer: PeerKey,
+        allow: bool,
+        done: oneshot::Sender<()>,
+    },
     Listen {
         port: u16,
         result: oneshot::Sender<crate::Result<Listener>>,
@@ -154,6 +163,7 @@ impl Delivery {
 
 struct Link {
     socket: SocketHandle,
+    peer: PeerKey,
     // A listening smoltcp socket has no remote endpoint until it accepts its
     // SYN. Remember the intended flow now to deduplicate retransmissions.
     flow: (IpEndpoint, IpEndpoint),
@@ -168,6 +178,7 @@ struct Link {
 struct Peer {
     key: [u8; 32],
     disco_key: [u8; 32],
+    grant: Arc<derp::RelayPermit>,
     tunnel: Tunn,
     candidates: Candidates,
 }
@@ -183,7 +194,7 @@ pub(crate) struct Actor {
     key: Identity,
     local: Ipv6Addr,
     region: Region,
-    config: Option<ServerConfig>,
+    policy: Option<Policy>,
     server: Option<[u8; 32]>,
     preshared_key: Option<[u8; 32]>,
     peers: HashMap<[u8; 32], Peer>,
@@ -192,9 +203,10 @@ pub(crate) struct Actor {
     sockets: SocketSet<'static>,
     links: Vec<Link>,
     slots: Arc<Semaphore>,
+    streams: Vec<StreamControl>,
     paths: Paths,
     commands: mpsc::Receiver<Command>,
-    listeners: HashMap<u16, mpsc::Sender<Stream>>,
+    listeners: HashMap<u16, Queue>,
     cancel: CancellationToken,
     relay: derp::DerpConnection,
     network: Network,
@@ -258,7 +270,8 @@ impl Actor {
                 .as_ref()
                 .and_then(|c| c.preshared_key)
                 .or_else(|| server.as_ref().and_then(|s| s.preshared_key)),
-            config,
+            policy: config.map(|c| Policy::from(c.admission)),
+            streams: Vec::new(),
             peers: HashMap::new(),
             device,
             iface,
@@ -315,6 +328,7 @@ impl Actor {
             Peer {
                 key,
                 disco_key,
+                grant: Arc::default(),
                 tunnel,
                 candidates: Candidates::default(),
             },
@@ -344,10 +358,48 @@ impl Actor {
             self.tick().await;
         }
     }
+    async fn revoke(&mut self, peer: PeerKey) {
+        let retired = self.peers.remove(&peer.0);
+        self.paths.remove(peer);
+        self.probes.retain(|_, (id, _, _)| *id != peer.0);
+        // Invalidate application handles first, even if TCP has already retired.
+        self.streams.retain(|stream| {
+            if stream.peer == peer {
+                stream.abort(std::io::ErrorKind::PermissionDenied);
+                false
+            } else {
+                stream.live()
+            }
+        });
+        for queue in self.listeners.values() {
+            queue.revoke(peer);
+        }
+        self.links.retain(|link| {
+            if link.peer == peer {
+                self.sockets.remove(link.socket);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(retired) = retired {
+            retired.grant.invalidate().await;
+        }
+    }
     async fn command(&mut self, command: Command) {
         match command {
+            Command::Access { peer, allow, done } => {
+                self.policy
+                    .as_mut()
+                    .expect("server-only command")
+                    .set(peer, allow);
+                if !allow {
+                    self.revoke(peer).await;
+                }
+                let _ = done.send(());
+            }
             Command::Listen { mut port, result } => {
-                self.listeners.retain(|_, tx| !tx.is_closed());
+                self.listeners.retain(|_, queue| !queue.tx.is_closed());
                 if port == 0 {
                     port = (49152..=65535)
                         .find(|p| !self.listeners.contains_key(p))
@@ -357,9 +409,9 @@ impl Actor {
                     let _ = result.send(Err(Error::PortInUse));
                     return;
                 }
-                let (tx, incoming) = mpsc::channel(ACCEPT_BACKLOG);
-                self.listeners.insert(port, tx);
-                let _ = result.send(Ok(Listener { port, incoming }));
+                let (queue, listener) = Queue::listen(port, ACCEPT_BACKLOG);
+                self.listeners.insert(port, queue);
+                let _ = result.send(Ok(listener));
             }
             Command::Status(result) => {
                 let _ = result.send(self.status());
@@ -473,7 +525,7 @@ impl Actor {
             }
         } else {
             let data = protocol::encode_meow_ping(&self.key.public(), &self.key.discovery_key());
-            let _ = self.relay.outgoing.try_send((key, data));
+            self.send_relay(key, data);
         }
     }
     async fn incoming(&mut self, key: [u8; 32], data: Vec<u8>, source: Option<SocketAddr>) {
@@ -481,17 +533,14 @@ impl Actor {
             if source.is_some() {
                 return;
             }
-            if let Some(config) = &self.config {
+            if let Some(policy) = &self.policy {
                 if let Some((sender, disco)) = protocol::parse_meow_ping(&data)
                     && sender == key
-                    && config.admission.permits(PeerKey(key))
+                    && policy.permits(PeerKey(key))
                 {
                     self.add_peer(key, disco);
                     if self.peers.contains_key(&key) {
-                        let _ = self
-                            .relay
-                            .outgoing
-                            .try_send((key, protocol::encode_meowed()));
+                        self.send_relay(key, protocol::encode_meowed());
                         self.advertise().await;
                     }
                 }
@@ -557,12 +606,11 @@ impl Actor {
     ) {
         let slot = Arc::new(permit);
         let (inner, pipe) = tokio::io::duplex(BUFFER_SIZE);
-        let app = Stream {
-            inner,
-            peer,
-            _slot: slot.clone(),
-        };
+        let (app, control) = Stream::new(inner, peer, slot.clone());
+        self.streams.retain(StreamControl::live);
+        self.streams.push(control);
         self.links.push(Link {
+            peer,
             socket: self.sockets.add(socket),
             flow,
             pipe,
@@ -587,7 +635,7 @@ impl Actor {
         {
             return;
         }
-        if self.config.is_some() {
+        if self.policy.is_some() {
             let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
                 return;
             };
@@ -606,7 +654,7 @@ impl Actor {
                     IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
                 );
                 if !self.links.iter().any(|l| l.flow == flow)
-                    && let Some(queue) = self.listeners.get(&tcp.dst_port).cloned()
+                    && let Some(queue) = self.listeners.get(&tcp.dst_port).map(|q| q.tx.clone())
                     && let Ok(permit) = queue.clone().try_reserve_owned()
                     && let Ok(slot) = self.slots.clone().try_acquire_owned()
                 {
@@ -636,7 +684,11 @@ impl Actor {
         }
         // DERP is best effort. Never block the actor on a congested relay queue;
         // TCP/WireGuard retransmit dropped packets.
-        let _ = self.relay.outgoing.try_send((key, packet));
+        self.send_relay(key, packet);
+    }
+    fn send_relay(&self, key: [u8; 32], packet: Vec<u8>) {
+        let grant = self.peers[&key].grant.clone();
+        let _ = self.relay.outgoing.try_send((key, packet, grant));
     }
     fn poll_tcp(&mut self, now: SmolInstant) {
         // smoltcp emits the final handshake ACK on egress. Commit delivery
@@ -652,7 +704,7 @@ impl Actor {
         }
     }
     async fn tick(&mut self) {
-        self.listeners.retain(|_, tx| !tx.is_closed());
+        self.listeners.retain(|_, q| !q.tx.is_closed());
         let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
         self.poll_tcp(now);
         while let Some(packet) = self.device.outgoing.pop_front() {
@@ -855,7 +907,7 @@ impl Actor {
         for key in keys {
             let peer = &self.peers[&key];
             if let Ok(packet) = seal_disco(&self.key, &peer.disco_key, &payload) {
-                let _ = self.relay.outgoing.try_send((key, packet));
+                self.send_relay(key, packet);
             }
             let candidates = peer.candidates.addresses().collect::<Vec<_>>();
             for endpoint in candidates {
@@ -904,7 +956,7 @@ impl Actor {
                     if let Some(src) = source {
                         self.network.send(&frame, src);
                     } else {
-                        let _ = self.relay.outgoing.try_send((key, frame));
+                        self.send_relay(key, frame);
                     }
                 }
                 // Responding to a ping is not enough to trust its source. Probe it
@@ -1136,6 +1188,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoke_between_syn_and_ack_invalidates_the_reservation() {
+        let (mut client, mut server, mut listener, _dial) = pending_tcp().await;
+        let peer = client.key.public_key();
+        let (done, rx) = oneshot::channel();
+        server
+            .command(Command::Access {
+                peer,
+                allow: false,
+                done,
+            })
+            .await;
+        rx.await.unwrap();
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        assert!(listener.try_accept().is_none());
+        assert_eq!(server.slots.available_permits(), MAX_CONNECTIONS);
+        assert_eq!(server.listeners[&1234].tx.capacity(), ACCEPT_BACKLOG);
+    }
+
+    #[tokio::test]
     async fn cancelled_syn_ack_never_reaches_accept_or_pins_a_listening_slot() {
         let (mut client, mut server, mut listener, dial) = pending_tcp().await;
         client.poll_ingress(SmolInstant::from_millis(3));
@@ -1149,7 +1221,7 @@ mod tests {
         drop(dial);
         forward(&mut client, &mut server, 3);
         forward(&mut server, &mut client, 4);
-        assert!(listener.incoming.try_recv().is_err());
+        assert!(listener.try_accept().is_none());
         assert_eq!(server.slots.available_permits(), MAX_CONNECTIONS);
         // A reset passive socket must never be reused with its old identity.
         client.key = Identity::generate();
@@ -1165,7 +1237,7 @@ mod tests {
         forward(&mut server, &mut client, 8);
         assert!(dial.try_recv().unwrap().is_ok());
         assert_eq!(
-            listener.incoming.try_recv().unwrap().peer_key(),
+            listener.try_accept().unwrap().peer_key(),
             client.key.public_key()
         );
     }
@@ -1198,7 +1270,7 @@ mod tests {
         app.shutdown().await.unwrap();
         forward(&mut client, &mut server, 4);
         forward(&mut server, &mut client, 5);
-        let mut peer = listener.incoming.try_recv().unwrap();
+        let mut peer = listener.try_accept().unwrap();
         let payload = vec![42; BUFFER_SIZE + BUFFER_SIZE / 2];
         peer.write_all(&payload[..BUFFER_SIZE]).await.unwrap();
         for ms in 6..50 {
@@ -1238,8 +1310,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let (tx, rx) = mpsc::channel(ACCEPT_BACKLOG);
-        actor.listeners.insert(1234, tx);
+        let (queue, _listener) = Queue::listen(1234, ACCEPT_BACKLOG);
+        actor.listeners.insert(1234, queue);
         let peer = Identity::generate().public_key();
         let source = protocol::tc_addr_for_key(&peer.0);
         let valid = syn_packet(source, actor.local, 4321);
@@ -1273,12 +1345,12 @@ mod tests {
             assert!(actor.links.is_empty());
         }
         actor.receive_ip(Identity::generate().public_key(), &valid);
-        assert_eq!(rx.capacity(), ACCEPT_BACKLOG);
+        assert_eq!(actor.listeners[&1234].tx.capacity(), ACCEPT_BACKLOG);
         for _ in 0..10 {
             actor.receive_ip(peer, &valid);
         }
         assert_eq!(actor.links.len(), 1);
-        assert_eq!(rx.capacity(), ACCEPT_BACKLOG - 1);
+        assert_eq!(actor.listeners[&1234].tx.capacity(), ACCEPT_BACKLOG - 1);
         actor.receive_ip(peer, &syn_packet(source, actor.local, 4322));
         assert_eq!(actor.links.len(), 2);
     }
@@ -1333,7 +1405,9 @@ mod tests {
         actor.add_peer(peer.public(), peer.discovery_key());
         actor.server = Some(peer.public());
         let (outgoing, _receiver) = mpsc::channel(1);
-        outgoing.try_send((peer.public(), vec![])).unwrap();
+        outgoing
+            .try_send((peer.public(), vec![], Arc::default()))
+            .unwrap();
         actor.relay.outgoing = outgoing;
         let (result, _received) = oneshot::channel();
         let mut ping = PendingPing {
