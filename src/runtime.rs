@@ -21,7 +21,8 @@ use smoltcp::{
     socket::tcp::{self, State},
     time::Instant as SmolInstant,
     wire::{
-        HardwareAddress, IpCidr, IpEndpoint, IpProtocol, Ipv6Packet, TcpControl, TcpPacket, TcpRepr,
+        HardwareAddress, IpCidr, IpEndpoint, IpProtocol, Ipv6Packet, TcpControl, TcpPacket,
+        TcpRepr, TcpSeqNumber,
     },
 };
 use std::{
@@ -194,7 +195,9 @@ struct Link {
     received_fin: bool,
     control: StreamControl,
     recover_by: Option<Instant>,
-    recovery_packet: Option<(usize, usize)>,
+    recovery_packet: Option<(usize, usize, bool)>,
+    idle_reply: Option<(TcpSeqNumber, TcpSeqNumber)>,
+    retried_syn: bool,
 }
 struct Peer {
     key: [u8; 32],
@@ -231,6 +234,7 @@ pub(crate) struct Actor {
     cancel: CancellationToken,
     relay: derp::DerpConnection,
     network: Network,
+    next_port: u16,
     start: Instant,
     last_timers: Instant,
     last_advertise: Instant,
@@ -307,6 +311,7 @@ impl Actor {
             cancel: cancel.clone(),
             relay,
             network,
+            next_port: rand::random::<u16>() | 0x8000,
             bind_retry: None,
             start: Instant::now(),
             last_timers: Instant::now(),
@@ -455,6 +460,7 @@ impl Actor {
             if !matches!(socket.state(), State::Closed | State::TimeWait) {
                 link.recover_by.get_or_insert(now + self.recovery_timeout);
                 link.recovery_packet = None;
+                link.idle_reply = None;
                 socket.set_keep_alive(Some(smoltcp::time::Duration::from_millis(500)));
             }
         }
@@ -517,6 +523,39 @@ impl Actor {
             self.send_relay(key, frame.to_vec());
         }
     }
+    fn dial_address(&mut self) -> IpEndpoint {
+        loop {
+            let port = self.next_port;
+            self.next_port = port.checked_add(1).unwrap_or(32768);
+            if !self.links.iter().any(|link| link.flow.0.port == port) {
+                return IpEndpoint::new(self.local.into(), port);
+            }
+        }
+    }
+    // After a process restart the opposite endpoint can still own the old
+    // tuple. Try one other port, only while the original SYN is unaccepted.
+    // Retain the delivery channel, absolute dial deadline and capacity slot.
+    fn retry_stalled_syns(&mut self) {
+        for i in 0..self.links.len() {
+            let link = &self.links[i];
+            if link.retried_syn
+                || link.started.elapsed() < Duration::from_secs(3)
+                || !matches!(&link.pending,Some((_,Delivery::Dial(reply))) if !reply.is_closed())
+                || self.sockets.get::<tcp::Socket>(link.socket).state() != State::SynSent
+            {
+                continue;
+            }
+            let local = self.dial_address();
+            let link = &mut self.links[i];
+            let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
+            socket.abort();
+            socket
+                .connect(self.iface.context(), link.flow.1, local)
+                .expect("valid peer and fresh local port");
+            link.flow.0 = local;
+            link.retried_syn = true;
+        }
+    }
     async fn command(&mut self, command: Command) {
         match command {
             Command::NetworkChanged(done) => {
@@ -563,20 +602,7 @@ impl Actor {
                 };
                 let peer = self.server.expect("dial is client-only");
                 let target = IpEndpoint::new(protocol::tc_addr_for_key(&peer).into(), remote);
-                let local = loop {
-                    // Randomize the first port across processes; within this
-                    // process don't restart the sequence with each endpoint.
-                    use std::sync::{
-                        LazyLock,
-                        atomic::{AtomicU16, Ordering},
-                    };
-                    static NEXT_PORT: LazyLock<AtomicU16> =
-                        LazyLock::new(|| AtomicU16::new(rand::random()));
-                    let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed) | 0x8000;
-                    if !self.links.iter().any(|link| link.flow.0.port == port) {
-                        break IpEndpoint::new(self.local.into(), port);
-                    }
-                };
+                let local = self.dial_address();
                 let mut socket = new_socket();
                 if socket.connect(self.iface.context(), target, local).is_err() {
                     let _ = result.send(Err(Error::ConnectionRefused));
@@ -768,6 +794,8 @@ impl Actor {
             read_closed: false,
             received_fin: false,
             recovery_packet: None,
+            idle_reply: None,
+            retried_syn: false,
             started: Instant::now(),
             control,
             recover_by: None,
@@ -804,14 +832,17 @@ impl Actor {
                 IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
             );
             if tcp.control != TcpControl::Rst
-                && tcp.ack_number.is_some()
+                && let Some(ack) = tcp.ack_number
                 && let Some(link) = self
                     .links
                     .iter_mut()
                     .find(|l| l.flow == flow && l.recover_by.is_some())
             {
                 let socket = self.sockets.get::<tcp::Socket>(link.socket);
-                link.recovery_packet = Some((socket.send_queue(), socket.recv_queue()));
+                let idle = tcp.control == TcpControl::None
+                    && tcp.payload.is_empty()
+                    && link.idle_reply == Some((tcp.seq_number, ack));
+                link.recovery_packet = Some((socket.send_queue(), socket.recv_queue(), idle));
             }
             if self.policy.is_some()
                 && tcp.control == TcpControl::Syn
@@ -852,6 +883,34 @@ impl Actor {
         self.poll_ingress(now);
         self.poll_links();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        if !self.device.outgoing.is_empty() && self.links.iter().any(|l| l.recover_by.is_some()) {
+            for bytes in &self.device.outgoing {
+                // smoltcp probes an idle socket at SND.NXT-1 with one byte.
+                // Only its exact in-window response is evidence on an idle flow.
+                let Ok(ip) = Ipv6Packet::new_checked(bytes.as_slice()) else {
+                    continue;
+                };
+                if ip.next_header() != IpProtocol::Tcp {
+                    continue;
+                }
+                let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+                    continue;
+                };
+                if tcp.payload() != [0] || !tcp.ack() {
+                    continue;
+                }
+                let local = IpEndpoint::new(ip.src_addr().into(), tcp.src_port());
+                let remote = IpEndpoint::new(ip.dst_addr().into(), tcp.dst_port());
+                if let Some(link) = self
+                    .links
+                    .iter_mut()
+                    .find(|l| l.flow == (local, remote) && l.recover_by.is_some())
+                    && self.sockets.get::<tcp::Socket>(link.socket).send_queue() == 0
+                {
+                    link.idle_reply = Some((tcp.ack_number(), tcp.seq_number() + 1));
+                }
+            }
+        }
     }
     fn poll_ingress(&mut self, now: SmolInstant) {
         while !self.device.incoming.is_empty() {
@@ -895,6 +954,9 @@ impl Actor {
         if self.last_timers.elapsed() >= Duration::from_millis(250) {
             self.last_timers = Instant::now();
             self.retry_registration();
+            if self.server.is_some() {
+                self.retry_stalled_syns();
+            }
             for key in self.peers.keys().copied().collect::<Vec<_>>() {
                 let mut buf = vec![0; 65536 + 128];
                 if let TunnResult::WriteToNetwork(b) = self
@@ -950,6 +1012,7 @@ impl Actor {
         let mut discard_invalid = false;
         for (index, link) in self.links.iter_mut().enumerate() {
             let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
+            let had_fin = link.received_fin;
             link.received_fin |= matches!(
                 socket.state(),
                 State::CloseWait | State::Closing | State::LastAck | State::TimeWait
@@ -957,15 +1020,14 @@ impl Actor {
             // Inspect smoltcp after ingress, never declare recovery in the raw
             // packet parser. For an idle flow the authenticated post-wake
             // keepalive reply suffices; queued writes need actual TCP progress.
-            if let Some((tx, rx)) = link.recovery_packet.take()
+            if let Some((tx, rx, idle)) = link.recovery_packet.take()
                 && !matches!(
                     socket.state(),
                     State::Closed | State::SynSent | State::SynReceived | State::Listen
                 )
-                && (tx == 0
-                    || socket.send_queue() < tx
-                    || socket.recv_queue() > rx
-                    || link.received_fin)
+                && (socket.send_queue() < tx
+                    || (tx == 0
+                        && (idle || socket.recv_queue() > rx || link.received_fin && !had_fin)))
             {
                 link.recover_by = None;
                 socket.set_keep_alive(None);
@@ -1418,17 +1480,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_delayed_pre_wake_wireguard_ack_cannot_cancel_the_deadline() {
-        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
-        forward(&mut client, &mut server, 3);
-        forward(&mut server, &mut client, 4);
-        let mut app = dial.try_recv().unwrap().unwrap();
-        let _peer = listener.try_accept().unwrap();
-        app.write_u8(42).await.unwrap();
-        forward(&mut client, &mut server, 5);
-        server.poll_tcp(SmolInstant::from_millis(6));
-        let ack = server.device.outgoing.pop_front().unwrap();
+    fn encrypted_ack(client: &mut Actor, server: &mut Actor, ack: &[u8]) -> Vec<u8> {
         let server_key = server.key.public();
         let client_key = client.key.public();
         client.add_peer(server_key, server.key.discovery_key());
@@ -1447,12 +1499,98 @@ mod tests {
             panic!()
         };
         let _ = to.decapsulate(None, proof, &mut b);
-        let TunnResult::WriteToNetwork(delayed) = from.encapsulate(&ack, &mut a) else {
+        let TunnResult::WriteToNetwork(frame) = from.encapsulate(ack, &mut a) else {
             panic!()
         };
+        frame.to_vec()
+    }
+
+    #[tokio::test]
+    async fn only_the_matching_keepalive_ack_restores_an_idle_flow() {
+        for valid in [false, true] {
+            let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+            forward(&mut client, &mut server, 3);
+            forward(&mut server, &mut client, 4);
+            let mut app = dial.try_recv().unwrap().unwrap();
+            let _peer = listener.try_accept().unwrap();
+            client.rebind().await.unwrap();
+            forward(&mut client, &mut server, 5);
+            server.poll_tcp(SmolInstant::from_millis(6));
+            let mut ack = server.device.outgoing.pop_front().unwrap();
+            if !valid {
+                let mut tcp = TcpPacket::new_checked(&mut ack[40..]).unwrap();
+                tcp.set_ack_number(tcp.ack_number() + 1000);
+                tcp.fill_checksum(&server.local.into(), &client.local.into());
+            }
+            let encrypted = encrypted_ack(&mut client, &mut server, &ack);
+            client.incoming(server.key.public(), encrypted, None).await;
+            client.poll_tcp(SmolInstant::from_millis(7));
+            if let Some(deadline) = &mut client.links[0].recover_by {
+                *deadline = Instant::now();
+            }
+            client.poll_links();
+            if valid {
+                app.write_u8(9).await.unwrap();
+            } else {
+                let error = tokio::time::timeout(Duration::from_secs(1), app.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_dial_can_reselect_an_occupied_source_port_once() {
+        let (mut client, mut server, mut listener, mut first) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        drop(first.try_recv().unwrap().unwrap());
+        let _still_open = listener.try_accept().unwrap();
+        let old = client.links.pop().unwrap();
+        client.sockets.remove(old.socket);
+        client.next_port = old.flow.0.port;
+        let (result, mut second) = oneshot::channel();
+        client.command(Command::Dial { port: 1234, result }).await;
+        assert_eq!(old.flow, client.links[0].flow);
+        forward(&mut client, &mut server, 5);
+        server.poll_tcp(SmolInstant::from_millis(6));
+        assert!(listener.try_accept().is_none());
+        client.links[0].started -= Duration::from_secs(4);
+        client.retry_stalled_syns();
+        let new_flow = client.links[0].flow;
+        assert_ne!(old.flow, new_flow);
+        client.retry_stalled_syns();
+        assert_eq!(client.links[0].flow, new_flow);
+        for ms in (7..15).step_by(2) {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        let mut app = second.try_recv().unwrap().unwrap();
+        let mut accepted = listener.try_accept().unwrap();
+        app.write_u8(8).await.unwrap();
+        forward(&mut client, &mut server, 15);
+        forward(&mut server, &mut client, 16);
+        assert_eq!(accepted.read_u8().await.unwrap(), 8);
+        assert!(listener.try_accept().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_delayed_pre_wake_wireguard_ack_cannot_cancel_the_deadline() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let _peer = listener.try_accept().unwrap();
+        app.write_u8(42).await.unwrap();
+        forward(&mut client, &mut server, 5);
+        server.poll_tcp(SmolInstant::from_millis(6));
+        let ack = server.device.outgoing.pop_front().unwrap();
+        let delayed = encrypted_ack(&mut client, &mut server, &ack);
         client.recovery_timeout = Duration::ZERO;
         client.rebind().await.unwrap();
-        client.incoming(server_key, delayed.to_vec(), None).await;
+        client.incoming(server.key.public(), delayed, None).await;
         client.poll_tcp(SmolInstant::from_millis(7));
         let result = tokio::time::timeout(Duration::from_secs(1), app.read_u8())
             .await
