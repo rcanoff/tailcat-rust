@@ -12,4 +12,10 @@ First library-only release candidate, tested against Tailcat Go v0.8.0. No crate
 - Keep half-closed streams usable for delayed replies, reclaim abandoned streams and report available TCP slots separately from active connections.
 - Apply one deadline to `drain_tcp`, including queueing and local relay writes. Dropping a drain no longer leaves a separate pending request behind.
 - Let late relay reconnections prove liveness before the original timeout, reclaim idle registrations when full, and choose up to three eligible STUN targets per IP family.
+- Distinguish local network setup failures, relay setup timeouts, proxy refusal and exhausted ping capacity without including connection details in errors.
 - Include a paired client and server example and distribution notices. There is no Go runtime, CLI, application protocol or background service.
+
+### Migrating from earlier source revisions
+
+- Exhaustive `ServerConfig` literals must supply `tcp_buffer_size`. Use `..Default::default()` to keep the 1 MiB default. Existing `ClientConfig::new` calls need no changes.
+- `RuntimeStatus` now includes `available_tcp_slots`. Include it or use `..` in exhaustive patterns. Use this field rather than subtracting the active count from 32.

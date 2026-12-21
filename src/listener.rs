@@ -48,9 +48,12 @@ pub struct Listener {
     incoming: Arc<Incoming>,
 }
 impl Listener {
+    /// The assigned virtual TCP port, including the result of automatic selection.
     pub fn port(&self) -> u16 {
         self.port
     }
+    /// Wait for the next established stream, or return [Error::Closed] on shutdown.
+    /// Check the stream's peer key before authorizing application requests.
     pub async fn accept(&mut self) -> Result<Stream> {
         poll_fn(|cx| self.incoming.lock().unwrap().poll_recv(cx))
             .await

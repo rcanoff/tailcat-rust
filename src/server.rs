@@ -4,20 +4,29 @@
 use crate::{
     Address, Admission, Error, Identity, Listener, PeerKey, Region, Result, RuntimeStatus,
     protocol::{self, ConnInfo},
-    runtime::{Actor, Command, Handle, connection_error},
+    runtime::{Actor, Command, Handle},
 };
 use std::{net::Ipv6Addr, time::Duration};
 use tokio::sync::oneshot;
 
+/// Server identity, admission policy and network settings. Defaults admit no peers.
 #[derive(Default, Clone)]
 pub struct ServerConfig {
+    /// Restore a persistent identity, or generate a new one at startup if absent.
     pub key: Option<Identity>,
+    /// Secret shared through the invitation. Generated per start unless disabled or supplied.
     pub preshared_key: Option<[u8; 32]>,
+    /// Explicit no-PSK compatibility mode. Cannot be combined with a supplied key.
     pub disable_preshared_key: bool,
+    /// A trusted embedded relay region, mutually exclusive with a nonzero region ID.
     pub region: Option<Region>,
+    /// Positive map region ID. Zero selects automatically unless a region is supplied.
     pub region_id: i64,
+    /// Trusted HTTPS map URL. Ignored for embedded regions; defaults to the Tailcat map.
     pub derp_map_url: Option<String>,
+    /// Which public node identities may register. Defaults to an empty allowlist.
     pub admission: Admission,
+    /// Candidate discovery and direct UDP policy. Defaults to automatic discovery.
     pub udp: crate::UdpMode,
     /// Local TCP buffer capacity per direction for each incoming stream (default: 1 MiB).
     pub tcp_buffer_size: crate::TcpBufferSize,
@@ -29,11 +38,14 @@ pub struct ServerConfig {
     pub recovery_timeout: Option<Duration>,
 }
 
+/// A running endpoint that owns listeners and streams. Await [Self::close] for shutdown.
 pub struct Server {
     handle: Handle,
     info: ConnInfo,
 }
 impl Server {
+    /// Validate the configuration, connect to a relay and start the endpoint.
+    /// Share [Self::address] confidentially. Use [Self::listen] to expose a virtual port.
     pub async fn start(mut config: ServerConfig) -> crate::Result<Self> {
         let key = config.key.take().unwrap_or_default();
         if config.preshared_key == Some([0; 32])
@@ -85,8 +97,7 @@ impl Server {
             recovery_timeout,
             tcp_buffer_size,
         )
-        .await
-        .map_err(connection_error)?;
+        .await?;
         Ok(Self { handle, info })
     }
     /// Claim a port, or use zero to choose an available port.
@@ -119,12 +130,15 @@ impl Server {
             .map_err(|_| Error::Closed)?;
         rx.await.map_err(|_| Error::Closed)
     }
+    /// Create an invitation including the PSK when enabled. Treat it as a secret.
     pub fn address(&self) -> Address {
         Address(self.info.clone())
     }
+    /// The server's public node identity, safe to compare out of band.
     pub fn public_key(&self) -> PeerKey {
         PeerKey(self.info.server_public)
     }
+    /// Server address inside the tunnel, not a public Internet address.
     pub fn addr(&self) -> Ipv6Addr {
         protocol::tc_addr_for_key(&self.info.server_public)
     }
@@ -132,6 +146,7 @@ impl Server {
     pub fn path(&self, peer: PeerKey) -> Option<crate::Path> {
         self.handle.path(peer)
     }
+    /// Snapshot of registered peers, capacity and potentially private addresses.
     pub async fn status(&self) -> Result<RuntimeStatus> {
         self.handle.status().await
     }

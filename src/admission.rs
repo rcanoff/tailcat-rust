@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 /// The default is an empty allowlist. Accepting any authenticated peer is explicit.
 #[derive(Clone)]
 pub enum Admission {
+    /// Only the specified public node keys may register.
     Only(BTreeSet<PeerKey>),
+    /// Permit all identities except those explicitly revoked. Not application authorization.
     Any,
 }
 impl Default for Admission {

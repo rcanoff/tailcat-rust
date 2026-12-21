@@ -156,7 +156,7 @@ pub async fn connect(
     region: &Region,
     is_server: bool,
     proxy: Option<SocketAddr>,
-) -> Result<DerpConnection> {
+) -> crate::Result<DerpConnection> {
     let relay = Relay {
         key: private_key.clone(),
         region: region.clone(),
@@ -165,7 +165,7 @@ pub async fn connect(
     };
     let stream = timeout(Duration::from_secs(10), open_region(&relay))
         .await
-        .context("DERP connection timed out")??;
+        .map_err(|_| crate::Error::TimedOut)??;
     let (outgoing, rx) = mpsc::channel(256);
     let (tx, incoming) = mpsc::channel(256);
     let refresh = Arc::new(tokio::sync::Notify::new());
@@ -182,9 +182,9 @@ pub async fn connect(
     })
 }
 
-async fn open_region(relay: &Relay) -> Result<RelayStream> {
+async fn open_region(relay: &Relay) -> crate::Result<RelayStream> {
     let region = &relay.region;
-    let mut last_error = anyhow!("DERP region {} has no relay nodes", region.region_id);
+    let mut last_error = crate::Error::RelayUnavailable;
     for node in region.nodes.iter().filter(|n| !n.stun_only) {
         match timeout(
             Duration::from_secs(5),
@@ -193,8 +193,10 @@ async fn open_region(relay: &Relay) -> Result<RelayStream> {
         .await
         {
             Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(error)) => last_error = error.context(format!("DERP node {}", node.host_name)),
-            Err(_) => last_error = anyhow!("DERP node {} timed out", node.host_name),
+            Ok(Err(error)) => {
+                last_error = error.downcast().unwrap_or(crate::Error::RelayUnavailable)
+            }
+            Err(_) => last_error = crate::Error::TimedOut,
         }
     }
     Err(last_error)
@@ -773,6 +775,56 @@ pub(crate) use local::start_local_relay;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_distinguishes_proxy_refusal_from_a_setup_deadline_without_disclosing_details()
+    {
+        use crate::{Error, Server, ServerConfig};
+        for expected in [Error::ProxyUnavailable, Error::TimedOut] {
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = ServerConfig {
+                http_proxy: Some(proxy.local_addr().unwrap()),
+                region: Some(Region {
+                    nodes: vec![Node {
+                        host_name: "private-relay.invalid".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let serve = async {
+                let (mut connection, _) = proxy.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(connection.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"CONNECT private-relay.invalid:443 "));
+                if expected == Error::ProxyUnavailable {
+                    connection
+                        .write_all(b"HTTP/1.1 403 private-response\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(6)).await;
+                    let mut byte = [0];
+                    let _ = connection.read(&mut byte).await;
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(Server::start(config), serve)
+            })
+            .await
+            .unwrap();
+            let Err(error) = result else {
+                panic!("a required proxy was bypassed")
+            };
+            assert_eq!(error, expected);
+            let display = format!("{error} {error:?}");
+            assert!(!display.contains("private-") && !display.contains("127.0.0.1"));
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_interrupted_relay_write_fails_the_next_drain_across_reconnect() {

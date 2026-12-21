@@ -14,7 +14,9 @@ use tokio::{net::UdpSocket, task::JoinSet};
 /// The selected data path, not a guarantee of application delivery.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Path {
+    /// Forward packets through the selected DERP region.
     Relay,
+    /// Send UDP packets to a recently verified peer endpoint.
     Direct(SocketAddr),
 }
 
@@ -135,20 +137,24 @@ impl Network {
             requests: HashMap::new(),
         }
     }
-    pub(crate) async fn bind(mode: UdpMode) -> std::io::Result<Self> {
+    pub(crate) async fn bind(mode: UdpMode) -> crate::Result<Self> {
+        Self::bind_on(mode, (Ipv4Addr::UNSPECIFIED, 0)).await
+    }
+    async fn bind_on(mode: UdpMode, addr: (Ipv4Addr, u16)) -> crate::Result<Self> {
         let mut net = Self::empty(mode);
         if mode == UdpMode::Disabled {
             return Ok(net);
         }
-        let udp = UdpSocket::bind("0.0.0.0:0").await?;
-        configure_udp_receive_buffer(&udp)?;
-        udp.writable().await?;
-        let port = udp.local_addr()?.port();
+        let local = |_: std::io::Error| crate::Error::NetworkUnavailable;
+        let udp = UdpSocket::bind(addr).await.map_err(local)?;
+        configure_udp_receive_buffer(&udp).map_err(local)?;
+        udp.writable().await.map_err(local)?;
+        let port = udp.local_addr().map_err(local)?.port();
         net.v4 = Some(udp);
         net.v6 = bind_udp6(port).ok();
         if let Some(socket) = &net.v6 {
-            configure_udp_receive_buffer(socket)?;
-            socket.writable().await?;
+            configure_udp_receive_buffer(socket).map_err(local)?;
+            socket.writable().await.map_err(local)?;
         }
         if mode == UdpMode::Auto
             && let Ok(interfaces) = if_addrs::get_if_addrs()
@@ -352,6 +358,18 @@ fn parse_stun(data: &[u8]) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_port_in_use_is_a_local_network_failure_not_a_relay_failure() {
+        let held = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = (Ipv4Addr::LOCALHOST, held.local_addr().unwrap().port());
+        assert!(matches!(
+            Network::bind_on(UdpMode::Auto, addr).await,
+            Err(crate::Error::NetworkUnavailable)
+        ));
+        let disabled = Network::bind_on(UdpMode::Disabled, addr).await.unwrap();
+        assert!(disabled.v4.is_none() && disabled.v6.is_none());
+    }
+
     #[tokio::test]
     async fn only_eligible_nodes_consume_each_familys_stun_budget() {
         let mut net = Network::bind(UdpMode::StunOnly).await.unwrap();
