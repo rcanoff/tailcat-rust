@@ -94,6 +94,10 @@ pub struct Stream {
     rx: usize,
 }
 impl Stream {
+    // The actor and application are the only strong owners of this pair.
+    pub(crate) fn is_detached(&self) -> bool {
+        Arc::strong_count(&self.state) == 1
+    }
     pub(crate) fn is_open(&self) -> bool {
         self.state.lock().unwrap().is_ok()
     }

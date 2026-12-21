@@ -55,7 +55,7 @@ A TLS DERP connection bootstraps discovery and carries encrypted WireGuard packe
 - `UdpMode::Auto` advertises interface and STUN candidates. `StunOnly` omits interface addresses but still probes peers. `Disabled` prevents UDP. Setting `http_proxy` to an HTTP CONNECT proxy address requires that proxy for map and relay requests and disables UDP. A refused DERP upgrade can fall back to WebSocket without bypassing the proxy.
 - Call `network_changed().await` after a wake or route change. It invalidates old paths and schedules recovery without waiting for reconnection. Interrupted streams can fail; the recovery window defaults to 60 seconds and may be shortened. The library does not replay application requests.
 - Drop a pending dial to cancel it. Dropping a listener releases its port without closing accepted streams. Use `shutdown` on a stream's writer to send EOF and keep reading. Acknowledge delivery in your protocol; `drain_tcp` is not an application receipt. Await endpoint `close()` for termination and socket release. Drop alone signals cancellation.
-- Each endpoint admits 32 pending and established streams combined. Each listener queues up to 16 accepts.
+- Each endpoint has 32 stream slots. Pending connections, retained stream handles and unread data count toward this limit. Drop finished streams to release their slots. Check `status().await?.available_tcp_slots` for current capacity; `active_tcp_connections` excludes TIME-WAIT. Each listener queues up to 16 accepts.
 
 ### TCP buffer size
 

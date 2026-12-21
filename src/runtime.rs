@@ -43,6 +43,10 @@ const TUNNEL_TICK: Duration = Duration::from_millis(250);
 const IDLE_PROBE: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(25);
 const MAX_PEERS: usize = 1024;
 const ACCEPT_BACKLOG: usize = 16;
+const TCP_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(60);
+// Match smoltcp's TIME-WAIT. Fall back to the full socket when the cache is full.
+const CLOSE_DELAY: Duration = Duration::from_secs(10);
+const MAX_TIME_WAIT: usize = 1024;
 const MAX_PENDING_PINGS: usize = 128;
 
 pub(crate) fn connection_error(error: anyhow::Error) -> Error {
@@ -64,7 +68,10 @@ pub struct RuntimeStatus {
     pub derp_region_id: i64,
     /// Local UDP port, or None when using only the relay.
     pub udp_port: Option<u16>,
+    /// Connections in progress or still open, excluding TIME-WAIT.
     pub active_tcp_connections: usize,
+    /// Slots free for a new stream. Unread data and retained handles can hold slots.
+    pub available_tcp_slots: usize,
     pub peers: Vec<PeerStatus>,
 }
 
@@ -189,6 +196,7 @@ struct Link {
     write_closed: bool,
     read_closed: bool,
     started: Instant,
+    detached_until: Option<SmolInstant>,
     received_fin: bool,
     control: StreamControl,
     recover_by: Option<Instant>,
@@ -196,6 +204,12 @@ struct Link {
     idle_reply: Option<(TcpSeqNumber, TcpSeqNumber)>,
     retried_syn: bool,
 }
+
+struct TimeWait {
+    expires: Instant,
+    ack: Vec<u8>,
+}
+
 struct Peer {
     key: [u8; 32],
     disco_key: [u8; 32],
@@ -224,6 +238,7 @@ pub(crate) struct Actor {
     sockets: SocketSet<'static>,
     tcp_buffer_size: TcpBufferSize,
     links: Vec<Link>,
+    time_wait: HashMap<(IpEndpoint, IpEndpoint), TimeWait>,
     ready: Arc<PipeReady>,
     scratch: Vec<u8>,
     slots: Arc<Semaphore>,
@@ -311,6 +326,7 @@ impl Actor {
             sockets: SocketSet::new(vec![]),
             tcp_buffer_size,
             links: vec![],
+            time_wait: HashMap::new(),
             ready: Arc::default(),
             scratch: vec![0; 65536 + 128],
             commands,
@@ -458,6 +474,9 @@ impl Actor {
         let retired = self.peers.remove(&peer.0);
         self.paths.remove(peer);
         self.probes.retain(|_, (id, _, _)| *id != peer.0);
+        let address = protocol::tc_addr_for_key(&peer.0);
+        self.time_wait
+            .retain(|(_, remote), _| remote.addr != address.into());
         // Invalidate application handles first, even if TCP has already retired.
         self.streams.retain(|stream| {
             if stream.peer == peer {
@@ -567,7 +586,9 @@ impl Actor {
         }
     }
     fn dial_address(&self, mut port: u16) -> IpEndpoint {
-        while self.links.iter().any(|link| link.flow.0.port == port) {
+        while self.links.iter().any(|link| link.flow.0.port == port)
+            || self.time_wait.keys().any(|(local, _)| local.port == port)
+        {
             port = port.wrapping_add(1) | 0x8000;
         }
         IpEndpoint::new(self.local.into(), port)
@@ -731,6 +752,7 @@ impl Actor {
                     )
                 })
                 .count(),
+            available_tcp_slots: self.slots.available_permits(),
             peers,
         }
     }
@@ -848,6 +870,7 @@ impl Actor {
             idle_reply: None,
             retried_syn: false,
             started: Instant::now(),
+            detached_until: None,
             control,
             recover_by: None,
         });
@@ -865,7 +888,10 @@ impl Actor {
         {
             return;
         }
-        if self.policy.is_some() || self.links.iter().any(|link| link.recover_by.is_some()) {
+        if self.policy.is_some()
+            || !self.time_wait.is_empty()
+            || self.links.iter().any(|link| link.recover_by.is_some())
+        {
             let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
                 return;
             };
@@ -882,6 +908,20 @@ impl Actor {
                 IpEndpoint::new(dest.into(), tcp.dst_port),
                 IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
             );
+            if let Some(closed) = self.time_wait.get_mut(&flow) {
+                // Reuse only the stack's final ACK, never reply to a reset or
+                // admit a new SYN on a tuple still in TIME-WAIT.
+                if tcp.control == TcpControl::Fin {
+                    let ack = TcpPacket::new_unchecked(&closed.ack[40..]);
+                    if tcp.seq_number + tcp.payload.len() + 1 == ack.ack_number()
+                        && tcp.ack_number == Some(ack.seq_number())
+                    {
+                        closed.expires = Instant::now() + CLOSE_DELAY;
+                        self.device.outgoing.push_back(closed.ack.clone());
+                    }
+                }
+                return;
+            }
             if tcp.control != TcpControl::Rst
                 && let Some(ack) = tcp.ack_number
                 && let Some(link) = self
@@ -937,8 +977,9 @@ impl Actor {
     fn poll_tcp(&mut self, now: SmolInstant) {
         // smoltcp emits the final handshake ACK on egress. Commit delivery
         // (or abort) after processing the SYN-ACK and before sending that ACK.
+        let first = self.device.outgoing.len();
         self.poll_ingress(now);
-        let retire = self.poll_links();
+        let retire = self.poll_links(now);
         // smoltcp 0.14 expires even quiet, established sockets at timeout.
         // Arm one idle probe at a time: leaving a long periodic timer armed
         // would prevent network_changed() from requesting an immediate probe.
@@ -947,7 +988,11 @@ impl Actor {
             for link in &self.links {
                 let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
                 if link.recover_by.is_none()
-                    && socket.state() == State::Established
+                    && link.detached_until.is_none()
+                    && matches!(
+                        socket.state(),
+                        State::Established | State::CloseWait | State::FinWait2
+                    )
                     && socket.send_queue() == 0
                 {
                     // Enabling arms the first probe now; clearing the interval
@@ -961,6 +1006,39 @@ impl Actor {
         // Keep aborted sockets alive through egress so the peer receives the
         // RST. Release their buffers and permits in this same actor turn.
         for index in retire.into_iter().rev() {
+            let link = &self.links[index];
+            if self.sockets.get::<tcp::Socket>(link.socket).state() == State::TimeWait {
+                // smoltcp cannot detach its two payload rings. Keep the final
+                // ACK only once all received bytes are safe in the app pipe.
+                if self.time_wait.len() == MAX_TIME_WAIT {
+                    continue;
+                }
+                let Some(ack) = self.device.outgoing.range(first..).rev().find(|packet| {
+                    let ip = Ipv6Packet::new_unchecked(packet.as_slice());
+                    if ip.next_header() != IpProtocol::Tcp
+                        || link.flow.1.addr != ip.dst_addr().into()
+                    {
+                        return false;
+                    }
+                    let tcp = TcpPacket::new_unchecked(ip.payload());
+                    tcp.src_port() == link.flow.0.port
+                        && tcp.dst_port() == link.flow.1.port
+                        && tcp.ack()
+                        && !tcp.fin()
+                        && !tcp.rst()
+                        && !tcp.syn()
+                        && tcp.payload().is_empty()
+                }) else {
+                    continue;
+                };
+                self.time_wait.insert(
+                    link.flow,
+                    TimeWait {
+                        expires: Instant::now() + CLOSE_DELAY,
+                        ack: ack.clone(),
+                    },
+                );
+            }
             let link = self.links.swap_remove(index);
             self.sockets.remove(link.socket);
         }
@@ -1038,6 +1116,8 @@ impl Actor {
         self.scratch = buf;
         if timers_due {
             self.last_timers = Instant::now();
+            self.time_wait
+                .retain(|_, entry| entry.expires > self.last_timers);
             self.retry_registration();
             let mut updates = Vec::new();
             for (&key, peer) in &mut self.peers {
@@ -1087,13 +1167,23 @@ impl Actor {
             }
         }
     }
-    fn poll_links(&mut self) -> Vec<usize> {
+    fn poll_links(&mut self, now: SmolInstant) -> Vec<usize> {
         let waker = futures_util::task::waker_ref(&self.ready);
         let mut cx = Context::from_waker(&waker);
         let mut remove = Vec::new();
         let mut discard_invalid = false;
         for (index, link) in self.links.iter_mut().enumerate() {
             let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
+            // Give an abandoned writer time to finish its queued data and FIN,
+            // but do not let traffic from the peer keep the slot indefinitely.
+            if link.pending.is_none()
+                && link.pipe.is_detached()
+                && now >= *link.detached_until.get_or_insert(now + TCP_TIMEOUT)
+            {
+                socket.abort();
+                remove.push(index);
+                continue;
+            }
             let had_fin = link.received_fin;
             link.received_fin |= matches!(
                 socket.state(),
@@ -1238,6 +1328,10 @@ impl Actor {
                 && Pin::new(&mut link.pipe).poll_shutdown(&mut cx).is_ready()
             {
                 link.read_closed = true;
+            }
+            if !had_fin && socket.state() == State::TimeWait && link.read_closed {
+                remove.push(index);
+                continue;
             }
             // The TCP close handshake can finish while received bytes are
             // still queued behind a full application pipe. Preserve them until
@@ -1426,7 +1520,7 @@ fn new_socket(size: TcpBufferSize) -> tcp::Socket<'static> {
     socket.set_congestion_control(tcp::CongestionControl::Cubic);
     socket.set_nagle_enabled(false);
     socket.set_ack_delay(None);
-    socket.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+    socket.set_timeout(Some(TCP_TIMEOUT));
     socket
 }
 fn ip16(ip: IpAddr) -> [u8; 16] {
@@ -1590,6 +1684,94 @@ mod tests {
         forward(&mut client, &mut server, 70002);
         forward(&mut server, &mut client, 70003);
         assert_eq!(remote.read_u8().await.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn half_closed_stream_can_receive_a_delayed_response() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        app.shutdown().await.unwrap();
+        forward(&mut client, &mut server, 4);
+        forward(&mut server, &mut client, 5);
+        let mut remote = listener.try_accept().unwrap();
+        assert_eq!(remote.read(&mut [0]).await.unwrap(), 0);
+        for ms in (250..=70_000).step_by(250) {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        remote.write_u8(42).await.unwrap();
+        remote.shutdown().await.unwrap();
+        forward(&mut server, &mut client, 70_002);
+        forward(&mut client, &mut server, 70_003);
+        assert_eq!(app.read_u8().await.unwrap(), 42);
+        assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_reader_bounds_teardown_even_if_the_peer_keeps_writing() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        app.write_u8(7).await.unwrap();
+        drop(app);
+        forward(&mut client, &mut server, 4);
+        forward(&mut server, &mut client, 5);
+        let mut remote = listener.try_accept().unwrap();
+        assert_eq!(remote.read_u8().await.unwrap(), 7);
+        for ms in (10..=70_000).step_by(1000) {
+            if client.links.is_empty() {
+                break;
+            }
+            remote.write_u8(1).await.unwrap();
+            forward(&mut server, &mut client, ms);
+            forward(&mut client, &mut server, ms + 1);
+        }
+        assert_eq!(client.status().available_tcp_slots, MAX_CONNECTIONS);
+    }
+
+    #[tokio::test]
+    async fn short_connections_reuse_slots_and_reack_a_lost_final_ack() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        let mut ms = 3;
+        for i in 0..40 {
+            if i != 0 {
+                let (result, rx) = oneshot::channel();
+                client.command(Command::Dial { port: 1234, result }).await;
+                dial = rx;
+                forward(&mut client, &mut server, ms);
+                forward(&mut server, &mut client, ms + 1);
+                ms += 2;
+            }
+            forward(&mut client, &mut server, ms);
+            let mut app = dial.try_recv().unwrap().unwrap();
+            app.shutdown().await.unwrap();
+            forward(&mut client, &mut server, ms + 1);
+            forward(&mut server, &mut client, ms + 2);
+            let mut remote = listener.try_accept().unwrap();
+            remote.shutdown().await.unwrap();
+            drop(remote);
+            forward(&mut server, &mut client, ms + 3);
+            client.poll_tcp(SmolInstant::from_millis(ms + 4));
+            assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(client.status().available_tcp_slots, MAX_CONNECTIONS - 1);
+            drop(app);
+            if i == 0 {
+                client.device.outgoing.clear();
+                ms += 1500;
+                forward(&mut server, &mut client, ms + 4);
+                client.poll_tcp(SmolInstant::from_millis(ms + 5));
+                let ack =
+                    TcpPacket::new_checked(&client.device.outgoing.front().unwrap()[40..]).unwrap();
+                assert!(ack.ack() && !ack.rst());
+            }
+            forward(&mut client, &mut server, ms + 5);
+            forward(&mut server, &mut client, ms + 6);
+            assert!(server.links.is_empty(), "last ACK did not close the peer");
+            assert_eq!(client.status().available_tcp_slots, MAX_CONNECTIONS);
+            ms += 7;
+        }
+        assert_eq!(client.status().active_tcp_connections, 0);
     }
 
     #[tokio::test]
