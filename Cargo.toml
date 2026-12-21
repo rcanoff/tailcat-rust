@@ -13,9 +13,10 @@ publish = false
 anyhow = "1"
 base64 = "0.22"
 boringtun = { version = "0.7.1", default-features = false }
+bytes = "1"
 ciborium = "0.2"
 crypto_box = { version = "0.9", features = ["salsa20", "getrandom"] }
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"
 hmac = "0.12"
 if-addrs = "0.15"
@@ -30,7 +31,8 @@ smoltcp = { version = "0.14", default-features = false, features = ["std", "medi
 socket2 = "0.6"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+tokio-websockets = { version = "0.13.4", features = ["client", "aws_lc_rs", "getrandom"] }
 tracing = "0.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 

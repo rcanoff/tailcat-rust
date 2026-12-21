@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::{
     io,
@@ -54,7 +54,76 @@ fn main() -> Result<()> {
                     println!("{}", json!({"ok":true}));
                     Ok(())
                 }
-                "server" => server(input.trim()).await,
+                "server" => server(input.trim(), None).await,
+                role if role.starts_with("proxy-") => {
+                    let (proxy, input) = input
+                        .trim()
+                        .split_once(' ')
+                        .context("missing proxy address")?;
+                    let proxy = Some(proxy.parse()?);
+                    if role == "proxy-server" {
+                        return server(input, proxy).await;
+                    }
+                    let (map, addr) = if role == "proxy-map" {
+                        let (url, addr) = input.split_once(' ').context("missing relay map")?;
+                        (Some(url.to_string()), addr)
+                    } else {
+                        (None, input)
+                    };
+                    let mut config = ClientConfig::new(Address::parse(addr)?);
+                    config.http_proxy = proxy;
+                    config.derp_map_url = map;
+                    if role != "proxy-unapproved" {
+                        config = config.approve_embedded();
+                    }
+                    match role {
+                        "proxy-client"
+                        | "proxy-map"
+                        | "proxy-dual-stack"
+                        | "proxy-slow-first"
+                        | "proxy-reset-alternate" => {
+                            return client(config).await;
+                        }
+                        "proxy-unapproved" => ensure!(matches!(
+                            Client::connect(config).await,
+                            Err(Error::UnapprovedRelay)
+                        )),
+                        "proxy-denied"
+                        | "proxy-truncated"
+                        | "proxy-delayed-denial"
+                        | "proxy-no-ipv4"
+                        | "proxy-no-ipv6"
+                        | "proxy-mapped"
+                        | "proxy-mapped-host" => ensure!(matches!(
+                            Client::connect(config).await,
+                            Err(Error::ProxyUnavailable)
+                        )),
+                        "proxy-invalid-tls" => {
+                            ensure!(matches!(Client::connect(config).await, Err(Error::Tls)))
+                        }
+                        "proxy-cancel" => {
+                            ensure!(
+                                tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    Client::connect(config)
+                                )
+                                .await
+                                .is_err()
+                            );
+                            // Stay alive so process teardown cannot masquerade as cancellation.
+                            println!("cancelled");
+                            let reply = tokio::task::spawn_blocking(|| {
+                                let mut line = String::new();
+                                io::stdin().read_line(&mut line).map(|_| line)
+                            })
+                            .await??;
+                            ensure!(reply.trim() == "observed");
+                        }
+                        _ => bail!("unknown proxy role"),
+                    }
+                    println!("{}", json!({"ok":true}));
+                    Ok(())
+                }
                 "client" => {
                     client(ClientConfig::new(Address::parse(input.trim())?).approve_embedded())
                         .await
@@ -156,13 +225,17 @@ async fn path_exchange(
     Ok(())
 }
 
-async fn server(input: &str) -> Result<()> {
+async fn server(input: &str, http_proxy: Option<std::net::SocketAddr>) -> Result<()> {
     let server = Server::start(ServerConfig {
         region: Some(serde_json::from_str(input)?),
         admission: Admission::Any,
+        http_proxy,
         ..Default::default()
     })
     .await?;
+    if http_proxy.is_some() {
+        ensure!(server.status().await?.udp_port.is_none());
+    }
     let mut listener = server.listen(1234).await?;
     println!("{}", server.address().encode());
     let mut stream = listener.accept().await?;
@@ -181,7 +254,11 @@ async fn server(input: &str) -> Result<()> {
 }
 
 async fn client(config: ClientConfig) -> Result<()> {
+    let proxied = config.http_proxy.is_some();
     let client = Client::connect(config).await?;
+    if proxied {
+        ensure!(client.status().await?.udp_port.is_none());
+    }
     let mut stream = client.dial(1234).await?;
     tokio::time::sleep(Duration::from_millis(250)).await;
     let start = usage()?.0;

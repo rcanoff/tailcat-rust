@@ -30,16 +30,36 @@ pub enum UdpMode {
     Disabled,
 }
 
+/// Resolve once before map selection so STUN, direct UDP and later reconnects
+/// cannot bypass an explicitly required proxy.
+#[derive(Clone, Copy)]
+pub(crate) struct Route {
+    pub(crate) udp: UdpMode,
+    pub(crate) proxy: Option<SocketAddr>,
+}
+impl Route {
+    pub(crate) fn new(udp: UdpMode, proxy: Option<SocketAddr>) -> Self {
+        Self {
+            udp: if proxy.is_some() {
+                UdpMode::Disabled
+            } else {
+                udp
+            },
+            proxy,
+        }
+    }
+}
+
 pub(crate) const MAX_CANDIDATES: usize = 32;
 pub(crate) const PROBE_TTL: Duration = Duration::from_secs(3);
 const DIRECT_TTL: Duration = Duration::from_secs(12);
 const CANDIDATE_TTL: Duration = Duration::from_secs(60);
 
-type Route = Option<(SocketAddr, Instant)>;
+type DirectRoute = Option<(SocketAddr, Instant)>;
 /// Only the actor writes this table. The status API and packet routing share
 /// the same expiry decision, even when called between two maintenance ticks.
 #[derive(Clone, Default)]
-pub(crate) struct Paths(Arc<RwLock<HashMap<PeerKey, Route>>>);
+pub(crate) struct Paths(Arc<RwLock<HashMap<PeerKey, DirectRoute>>>);
 impl Paths {
     pub(crate) fn remove(&self, peer: PeerKey) {
         self.0.write().unwrap().remove(&peer);

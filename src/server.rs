@@ -19,6 +19,9 @@ pub struct ServerConfig {
     pub derp_map_url: Option<String>,
     pub admission: Admission,
     pub udp: crate::UdpMode,
+    /// Require this HTTP CONNECT proxy for relay and map requests. This
+    /// overrides the UDP setting: neither direct probes nor STUN are sent.
+    pub http_proxy: Option<std::net::SocketAddr>,
     /// Maximum time for interrupted streams to recover after a network change.
     /// Defaults to 60 seconds. Larger values are capped at 60 seconds.
     pub recovery_timeout: Option<Duration>,
@@ -56,7 +59,8 @@ impl Server {
         if !info.region.is_empty() {
             info.region_id = 0;
         }
-        info.expand(config.derp_map_url.as_deref(), true, config.udp)
+        let route = crate::discovery::Route::new(config.udp, config.http_proxy);
+        info.expand(config.derp_map_url.as_deref(), true, route)
             .await
             .map_err(|_| Error::MapUnavailable)?;
         let region = if info.region_id > 0 {
@@ -68,9 +72,8 @@ impl Server {
         if !info.region.is_empty() {
             info.addr().map_err(|_| Error::InvalidAddress)?;
         }
-        let udp = config.udp;
         let recovery_timeout = config.recovery_timeout;
-        let handle = Actor::start(key, region, Some(config), None, udp, recovery_timeout)
+        let handle = Actor::start(key, region, Some(config), None, route, recovery_timeout)
             .await
             .map_err(connection_error)?;
         Ok(Self { handle, info })

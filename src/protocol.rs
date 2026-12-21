@@ -371,9 +371,9 @@ impl ConnInfo {
         &mut self,
         url: Option<&str>,
         is_server: bool,
-        udp: crate::UdpMode,
+        route: crate::discovery::Route,
     ) -> Result<()> {
-        expand(self, url, is_server, udp).await
+        expand(self, url, is_server, route).await
     }
 }
 
@@ -746,7 +746,11 @@ pub fn parse_call_me_maybe(payload: &[u8]) -> impl Iterator<Item = SocketAddr> +
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn fetch_derp_map(url: Option<&str>, is_server: bool) -> Result<DerpMap> {
+pub async fn fetch_derp_map(
+    url: Option<&str>,
+    is_server: bool,
+    proxy: Option<std::net::SocketAddr>,
+) -> Result<DerpMap> {
     let url = url.unwrap_or(DEFAULT_DERP_MAP_URL);
     let url = reqwest::Url::parse(url)?;
     if url.scheme() != "https"
@@ -758,10 +762,13 @@ pub async fn fetch_derp_map(url: Option<&str>, is_server: bool) -> Result<DerpMa
     {
         bail!("relay maps require HTTPS outside loopback");
     }
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(reqwest::Proxy::all(format!("http://{proxy}"))?);
+    }
+    let client = builder.build()?;
     let mut res = client
         .get(url)
         .header("Tailcat-Mode", if is_server { "server" } else { "client" })
@@ -783,7 +790,7 @@ pub async fn expand(
     ci: &mut ConnInfo,
     url: Option<&str>,
     is_server: bool,
-    udp: crate::UdpMode,
+    route: crate::discovery::Route,
 ) -> Result<()> {
     for r in &mut ci.region {
         if r.region_id == 0 {
@@ -798,7 +805,7 @@ pub async fn expand(
     if !ci.region.is_empty() || ci.region_id == 0 {
         return Ok(());
     }
-    let mut dm = fetch_derp_map(url, is_server).await?;
+    let mut dm = fetch_derp_map(url, is_server, route.proxy).await?;
     if ci.region_id == -1 {
         dm.regions
             .retain(|id, region| *id > 0 && region.validate().is_ok());
@@ -808,7 +815,7 @@ pub async fn expand(
         for r in dm.regions.values_mut() {
             r.nodes.shuffle(&mut rand::thread_rng());
         }
-        let best = if udp == crate::UdpMode::Disabled {
+        let best = if route.udp == crate::UdpMode::Disabled {
             None
         } else {
             pick_best_region(&dm).await

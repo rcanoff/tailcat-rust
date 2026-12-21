@@ -13,6 +13,9 @@ pub struct ClientConfig {
     address: Address,
     approved: bool,
     pub udp: crate::UdpMode,
+    /// Require this HTTP CONNECT proxy for relay and map requests. This
+    /// overrides the UDP setting: neither direct probes nor STUN are sent.
+    pub http_proxy: Option<std::net::SocketAddr>,
     /// Maximum time for interrupted streams to recover after a network change.
     /// Defaults to 60 seconds. Larger values are capped at 60 seconds.
     pub recovery_timeout: Option<Duration>,
@@ -26,6 +29,7 @@ impl ClientConfig {
             address,
             approved: false,
             udp: crate::UdpMode::Auto,
+            http_proxy: None,
             recovery_timeout: None,
             identity: Identity::generate(),
             derp_map_url: None,
@@ -50,7 +54,8 @@ impl Client {
             return Err(Error::UnapprovedRelay);
         }
         let mut info = config.address.0;
-        info.expand(config.derp_map_url.as_deref(), false, config.udp)
+        let route = crate::discovery::Route::new(config.udp, config.http_proxy);
+        info.expand(config.derp_map_url.as_deref(), false, route)
             .await
             .map_err(|_| Error::MapUnavailable)?;
         let region = info.region.pop().ok_or(Error::InvalidRegion)?;
@@ -62,7 +67,7 @@ impl Client {
             region,
             None,
             Some(info),
-            config.udp,
+            route,
             config.recovery_timeout,
         )
         .await
