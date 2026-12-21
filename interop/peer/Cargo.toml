@@ -8,7 +8,7 @@ publish = false
 anyhow = "1"
 libc = "0.2"
 serde_json = "1"
-tailcat = { git = "https://github.com/spullara/tailcat-rs", rev = "b24e19b9624049c269e689edeacee4e871884d81" }
+tailcat = { package = "tailcat-rust", path = "../.." }
 tokio = { version = "1", features = ["rt", "time", "io-util"] }
 
 [profile.dev]
