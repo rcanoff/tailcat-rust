@@ -899,6 +899,7 @@ impl Actor {
         let _ = self.relay.outgoing.try_send((key, packet));
     }
     async fn tick(&mut self) {
+        self.listeners.retain(|_, tx| !tx.is_closed());
         let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         self.poll_links();
