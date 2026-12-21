@@ -297,6 +297,27 @@ pub struct Node {
     pub stun_only: bool,
 }
 
+impl Node {
+    pub(crate) fn stun_target(&self) -> Option<(&str, u16)> {
+        if self.stun_port < 0 || self.ipv4 == "none" {
+            return None;
+        }
+        let host = if self.ipv4.is_empty() {
+            &self.host_name
+        } else {
+            &self.ipv4
+        };
+        Some((
+            host,
+            if self.stun_port == 0 {
+                3478
+            } else {
+                self.stun_port as u16
+            },
+        ))
+    }
+}
+
 impl Region {
     pub(crate) fn validate(&self) -> crate::Result<()> {
         use rustls::pki_types::ServerName;
@@ -413,6 +434,9 @@ pub fn encode_addr(ci: &ConnInfo) -> Result<String> {
     push_int(&mut fields, "i", ci.region_id);
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(&Value::Map(fields), &mut bytes)?;
+    if bytes.len() > MAX_ADDRESS_BYTES {
+        bail!("tailcat address is too large");
+    }
     Ok(format!("tc{}", URL_SAFE_NO_PAD.encode(bytes)))
 }
 
@@ -420,7 +444,7 @@ fn decode_addr(addr: &str) -> Result<Value> {
     let rest = addr
         .strip_prefix("tc")
         .ok_or_else(|| anyhow!("tailcat address doesn't start with \"tc\""))?;
-    if rest.len() > MAX_ADDRESS_BYTES * 4 / 3 + 4 {
+    if rest.len() > (MAX_ADDRESS_BYTES * 4).div_ceil(3) {
         bail!("tailcat address is too large");
     }
     let bytes = URL_SAFE_NO_PAD.decode(rest).context("base64 decode")?;
@@ -855,27 +879,21 @@ pub async fn pick_best_region(dm: &DerpMap) -> Option<i64> {
     }
     let mut tasks = tokio::task::JoinSet::new();
     for (id, region) in &dm.regions {
-        for node in region.nodes.iter().filter(|n| n.stun_port >= 0).take(2) {
+        for node in region
+            .nodes
+            .iter()
+            .filter(|n| n.stun_target().is_some())
+            .take(2)
+        {
             let id = *id;
             let node = node.clone();
             tasks.spawn(async move {
                 tokio::time::timeout(Duration::from_secs(2), async {
-                    let host = if !node.ipv4.is_empty() && node.ipv4 != "none" {
-                        node.ipv4.as_str()
-                    } else {
-                        node.host_name.as_str()
-                    };
-                    let target = tokio::net::lookup_host((
-                        host,
-                        if node.stun_port == 0 {
-                            3478
-                        } else {
-                            node.stun_port as u16
-                        },
-                    ))
-                    .await?
-                    .find(SocketAddr::is_ipv4)
-                    .ok_or_else(|| anyhow!("no IPv4 STUN address"))?;
+                    let target =
+                        tokio::net::lookup_host(node.stun_target().expect("filtered STUN target"))
+                            .await?
+                            .find(SocketAddr::is_ipv4)
+                            .ok_or_else(|| anyhow!("no IPv4 STUN address"))?;
                     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
                     let mut request = [0u8; 20];
                     request[1] = 1;

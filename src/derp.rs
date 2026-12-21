@@ -102,7 +102,7 @@ fn port_of(node: &Node) -> Result<u16> {
     }
 }
 
-async fn tcp_connect(node: &Node) -> Result<TcpStream> {
+async fn relay_targets(node: &Node) -> Result<Vec<SocketAddr>> {
     let port = port_of(node)?;
     let mut targets = Vec::new();
     for s in [&node.ipv4, &node.ipv6] {
@@ -115,7 +115,9 @@ async fn tcp_connect(node: &Node) -> Result<TcpStream> {
         && let Ok(addrs) = tokio::net::lookup_host((node.host_name.as_str(), port)).await
     {
         for addr in addrs {
-            if (addr.is_ipv4() && node.ipv4 == "none") || (addr.is_ipv6() && node.ipv6 == "none") {
+            if (addr.is_ipv4() && !node.ipv4.is_empty())
+                || (addr.is_ipv6() && !node.ipv6.is_empty())
+            {
                 continue;
             }
             if !targets.contains(&addr) {
@@ -126,6 +128,11 @@ async fn tcp_connect(node: &Node) -> Result<TcpStream> {
     if targets.is_empty() {
         bail!("no usable addresses for DERP node {}", node.host_name);
     }
+    Ok(targets)
+}
+
+async fn tcp_connect(node: &Node) -> Result<TcpStream> {
+    let targets = relay_targets(node).await?;
     // Racing v4/v6 avoids serial delays on hosts with broken IPv6 routes.
     let mut attempts = tokio::task::JoinSet::new();
     for (index, target) in targets.into_iter().enumerate() {
@@ -444,7 +451,11 @@ async fn relay_loop(
     mut outgoing: mpsc::Receiver<Packet>,
     incoming: mpsc::Sender<Packet>,
 ) {
+    use tokio::time::Instant;
+    let mut delay = Duration::from_millis(100);
+    let mut recovery_deadline = None;
     loop {
+        let connected_at = Instant::now();
         if relay_session(stream, &mut outgoing, &incoming)
             .await
             .is_err()
@@ -454,17 +465,24 @@ async fn relay_loop(
         if outgoing.is_closed() || incoming.is_closed() {
             return;
         }
-        let mut delay = Duration::from_millis(100);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        // Authentication alone isn't recovery: a flapping server may close
+        // immediately after every upgrade. Reset only after a heartbeat interval.
+        if connected_at.elapsed() >= Duration::from_secs(30) {
+            delay = Duration::from_millis(100);
+            recovery_deadline = None;
+        }
+        let deadline =
+            *recovery_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(60));
         loop {
             tokio::select! {
                 _ = sleep(delay) => (),
                 _ = incoming.closed() => return,
                 _ = tokio::time::sleep_until(deadline) => return,
             }
-            if outgoing.is_closed() {
+            if outgoing.is_closed() || Instant::now() >= deadline {
                 return;
             }
+            delay = (delay * 2).min(Duration::from_secs(10));
             match tokio::time::timeout_at(
                 deadline.min(tokio::time::Instant::now() + Duration::from_secs(10)),
                 open_region(&key, &region, is_server),
@@ -478,7 +496,6 @@ async fn relay_loop(
                 Ok(Err(_)) => tracing::debug!("DERP reconnect failed"),
                 Err(_) => tracing::debug!("DERP reconnect timed out"),
             }
-            delay = (delay * 2).min(Duration::from_secs(10));
         }
     }
 }
@@ -491,6 +508,29 @@ pub(crate) use local::start_local_relay;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dns_never_extends_a_pinned_or_disabled_family() {
+        for (host, ipv4, ipv6, expected) in [
+            ("127.0.0.2", "127.0.0.1", "", "127.0.0.1:443"),
+            ("::1", "", "::2", "[::2]:443"),
+            ("127.0.0.1", "none", "::1", "[::1]:443"),
+        ] {
+            let node = Node {
+                host_name: host.into(),
+                ipv4: ipv4.into(),
+                ipv6: ipv6.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                relay_targets(&node).await.unwrap(),
+                [expected.parse::<SocketAddr>().unwrap()]
+            );
+            if ipv4 == "none" {
+                assert!(node.stun_target().is_none());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn frame_roundtrip_and_size_limits() {

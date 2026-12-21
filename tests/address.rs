@@ -150,3 +150,24 @@ fn malformed_fallbacks_are_rejected_even_with_a_valid_first_relay() {
         assert_eq!(Address::parse(&input).unwrap_err(), Error::InvalidRegion);
     }
 }
+
+#[tokio::test]
+async fn oversized_embedded_invitation_fails_before_connecting() {
+    use tailcat_rust::{Node, Region, Server, ServerConfig};
+    let node = Node {
+        host_name: "127.0.0.1".into(),
+        ipv4: "127.0.0.1".into(),
+        ipv6: "none".into(),
+        ..Default::default()
+    };
+    let region = Region {
+        nodes: vec![node; 2048],
+        ..Default::default()
+    };
+    let result = Server::start(ServerConfig {
+        region: Some(region),
+        ..Default::default()
+    })
+    .await;
+    assert!(matches!(result, Err(Error::InvalidAddress)));
+}

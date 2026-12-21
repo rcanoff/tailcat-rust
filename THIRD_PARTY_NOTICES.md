@@ -7,7 +7,7 @@ This independent project is not maintained or endorsed by Tailscale or the autho
 | [Tailscale Tailcat v0.8.0](https://github.com/tailscale/tailcat/tree/b9491c13c63925af4119aca70bd21b1691ff3d5b) | `b9491c13c63925af4119aca70bd21b1691ff3d5b` | Go compatibility reference, test-only |
 | [spullara/tailcat-rs](https://github.com/spullara/tailcat-rs/tree/b24e19b9624049c269e689edeacee4e871884d81) | `b24e19b9624049c269e689edeacee4e871884d81` | Source of the native TCP transport and comparison baseline |
 
-Adapted `src/protocol.rs`, `src/derp.rs`, `src/runtime.rs` and the TCP listener parts of `src/runtime/datagram.rs` from that Rust revision. Removed CLI disk caching, application datagrams and service hooks used for command environments. The local relay in `src/derp/local.rs` and certificate bypass are test-only. No application services, browser code or vendored WireGuard implementation are included.
+Adapted `src/protocol.rs`, `src/derp.rs`, `src/runtime.rs` and the TCP listener parts of `src/runtime/datagram.rs` from that Rust revision. Removed CLI disk caching, application datagrams, implicit secret serialization and service hooks used for command environments. The test-only local relay in `src/derp/local.rs` uses a pinned certificate. Added strict classic-address validation, destination approval and bounded relay recovery. No application services, browser code or vendored WireGuard implementation are included.
 
 The DERP TLS client and loopback fixture select rustls's supported AWS-LC provider explicitly instead of the deprecated ring provider. The WireGuard and address protocols are unchanged.
 

@@ -208,6 +208,9 @@ impl Server {
             info.region.first().ok_or(Error::InvalidRegion)?.clone()
         };
         region.validate()?;
+        if !info.region.is_empty() {
+            info.addr().map_err(|_| Error::InvalidAddress)?;
+        }
         let handle = Actor::start(key, region, Some(config), None)
             .await
             .map_err(connection_error)?;
@@ -1224,18 +1227,8 @@ impl Actor {
         let mut packet = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
         packet.extend_from_slice(&self.stun_txid);
         for node in self.region.nodes.iter().take(3) {
-            if node.stun_port < 0 {
+            let Some((host, port)) = node.stun_target() else {
                 continue;
-            }
-            let port = if node.stun_port == 0 {
-                3478
-            } else {
-                node.stun_port as u16
-            };
-            let host = if !node.ipv4.is_empty() && node.ipv4 != "none" {
-                node.ipv4.as_str()
-            } else {
-                node.host_name.as_str()
             };
             // Only known relay nodes are queried; DNS resolution occurs outside
             // the packet actor and never involves the secret tailcat address.
