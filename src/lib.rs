@@ -1,5 +1,4 @@
-//! An independent Rust implementation of Tailcat's TCP transport.
-//! TCP streams are authenticated by peer key. The server rejects unknown peers by default.
+#![doc = include_str!("../README.md")]
 
 mod admission;
 mod client;
