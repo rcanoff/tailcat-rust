@@ -669,18 +669,17 @@ impl Actor {
         let _ = self.relay.outgoing.try_send((key, packet));
     }
     fn poll_tcp(&mut self, now: SmolInstant) {
-        // Abort before processing ingress: a queued SYN-ACK must not produce a
-        // final ACK for a dial whose future has already been dropped.
-        for link in &self.links {
-            if let Some((_, delivery)) = &link.pending
-                && (delivery.cancelled() || link.started.elapsed() > Duration::from_secs(20))
-            {
-                self.sockets.get_mut::<tcp::Socket>(link.socket).abort();
-            }
-        }
-        self.iface.poll(now, &mut self.device, &mut self.sockets);
+        // smoltcp emits the final handshake ACK on egress. Commit delivery
+        // (or abort) after processing the SYN-ACK and before sending that ACK.
+        self.poll_ingress(now);
         self.poll_links();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+    }
+    fn poll_ingress(&mut self, now: SmolInstant) {
+        while !self.device.incoming.is_empty() {
+            self.iface
+                .poll_ingress_single(now, &mut self.device, &mut self.sockets);
+        }
     }
     async fn tick(&mut self) {
         self.listeners.retain(|_, tx| !tx.is_closed());
@@ -775,19 +774,26 @@ impl Actor {
                 remove.push(index);
                 continue;
             }
+            if let Some((_, delivery)) = &link.pending
+                && socket.state() != State::Closed
+                && (delivery.cancelled() || link.started.elapsed() > Duration::from_secs(20))
+            {
+                socket.abort();
+                continue;
+            }
             if matches!(socket.state(), State::Established | State::CloseWait)
                 && let Some((stream, delivery)) = link.pending.take()
             {
-                match delivery {
-                    Delivery::Dial(tx) => {
-                        if tx.send(Ok(stream)).is_err() {
-                            socket.abort();
-                            continue;
-                        }
-                    }
-                    Delivery::Accept { permit, .. } => {
-                        permit.send(stream);
-                    }
+                let delivered = match delivery {
+                    Delivery::Dial(tx) => tx.send(Ok(stream)).is_ok(),
+                    // The actor is the only sender. Return this reservation then
+                    // use try_send so a concurrent receiver drop is observable.
+                    Delivery::Accept { permit, .. } => permit.release().try_send(stream).is_ok(),
+                };
+                if !delivered {
+                    link.read_closed = true;
+                    socket.abort();
+                    continue;
                 }
             }
             if socket.can_send() && !link.write_closed && link.pending.is_none() {
@@ -1256,6 +1262,14 @@ mod tests {
     #[tokio::test]
     async fn cancelled_syn_ack_never_reaches_accept_or_pins_a_listening_slot() {
         let (mut client, mut server, mut listener, dial) = pending_tcp().await;
+        client.poll_ingress(SmolInstant::from_millis(3));
+        assert_eq!(
+            client
+                .sockets
+                .get::<tcp::Socket>(client.links[0].socket)
+                .state(),
+            State::Established
+        );
         drop(dial);
         forward(&mut client, &mut server, 3);
         forward(&mut server, &mut client, 4);
@@ -1287,6 +1301,13 @@ mod tests {
         let mut stream = dial.try_recv().unwrap().unwrap();
         stream.write_all(b"in flight").await.unwrap();
         forward(&mut client, &mut server, 4);
+        server.poll_ingress(SmolInstant::from_millis(5));
+        assert!(
+            server
+                .sockets
+                .get::<tcp::Socket>(server.links[0].socket)
+                .can_recv()
+        );
         drop(listener);
         forward(&mut server, &mut client, 5);
         forward(&mut server, &mut client, 6);
