@@ -66,13 +66,12 @@ func (g *udpGate) mapPort(conn *net.UDPConn) {
 		if err != nil {
 			return
 		}
-		// The native peer uses a bare binding request. Go's requests carry
-		// SOFTWARE and FINGERPRINT attributes and must not change this mapping.
-		if n != 20 || !stun.Is(request[:n]) || request[0] != 0 || request[1] != 1 {
+		txid, err := stun.ParseBindingRequest(request[:n])
+		if err != nil {
 			continue
 		}
 		g.port.Store(uint32(src.Port()))
-		if _, err := conn.WriteToUDPAddrPort(stun.Response(stun.TxID(request[8:20]), g.addr), src); err != nil {
+		if _, err := conn.WriteToUDPAddrPort(stun.Response(txid, g.addr), src); err != nil {
 			return
 		}
 	}
@@ -154,6 +153,12 @@ func TestPath(t *testing.T) {
 				defer cancel()
 				relay := localRelay(t)
 				gate := newGate(t, relay, family == "IPv6")
+				// Only Rust may update the gate. Both peers send identical STUN packets.
+				clientSTUN := -1
+				if pair[0] == "Rust" {
+					node := relay.region.Nodes[0]
+					clientSTUN, node.STUNPort = node.STUNPort, clientSTUN
+				}
 				region, err := json.Marshal(relay.region)
 				if err != nil {
 					t.Fatal(err)
@@ -168,7 +173,8 @@ func TestPath(t *testing.T) {
 				relay.mu.Lock()
 				relay.allowDisco = func(destination []byte) bool { return bytes.Equal(key, destination) == (pair[1] == "Go") }
 				relay.mu.Unlock()
-				client := startPeer(t, ctx, bin, pair[0], "path-client", address)
+				info.Region[0].Nodes[0].STUNPort = clientSTUN
+				client := startPeer(t, ctx, bin, pair[0], "path-client", string(info.Addr()))
 				rust := client
 				if pair[1] == "Rust" {
 					rust = server

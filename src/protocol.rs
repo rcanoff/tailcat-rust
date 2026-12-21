@@ -842,6 +842,27 @@ pub async fn expand(
     Ok(())
 }
 
+// Tailcat's STUN servers require SOFTWARE=tailnode and a final FINGERPRINT.
+pub(crate) fn stun_request(txid: [u8; 12]) -> [u8; 40] {
+    let mut request = [0; 40];
+    request[..8].copy_from_slice(&[0, 1, 0, 20, 0x21, 0x12, 0xa4, 0x42]);
+    request[8..20].copy_from_slice(&txid);
+    request[20..24].copy_from_slice(&[0x80, 0x22, 0, 8]);
+    request[24..32].copy_from_slice(b"tailnode");
+    request[32..36].copy_from_slice(&[0x80, 0x28, 0, 4]);
+
+    // RFC 5389 §15.5: IEEE CRC-32 covers the full length field but not FINGERPRINT itself.
+    let mut crc = u32::MAX;
+    for &byte in &request[..32] {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ if crc & 1 == 0 { 0 } else { 0xedb8_8320 };
+        }
+    }
+    request[36..].copy_from_slice(&(!crc ^ 0x5354_554e).to_be_bytes());
+    request
+}
+
 /// Probe relay STUN servers concurrently; no privileged/raw sockets are required.
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn pick_best_region(dm: &DerpMap) -> Option<i64> {
@@ -867,10 +888,9 @@ pub async fn pick_best_region(dm: &DerpMap) -> Option<i64> {
                     .find(SocketAddr::is_ipv4)
                     .ok_or_else(|| anyhow!("no IPv4 STUN address"))?;
                     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
-                    let mut request = [0u8; 20];
-                    request[1] = 1;
-                    request[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
-                    OsRng.fill_bytes(&mut request[8..]);
+                    let mut txid = [0; 12];
+                    OsRng.fill_bytes(&mut txid);
+                    let request = stun_request(txid);
                     let now = Instant::now();
                     socket.send_to(&request, target).await?;
                     let mut response = [0u8; 2048];
@@ -904,6 +924,16 @@ pub async fn pick_best_region(dm: &DerpMap) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_stun_binding_request() {
+        // tailscale.com/net/stun.Request with transaction ID 00..0b.
+        let request = stun_request(std::array::from_fn(|i| i as u8));
+        assert_eq!(
+            hex::encode(request),
+            "000100142112a442000102030405060708090a0b802200087461696c6e6f6465802800048aabad90"
+        );
+    }
 
     #[test]
     fn preshared_key_roundtrips_and_rejects_bad_lengths() {

@@ -232,10 +232,7 @@ impl Network {
     }
     pub(crate) fn request(&mut self, target: SocketAddr) {
         let txid: [u8; 12] = rand::random();
-        let mut packet = [0u8; 20];
-        packet[..8].copy_from_slice(&[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
-        packet[8..].copy_from_slice(&txid);
-        if self.send(&packet, target) {
+        if self.send(&crate::protocol::stun_request(txid), target) {
             self.requests.insert(txid, target);
         }
     }

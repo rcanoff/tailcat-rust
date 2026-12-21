@@ -42,18 +42,20 @@ async fn gated_stun(
     region.nodes[0].stun_port = socket.local_addr().unwrap().port().into();
     let (enable, mut enabled) = tokio::sync::watch::channel(true);
     let task = tokio::spawn(async move {
-        let mut response = [0; 32];
+        let mut packet = [0; 512];
         loop {
-            let (n, src) = socket.recv_from(&mut response).await.unwrap();
-            assert_eq!(n, 20);
+            let (n, src) = socket.recv_from(&mut packet).await.unwrap();
+            assert!(n >= 20);
+            assert_eq!(n - 20, u16::from_be_bytes([packet[2], packet[3]]) as usize);
             if enabled.wait_for(|ready| *ready).await.is_err() {
                 break;
             }
+            let response = &mut packet[..32];
             response[..4].copy_from_slice(&[1, 1, 0, 12]);
             response[20..26].copy_from_slice(&[0, 32, 0, 8, 0, 1]);
             response[26..28].copy_from_slice(&(src.port() ^ 0x2112).to_be_bytes());
             response[28..].copy_from_slice(&(0x7f000001u32 ^ 0x2112a442).to_be_bytes());
-            socket.send_to(&response, src).await.unwrap();
+            socket.send_to(response, src).await.unwrap();
         }
     });
     (enable, task)
