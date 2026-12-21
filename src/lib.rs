@@ -1,4 +1,11 @@
 //! An independent Rust implementation of Tailcat's TCP transport.
 //!
-//! The transport API is not yet available. Go is used only for interoperability
-//! checks, never to build or link this library.
+//! Unpublished extraction for interoperability verification. These reference
+//! interfaces are not the library's stable API.
+
+pub mod derp;
+pub mod protocol;
+pub mod runtime;
+
+pub use protocol::{PrivateKey, parse_addr};
+pub use runtime::{Client, Server, ServerConfig};
