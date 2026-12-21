@@ -150,12 +150,18 @@ func goPeer(ctx context.Context, role string) error {
 	if !scan.Scan() {
 		return io.ErrUnexpectedEOF
 	}
-	if role == "server" {
+	if role == "server" || role == "identity" {
 		var region tailcfg.DERPRegion
 		if err := json.Unmarshal(scan.Bytes(), &region); err != nil {
 			return err
 		}
 		s := &tailcat.Server{Region: &region, Logf: logger.Discard}
+		if role == "identity" {
+			// Synthetic, clamped bytes shared with the offline Rust fixture.
+			if err := s.Key.UnmarshalText([]byte(fmt.Sprintf("privkey:%x", bytes.Repeat([]byte{0x40}, 32)))); err != nil {
+				return err
+			}
+		}
 		defer s.Close()
 		ln, err := s.Listen(ctx, "tcp", ":1234")
 		if err != nil {
@@ -163,6 +169,9 @@ func goPeer(ctx context.Context, role string) error {
 		}
 		defer ln.Close()
 		fmt.Println(s.TailcatAddr())
+		if role == "identity" {
+			return nil
+		}
 		conn, err := ln.Accept()
 		if err != nil {
 			return err

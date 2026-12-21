@@ -24,9 +24,23 @@ fn main() -> Result<()> {
             match std::env::var("TAILCAT_TEST_ROLE")?.as_str() {
                 "server" => server(input.trim()).await,
                 "client" => client(input.trim()).await,
+                "fixture" => fixture(input.trim()),
                 _ => bail!("unknown test role"),
             }
         })
+}
+
+fn fixture(input: &str) -> Result<()> {
+    let Ok(info) = tailcat::parse_addr(input) else {
+        println!("rejected");
+        return Ok(());
+    };
+    let key = tailcat::PrivateKey([0x40; 32]);
+    ensure!(info.server_public == key.public());
+    ensure!(info.server_disco_public == Some(key.disco_public()));
+    ensure!(key.public() != key.disco_public());
+    println!("{}", info.addr()?);
+    Ok(())
 }
 
 async fn server(input: &str) -> Result<()> {
@@ -94,9 +108,9 @@ fn usage() -> io::Result<(f64, i64)> {
 
 fn payload(seed: u8) -> Vec<u8> {
     let mut data = vec![0; SIZE];
-    for (word, bytes) in data.chunks_exact_mut(4).enumerate() {
+    for (word, bytes) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let [a, b, c, _] = ((word * 4) as u32).to_le_bytes();
-        bytes.copy_from_slice(&[a, b, c, seed]);
+        *bytes = [a, b, c, seed];
     }
     data
 }
