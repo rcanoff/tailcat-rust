@@ -391,6 +391,7 @@ async fn relay_session(
     stream: RelayStream,
     outgoing: &mut mpsc::Receiver<Packet>,
     incoming: &mpsc::Sender<Packet>,
+    recovering: &mut Option<tokio::time::Instant>,
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (frames_tx, mut frames_rx) = mpsc::channel(64);
@@ -408,10 +409,14 @@ async fn relay_session(
             }
         }
     }));
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pending = None;
+    let deadline = recovering.unwrap_or_else(tokio::time::Instant::now);
     heartbeat.tick().await;
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(deadline), if recovering.is_some() => bail!("relay recovery timed out"),
             packet = outgoing.recv() => {
                 let Some((destination, packet)) = packet else { return Ok(()); };
                 if packet.len() > MAX_PACKET { tracing::warn!(length = packet.len(), "discarding oversized DERP packet"); continue; }
@@ -429,14 +434,22 @@ async fn relay_session(
                         if incoming.send((source, body[32..].to_vec())).await.is_err() { return Ok(()); }
                     }
                     0x12 if body.len() == 8 => write_frame(&mut writer, 0x13, &body).await?,
+                    0x13 if pending.as_ref().is_some_and(|p: &[u8; 8]| body.as_slice() == p) => {
+                        // Authentication alone isn't recovery. Require a live round trip
+                        // after the first heartbeat interval, not just an open socket.
+                        pending = None;
+                        *recovering = None;
+                    }
                     0x14 if !body.is_empty() => tracing::warn!("DERP health warning"),
                     0x15 => bail!("DERP server restarting"),
-                    _ => (), // Keepalives, pongs, peer notifications and future extensions.
+                    _ => (), // Keepalives, peer notifications and future extensions.
                 }
             }
             _ = heartbeat.tick() => {
+                if pending.is_some() { bail!("relay heartbeat timed out"); }
                 let mut ping = [0; 8]; OsRng.fill_bytes(&mut ping);
                 write_frame(&mut writer, 0x12, &ping).await?;
+                pending = Some(ping);
             }
             _ = incoming.closed() => return Ok(()),
         }
@@ -455,8 +468,7 @@ async fn relay_loop(
     let mut delay = Duration::from_millis(100);
     let mut recovery_deadline = None;
     loop {
-        let connected_at = Instant::now();
-        if relay_session(stream, &mut outgoing, &incoming)
+        if relay_session(stream, &mut outgoing, &incoming, &mut recovery_deadline)
             .await
             .is_err()
         {
@@ -465,11 +477,8 @@ async fn relay_loop(
         if outgoing.is_closed() || incoming.is_closed() {
             return;
         }
-        // Authentication alone isn't recovery: a flapping server may close
-        // immediately after every upgrade. Reset only after a heartbeat interval.
-        if connected_at.elapsed() >= Duration::from_secs(30) {
+        if recovery_deadline.is_none() {
             delay = Duration::from_millis(100);
-            recovery_deadline = None;
         }
         let deadline =
             *recovery_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(60));
@@ -508,6 +517,27 @@ pub(crate) use local::start_local_relay;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn authenticated_but_silent_sessions_share_one_recovery_deadline() {
+        let (_send, mut outgoing) = mpsc::channel(1);
+        let (incoming, _recv) = mpsc::channel(1);
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(45);
+        let mut recovering = Some(deadline);
+        for _ in 0..2 {
+            let (socket, _silent) = tokio::io::duplex(128);
+            let stream = BufReader::new(Box::new(socket) as Box<dyn IoStream>);
+            assert!(
+                relay_session(stream, &mut outgoing, &incoming, &mut recovering)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(recovering, Some(deadline));
+        }
+        assert!(start.elapsed() >= Duration::from_secs(45));
+        assert!(start.elapsed() < Duration::from_secs(46));
+    }
 
     #[tokio::test]
     async fn dns_never_extends_a_pinned_or_disabled_family() {
