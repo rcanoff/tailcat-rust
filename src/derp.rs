@@ -577,7 +577,7 @@ mod tests {
                 [expected.parse::<SocketAddr>().unwrap()]
             );
             if ipv4 == "none" {
-                assert!(node.stun_target().is_none());
+                assert!(node.stun_target(false).is_none());
             }
         }
     }

@@ -295,14 +295,15 @@ pub struct Node {
 }
 
 impl Node {
-    pub(crate) fn stun_target(&self) -> Option<(&str, u16)> {
-        if self.stun_port < 0 || self.ipv4 == "none" {
+    pub(crate) fn stun_target(&self, v6: bool) -> Option<(&str, u16)> {
+        let address = if v6 { &self.ipv6 } else { &self.ipv4 };
+        if self.stun_port < 0 || address == "none" {
             return None;
         }
-        let host = if self.ipv4.is_empty() {
+        let host = if address.is_empty() {
             &self.host_name
         } else {
-            &self.ipv4
+            address
         };
         Some((
             host,
@@ -366,8 +367,13 @@ impl ConnInfo {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn expand(&mut self, url: Option<&str>, is_server: bool) -> Result<()> {
-        expand(self, url, is_server).await
+    pub async fn expand(
+        &mut self,
+        url: Option<&str>,
+        is_server: bool,
+        udp: crate::UdpMode,
+    ) -> Result<()> {
+        expand(self, url, is_server, udp).await
     }
 }
 
@@ -773,7 +779,12 @@ pub async fn fetch_derp_map(url: Option<&str>, is_server: bool) -> Result<DerpMa
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn expand(ci: &mut ConnInfo, url: Option<&str>, is_server: bool) -> Result<()> {
+pub async fn expand(
+    ci: &mut ConnInfo,
+    url: Option<&str>,
+    is_server: bool,
+    udp: crate::UdpMode,
+) -> Result<()> {
     for r in &mut ci.region {
         if r.region_id == 0 {
             r.region_id = 1;
@@ -797,7 +808,11 @@ pub async fn expand(ci: &mut ConnInfo, url: Option<&str>, is_server: bool) -> Re
         for r in dm.regions.values_mut() {
             r.nodes.shuffle(&mut rand::thread_rng());
         }
-        let best = pick_best_region(&dm).await;
+        let best = if udp == crate::UdpMode::Disabled {
+            None
+        } else {
+            pick_best_region(&dm).await
+        };
         let id = best.unwrap_or_else(|| {
             **dm.regions
                 .keys()
@@ -831,18 +846,19 @@ pub async fn pick_best_region(dm: &DerpMap) -> Option<i64> {
         for node in region
             .nodes
             .iter()
-            .filter(|n| n.stun_target().is_some())
+            .filter(|n| n.stun_target(false).is_some())
             .take(2)
         {
             let id = *id;
             let node = node.clone();
             tasks.spawn(async move {
                 tokio::time::timeout(Duration::from_secs(2), async {
-                    let target =
-                        tokio::net::lookup_host(node.stun_target().expect("filtered STUN target"))
-                            .await?
-                            .find(SocketAddr::is_ipv4)
-                            .ok_or_else(|| anyhow!("no IPv4 STUN address"))?;
+                    let target = tokio::net::lookup_host(
+                        node.stun_target(false).expect("filtered STUN target"),
+                    )
+                    .await?
+                    .find(SocketAddr::is_ipv4)
+                    .ok_or_else(|| anyhow!("no IPv4 STUN address"))?;
                     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
                     let mut request = [0u8; 20];
                     request[1] = 1;

@@ -29,6 +29,7 @@ type fixture struct {
 	mu          sync.Mutex
 	upstream    string
 	active      map[net.Conn]bool
+	allowDisco  func(destination []byte) bool
 }
 
 // Terminate TLS on loopback and forward the upgraded connection to the real
@@ -110,8 +111,13 @@ func (f *fixture) forward(r *bufio.Reader, w *bufio.Writer) {
 		if kind == derp.FrameSendPacket && n >= 36 {
 			packet := body[32:]
 			if bytes.HasPrefix(packet, []byte(disco.Magic)) {
-				f.disco.Add(1)
-				continue
+				f.mu.Lock()
+				allowed := f.allowDisco != nil && f.allowDisco(body[:32])
+				f.mu.Unlock()
+				if !allowed {
+					f.disco.Add(1)
+					continue
+				}
 			}
 			if bytes.HasPrefix(packet, []byte{4, 0, 0, 0}) {
 				f.data.Add(int64(len(packet)))

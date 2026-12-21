@@ -38,7 +38,7 @@ pub struct ServerConfig {
     pub region_id: i64,
     pub derp_map_url: Option<String>,
     pub admission: Admission,
-    pub relay_only: bool,
+    pub udp: crate::UdpMode,
 }
 
 pub struct Server {
@@ -73,7 +73,7 @@ impl Server {
         if !info.region.is_empty() {
             info.region_id = 0;
         }
-        info.expand(config.derp_map_url.as_deref(), true)
+        info.expand(config.derp_map_url.as_deref(), true, config.udp)
             .await
             .map_err(|_| Error::MapUnavailable)?;
         let region = if info.region_id > 0 {
@@ -85,8 +85,8 @@ impl Server {
         if !info.region.is_empty() {
             info.addr().map_err(|_| Error::InvalidAddress)?;
         }
-        let relay_only = config.relay_only;
-        let handle = Actor::start(key, region, Some(config), None, relay_only)
+        let udp = config.udp;
+        let handle = Actor::start(key, region, Some(config), None, udp)
             .await
             .map_err(connection_error)?;
         Ok(Self { handle, info })
@@ -109,6 +109,10 @@ impl Server {
     }
     pub fn addr(&self) -> Ipv6Addr {
         protocol::tc_addr_for_key(&self.info.server_public)
+    }
+    /// Selected route for a known peer. Direct paths expire without fresh proof.
+    pub fn path(&self, peer: PeerKey) -> Option<crate::Path> {
+        self.handle.path(peer)
     }
     pub async fn status(&self) -> Result<RuntimeStatus> {
         self.handle.status().await

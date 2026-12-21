@@ -5,7 +5,8 @@
 //! Application streams are bounded duplex pipes; TCP FIN is propagated independently
 //! in each direction, and drain waits for outstanding packets before shutdown.
 use crate::{
-    Error, Listener, PeerKey, ServerConfig, Stream, derp,
+    Error, Listener, Path, PeerKey, ServerConfig, Stream, UdpMode, derp,
+    discovery::{Candidates, MAX_CANDIDATES, Network, PROBE_TTL, Paths, usable_endpoint},
     protocol::{self, ConnInfo, DISCO_MAGIC, Identity, Region, open_disco, seal_disco},
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -29,7 +30,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
-    net::UdpSocket,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
 };
 use tokio_util::sync::CancellationToken;
@@ -39,14 +39,10 @@ const BUFFER_SIZE: usize = 64 * 1024;
 // Two application pipes + two RX windows + one TX window = 256 KiB.
 const TCP_RX: usize = 48 * 1024;
 const TCP_TX: usize = 32 * 1024;
-// A TCP window can arrive as a burst of encrypted UDP packets. Small socket
-// defaults drop these bursts before the actor can receive them.
-const UDP_RECEIVE_BUFFER_SIZE: usize = 512 * 1024;
 const MAX_PEERS: usize = 1024;
 // Reserve capacity before creating a socket, including half-open connections.
 const MAX_CONNECTIONS: usize = 32;
 const ACCEPT_BACKLOG: usize = 16;
-const MAX_CANDIDATES: usize = 32;
 const MAX_PENDING_PINGS: usize = 128;
 
 pub(crate) fn connection_error(error: anyhow::Error) -> Error {
@@ -83,8 +79,15 @@ pub struct PeerStatus {
 pub(crate) struct Handle {
     pub(crate) commands: mpsc::Sender<Command>,
     cancel: CancellationToken,
+    paths: Paths,
 }
 impl Handle {
+    pub(crate) fn path(&self, peer: PeerKey) -> Option<Path> {
+        if self.commands.is_closed() || self.cancel.is_cancelled() {
+            return None;
+        }
+        self.paths.get(peer)
+    }
     pub(crate) async fn status(&self) -> crate::Result<RuntimeStatus> {
         let (tx, rx) = oneshot::channel();
         self.commands
@@ -166,8 +169,7 @@ struct Peer {
     key: [u8; 32],
     disco_key: [u8; 32],
     tunnel: Tunn,
-    direct: Option<(SocketAddr, Instant)>,
-    candidates: Vec<SocketAddr>,
+    candidates: Candidates,
 }
 struct PendingPing {
     started: Instant,
@@ -190,14 +192,12 @@ pub(crate) struct Actor {
     sockets: SocketSet<'static>,
     links: Vec<Link>,
     slots: Arc<Semaphore>,
-    relay_only: bool,
+    paths: Paths,
     commands: mpsc::Receiver<Command>,
     listeners: HashMap<u16, mpsc::Sender<Stream>>,
     cancel: CancellationToken,
     relay: derp::DerpConnection,
-    udp: Arc<UdpSocket>,
-    udp6: Option<Arc<UdpSocket>>,
-    endpoints: Vec<SocketAddr>,
+    network: Network,
     next_port: u16,
     start: Instant,
     last_timers: Instant,
@@ -206,7 +206,7 @@ pub(crate) struct Actor {
     // Transactions bind a direct-path candidate to an authenticated pong.
     probes: HashMap<[u8; 12], ([u8; 32], SocketAddr, Instant)>,
     drains: Vec<oneshot::Sender<()>>,
-    stun_txid: [u8; 12],
+    last_stun: Instant,
 }
 impl Actor {
     pub(crate) async fn start(
@@ -214,10 +214,9 @@ impl Actor {
         region: Region,
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
-        relay_only: bool,
+        mode: UdpMode,
     ) -> Result<Handle> {
-        let (mut actor, handle) = Self::new(key, region, config, server, relay_only).await?;
-        actor.send_stun().await;
+        let (mut actor, handle) = Self::new(key, region, config, server, mode).await?;
         tokio::spawn(async move {
             actor.run().await;
         });
@@ -229,36 +228,11 @@ impl Actor {
         region: Region,
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
-        relay_only: bool,
+        mode: UdpMode,
     ) -> Result<(Self, Handle)> {
         let relay = derp::connect(&key, &region, config.is_some()).await?;
-        let udp = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
-        configure_udp_receive_buffer(&udp).context("configure IPv4 UDP receive buffer")?;
-        let port = udp.local_addr()?.port();
-        let udp6 = bind_udp6(port).ok().map(Arc::new);
-        if let Some(socket) = &udp6 {
-            configure_udp_receive_buffer(socket).context("configure IPv6 UDP receive buffer")?;
-        }
-        let mut endpoints = Vec::new();
-        if !relay_only && let Ok(interfaces) = if_addrs::get_if_addrs() {
-            for iface in interfaces {
-                let ip = iface.ip();
-                // Hermetic unit peers must not probe LAN, bridge or VPN interfaces.
-                #[cfg(test)]
-                if !ip.is_loopback() {
-                    continue;
-                }
-                if !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && match ip {
-                        IpAddr::V4(_) => true,
-                        IpAddr::V6(ip) => udp6.is_some() && !ip.is_unicast_link_local(),
-                    }
-                {
-                    remember_endpoint(&mut endpoints, SocketAddr::new(ip, port));
-                }
-            }
-        }
+        let network = Network::bind(mode).await.context("bind UDP")?;
+        let paths = Paths::default();
         let local = protocol::tc_addr_for_key(&key.public());
         let mut device = PacketDevice::default();
         let mut iface_config = Config::new(HardwareAddress::Ip);
@@ -277,7 +251,7 @@ impl Actor {
             key,
             local,
             region,
-            relay_only,
+            paths: paths.clone(),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             server: server.as_ref().map(|s| s.server_public),
             preshared_key: config
@@ -294,9 +268,7 @@ impl Actor {
             listeners: HashMap::new(),
             cancel: cancel.clone(),
             relay,
-            udp,
-            udp6,
-            endpoints,
+            network,
             next_port: 32768,
             start: Instant::now(),
             last_timers: Instant::now(),
@@ -304,7 +276,7 @@ impl Actor {
             pings: vec![],
             probes: HashMap::new(),
             drains: vec![],
-            stun_txid: rand::random(),
+            last_stun: Instant::now() - Duration::from_secs(60),
         };
         if let Some(info) = server {
             actor.add_peer(info.server_public, info.server_disco_public.unwrap());
@@ -313,6 +285,7 @@ impl Actor {
             actor,
             Handle {
                 commands: tx,
+                paths,
                 cancel,
             },
         ))
@@ -336,23 +309,22 @@ impl Actor {
             index,
             None,
         );
+        self.paths.set(PeerKey(key), None);
         self.peers.insert(
             key,
             Peer {
                 key,
                 disco_key,
                 tunnel,
-                direct: None,
-                candidates: vec![],
+                candidates: Candidates::default(),
             },
         );
     }
     async fn run(&mut self) {
         let mut interval = tokio::time::interval(Duration::from_millis(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut udp_buf = vec![0; 65536];
-        let mut udp6_buf = vec![0; 65536];
-        let udp6 = self.udp6.clone();
+        let mut udp_buf = vec![0; if self.network.v4.is_some() { 65536 } else { 0 }];
+        let mut udp6_buf = vec![0; if self.network.v6.is_some() { 65536 } else { 0 }];
         loop {
             tokio::select! {
                 _ = self.cancel.cancelled() => break,
@@ -360,10 +332,11 @@ impl Actor {
                 packet = self.relay.incoming.recv() => {
                     match packet { Some((key,data)) => self.incoming(key, data, None).await, None => break }
                 }
-                packet = self.udp.recv_from(&mut udp_buf) => {
+                Some(Ok(Some(target))) = self.network.lookups.join_next(), if !self.network.lookups.is_empty() => self.network.request(target),
+                packet = Network::recv(&self.network.v4,&mut udp_buf) => {
                     if let Ok((n,source)) = packet { self.udp_packet(&udp_buf[..n],source).await; }
                 }
-                packet = async { match &udp6 {Some(socket)=>socket.recv_from(&mut udp6_buf).await,None=>std::future::pending().await} } => {
+                packet=Network::recv(&self.network.v6,&mut udp6_buf)=>{
                     if let Ok((n,source)) = packet { self.udp_packet(&udp6_buf[..n],source).await; }
                 }
                 _ = interval.tick() => {}
@@ -459,10 +432,7 @@ impl Actor {
                 PeerStatus {
                     public_key: PeerKey(peer.key),
                     address: protocol::tc_addr_for_key(&peer.key),
-                    direct_endpoint: peer
-                        .direct
-                        .filter(|(_, when)| when.elapsed() < Duration::from_secs(15))
-                        .map(|(endpoint, _)| endpoint),
+                    direct_endpoint: self.paths.direct(PeerKey(peer.key)),
                     handshake_age,
                     tx_bytes: tx_bytes as u64,
                     rx_bytes: rx_bytes as u64,
@@ -543,7 +513,7 @@ impl Actor {
             return;
         }
         if data.starts_with(DISCO_MAGIC) {
-            if self.relay_only {
+            if self.network.mode == UdpMode::Disabled {
                 return;
             }
             self.disco_packet(key, &data, source).await;
@@ -658,11 +628,11 @@ impl Actor {
         self.device.incoming.push_back(packet);
     }
     async fn send_packet(&self, key: [u8; 32], packet: Vec<u8>) {
-        if let Some((endpoint, when)) = self.peers.get(&key).and_then(|p| p.direct)
-            && when.elapsed() < Duration::from_secs(15)
-            && self.send_udp(&packet, endpoint).await.is_ok()
-        {
-            return;
+        if let Some(endpoint) = self.paths.direct(PeerKey(key)) {
+            if self.network.send(&packet, endpoint) {
+                return;
+            }
+            self.paths.set(PeerKey(key), None);
         }
         // DERP is best effort. Never block the actor on a congested relay queue;
         // TCP/WireGuard retransmit dropped packets.
@@ -737,12 +707,14 @@ impl Actor {
                 }
                 self.pings.push(p);
             }
-            self.probes
-                .retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(10));
+            self.probes.retain(|_, (_, _, t)| t.elapsed() < PROBE_TTL);
         }
         if self.last_advertise.elapsed() > Duration::from_secs(5) {
             self.advertise().await;
-            self.send_stun().await;
+        }
+        if self.last_stun.elapsed() >= Duration::from_secs(25) {
+            self.last_stun = Instant::now();
+            self.network.resolve(&self.region);
         }
         if !self.drains.is_empty()
             && self.links.iter().all(|l| {
@@ -875,17 +847,17 @@ impl Actor {
     }
     async fn advertise(&mut self) {
         self.last_advertise = Instant::now();
-        if self.relay_only {
+        if self.network.mode == UdpMode::Disabled {
             return;
         }
-        let payload = protocol::encode_call_me_maybe(&self.endpoints);
+        let payload = protocol::encode_call_me_maybe(&self.network.endpoints());
         let keys = self.peers.keys().copied().collect::<Vec<_>>();
         for key in keys {
             let peer = &self.peers[&key];
             if let Ok(packet) = seal_disco(&self.key, &peer.disco_key, &payload) {
                 let _ = self.relay.outgoing.try_send((key, packet));
             }
-            let candidates = peer.candidates.clone();
+            let candidates = peer.candidates.addresses().collect::<Vec<_>>();
             for endpoint in candidates {
                 self.probe(key, endpoint).await;
             }
@@ -902,9 +874,9 @@ impl Actor {
         if let Some(peer) = self.peers.get(&key)
             && let Ok(packet) = seal_disco(&self.key, &peer.disco_key, &data)
             && self.probes.len() < 4096
+            && self.network.send(&packet, endpoint)
         {
             self.probes.insert(txid, (key, endpoint, Instant::now()));
-            let _ = self.send_udp(&packet, endpoint).await;
         }
     }
     async fn disco_packet(&mut self, key: [u8; 32], packet: &[u8], source: Option<SocketAddr>) {
@@ -930,7 +902,7 @@ impl Actor {
                 pong.extend_from_slice(&endpoint.port().to_be_bytes());
                 if let Ok(frame) = seal_disco(&self.key, &peer.disco_key, &pong) {
                     if let Some(src) = source {
-                        let _ = self.send_udp(&frame, src).await;
+                        self.network.send(&frame, src);
                     } else {
                         let _ = self.relay.outgoing.try_send((key, frame));
                     }
@@ -938,7 +910,7 @@ impl Actor {
                 // Responding to a ping is not enough to trust its source. Probe it
                 // ourselves to establish bidirectional reachability.
                 if let Some(src) = source
-                    && remember_endpoint(&mut self.peers.get_mut(&key).unwrap().candidates, src)
+                    && self.peers.get_mut(&key).unwrap().candidates.learn(src)
                 {
                     self.probe(key, src).await;
                 }
@@ -948,11 +920,12 @@ impl Actor {
                 if let Some((expected, endpoint, sent)) = self.probes.get(&txid)
                     && *expected == key
                     && source == Some(*endpoint)
-                    && sent.elapsed() < Duration::from_secs(10)
+                    && sent.elapsed() < PROBE_TTL
                 {
                     let endpoint = *endpoint;
                     self.probes.remove(&txid);
-                    self.peers.get_mut(&key).unwrap().direct = Some((endpoint, Instant::now()));
+                    self.peers.get_mut(&key).unwrap().candidates.learn(endpoint);
+                    self.paths.set(PeerKey(key), Some(endpoint));
                 }
                 if let Some(index) = self.pings.iter().position(|p| p.disco && p.txid == txid) {
                     let p = self.pings.remove(index);
@@ -965,32 +938,39 @@ impl Actor {
             }
             3 if source.is_none() && (data.len() - 2).is_multiple_of(18) => {
                 let announced = protocol::parse_call_me_maybe(&data);
-                let mut endpoints = Vec::new();
-                for endpoint in announced.take(MAX_CANDIDATES) {
-                    remember_endpoint(&mut endpoints, endpoint);
+                let mut candidates = Candidates::default();
+                for addr in announced.take(MAX_CANDIDATES) {
+                    candidates.learn(addr);
                 }
-                self.peers.get_mut(&key).unwrap().candidates = endpoints.clone();
-                for endpoint in endpoints {
+                // Unchanged candidates can still have a valid pong in flight.
+                let mut needed = candidates.addresses().collect::<Vec<_>>();
+                self.probes.retain(|_, (id, addr, sent)| {
+                    if *id != key {
+                        return true;
+                    }
+                    if sent.elapsed() >= PROBE_TTL {
+                        return false;
+                    }
+                    if !candidates.addresses().any(|a| a == *addr) {
+                        return false;
+                    }
+                    needed.retain(|a| a != addr);
+                    true
+                });
+                for endpoint in needed {
                     self.probe(key, endpoint).await;
                 }
+                self.peers.get_mut(&key).unwrap().candidates = candidates;
             }
             _ => {}
         }
     }
     async fn udp_packet(&mut self, data: &[u8], source: SocketAddr) {
-        if self.relay_only {
+        if self.network.mode == UdpMode::Disabled {
             return;
         }
-        if data.len() >= 20
-            && data[0..2] == [1, 1]
-            && data[4..8] == [0x21, 0x12, 0xa4, 0x42]
-            && data[8..20] == self.stun_txid
-        {
-            if let Some(endpoint) = parse_stun(data)
-                && remember_endpoint(&mut self.endpoints, endpoint)
-            {
-                self.last_advertise = Instant::now() - Duration::from_secs(60);
-            }
+        if self.network.binding(data, source) {
+            self.last_advertise = Instant::now() - Duration::from_secs(60);
             return;
         }
         if data.starts_with(DISCO_MAGIC) && data.len() >= 38 {
@@ -1007,7 +987,8 @@ impl Actor {
                 .peers
                 .iter()
                 .filter(|(_, p)| {
-                    p.direct.is_some_and(|(ep, _)| ep == source) || p.candidates.contains(&source)
+                    self.paths.direct(PeerKey(p.key)) == Some(source)
+                        || p.candidates.addresses().any(|addr| addr == source)
                 })
                 .map(|(k, _)| *k)
                 .collect::<Vec<_>>();
@@ -1018,96 +999,6 @@ impl Actor {
             }
         }
     }
-    async fn send_stun(&self) {
-        if self.relay_only {
-            return;
-        }
-        let mut packet = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
-        packet.extend_from_slice(&self.stun_txid);
-        for node in self.region.nodes.iter().take(3) {
-            let Some((host, port)) = node.stun_target() else {
-                continue;
-            };
-            // Only known relay nodes are queried; DNS resolution occurs outside
-            // the packet actor and never involves the secret tailcat address.
-            let udp = self.udp.clone();
-            let host = host.to_string();
-            let packet = packet.clone();
-            tokio::spawn(async move {
-                if let Ok(Ok(mut ips)) = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    tokio::net::lookup_host((host.as_str(), port)),
-                )
-                .await
-                    && let Some(addr) = ips.find(SocketAddr::is_ipv4)
-                {
-                    let _ = udp.send_to(&packet, addr).await;
-                }
-            });
-        }
-    }
-
-    async fn send_udp(&self, data: &[u8], endpoint: SocketAddr) -> std::io::Result<usize> {
-        if endpoint.is_ipv4() {
-            self.udp.send_to(data, endpoint).await
-        } else if let Some(socket) = &self.udp6 {
-            socket.send_to(data, endpoint).await
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                "IPv6 is unavailable",
-            ))
-        }
-    }
-}
-
-fn usable_endpoint(endpoint: SocketAddr) -> bool {
-    let ip = match endpoint.ip() {
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(ip)),
-        ip => ip,
-    };
-    endpoint.port() != 0
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
-}
-
-/// Retain recent authenticated endpoint candidates, including NAT rebinding,
-/// without letting an untrusted peer grow a per-peer vector without limit.
-fn remember_endpoint(endpoints: &mut Vec<SocketAddr>, endpoint: SocketAddr) -> bool {
-    if !usable_endpoint(endpoint) || endpoints.contains(&endpoint) {
-        return false;
-    }
-    if endpoints.len() == MAX_CANDIDATES {
-        endpoints.remove(0);
-    }
-    endpoints.push(endpoint);
-    true
-}
-
-fn configure_udp_receive_buffer(socket: &UdpSocket) -> std::io::Result<()> {
-    let socket = socket2::SockRef::from(socket);
-    // Preserve larger defaults. The OS may clamp this request or account for
-    // buffer space differently, so do not require an exact reported size.
-    if socket.recv_buffer_size()? < UDP_RECEIVE_BUFFER_SIZE {
-        socket.set_recv_buffer_size(UDP_RECEIVE_BUFFER_SIZE)?;
-    }
-    Ok(())
-}
-
-fn bind_udp6(port: u16) -> std::io::Result<UdpSocket> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )?;
-    socket.set_only_v6(true)?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
-    UdpSocket::from_std(socket.into())
 }
 
 fn new_socket() -> tcp::Socket<'static> {
@@ -1127,27 +1018,6 @@ fn ip16(ip: IpAddr) -> [u8; 16] {
         IpAddr::V6(ip) => ip.octets(),
     }
 }
-fn parse_stun(data: &[u8]) -> Option<SocketAddr> {
-    let mut offset = 20;
-    let length = 20 + u16::from_be_bytes([*data.get(2)?, *data.get(3)?]) as usize;
-    if length > data.len() {
-        return None;
-    }
-    while offset + 4 <= length {
-        let kind = u16::from_be_bytes([data[offset], data[offset + 1]]);
-        let size = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
-        offset += 4;
-        let b = data.get(offset..offset + size)?;
-        if kind == 0x20 && size >= 8 && b[1] == 1 {
-            let port = u16::from_be_bytes([b[2], b[3]]) ^ 0x2112;
-            let ip = Ipv4Addr::new(b[4] ^ 0x21, b[5] ^ 0x12, b[6] ^ 0xa4, b[7] ^ 0x42);
-            return Some(SocketAddr::new(ip.into(), port));
-        }
-        offset += (size + 3) & !3;
-    }
-    None
-}
-
 #[derive(Default)]
 struct PacketDevice {
     incoming: VecDeque<Vec<u8>>,
@@ -1223,15 +1093,21 @@ mod tests {
         oneshot::Receiver<crate::Result<Stream>>,
     ) {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
-        let (mut client, _c) = Actor::new(Identity::generate(), region.clone(), None, None, true)
-            .await
-            .unwrap();
+        let (mut client, _c) = Actor::new(
+            Identity::generate(),
+            region.clone(),
+            None,
+            None,
+            UdpMode::Disabled,
+        )
+        .await
+        .unwrap();
         let (mut server, _s) = Actor::new(
             Identity::generate(),
             region,
             Some(ServerConfig::default()),
             None,
-            true,
+            UdpMode::Disabled,
         )
         .await
         .unwrap();
@@ -1358,7 +1234,7 @@ mod tests {
             region,
             Some(ServerConfig::default()),
             None,
-            false,
+            UdpMode::Auto,
         )
         .await
         .unwrap();
@@ -1410,6 +1286,7 @@ mod tests {
     #[test]
     fn endpoint_learning_is_bounded_and_rejects_invalid_destinations() {
         let mut endpoints = Vec::new();
+        use crate::discovery::remember_endpoint;
         for port in 1..=200 {
             assert!(remember_endpoint(
                 &mut endpoints,
@@ -1448,7 +1325,7 @@ mod tests {
                 ..Default::default()
             }),
             None,
-            false,
+            UdpMode::Auto,
         )
         .await
         .unwrap();
@@ -1487,9 +1364,10 @@ mod tests {
     #[tokio::test]
     async fn pending_pings_are_bounded_and_cancellation_reclaims_capacity() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
-        let (mut actor, _handle) = Actor::new(Identity::generate(), region, None, None, false)
-            .await
-            .unwrap();
+        let (mut actor, _handle) =
+            Actor::new(Identity::generate(), region, None, None, UdpMode::Auto)
+                .await
+                .unwrap();
         let mut receivers = Vec::new();
         for _ in 0..MAX_PENDING_PINGS {
             let (result, received) = oneshot::channel();
@@ -1544,18 +1422,19 @@ mod tests {
     #[tokio::test]
     async fn direct_path_requires_authenticated_pong_from_probed_endpoint() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
-        let (mut actor, _handle) = Actor::new(
+        let (mut actor, handle) = Actor::new(
             Identity::generate(),
             region,
             Some(ServerConfig::default()),
             None,
-            false,
+            UdpMode::Auto,
         )
         .await
         .unwrap();
         let peer = Identity::generate();
         actor.add_peer(peer.public(), peer.discovery_key());
-        let endpoint: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = sink.local_addr().unwrap();
         let txid = [42; 12];
         actor
             .probes
@@ -1571,12 +1450,27 @@ mod tests {
                 Some("127.0.0.1:12346".parse().unwrap()),
             )
             .await;
-        assert!(actor.peers[&peer.public()].direct.is_none());
+        assert_eq!(handle.path(peer.public_key()), Some(Path::Relay));
         assert!(actor.probes.contains_key(&txid));
+        let frame = seal_disco(
+            &peer,
+            &actor.key.discovery_key(),
+            &protocol::encode_call_me_maybe(&[endpoint]),
+        )
+        .unwrap();
+        actor.disco_packet(peer.public(), &frame, None).await;
         actor
             .disco_packet(peer.public(), &encrypted, Some(endpoint))
             .await;
-        assert_eq!(actor.peers[&peer.public()].direct.unwrap().0, endpoint);
+        assert_eq!(handle.path(peer.public_key()), Some(Path::Direct(endpoint)));
+        actor.paths.set(peer.public_key(), None);
+        actor
+            .probes
+            .insert(txid, (peer.public(), endpoint, Instant::now() - PROBE_TTL));
+        actor
+            .disco_packet(peer.public(), &encrypted, Some(endpoint))
+            .await;
+        assert_eq!(handle.path(peer.public_key()), Some(Path::Relay));
     }
 
     #[test]

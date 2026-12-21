@@ -3,6 +3,7 @@
 
 mod client;
 mod derp;
+mod discovery;
 mod error;
 mod listener;
 mod protocol;
@@ -12,6 +13,7 @@ mod stream;
 mod wire;
 
 pub use client::{Client, ClientConfig};
+pub use discovery::{Path, UdpMode};
 pub use error::{Error, Result};
 pub use listener::Listener;
 pub use protocol::{Address, Identity, Node, PeerKey, Region};
