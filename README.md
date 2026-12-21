@@ -1,0 +1,78 @@
+# tailcat-rust
+
+Open an authenticated TCP byte stream between two applications without exposing a listening port to the Internet. This independent Rust library implements the **classic TCP transport** of [Tailcat Go v0.8.0](https://github.com/tailscale/tailcat/tree/v0.8.0). It is not a Tailscale client, daemon, CLI, application gateway or MCP server.
+
+The 0.1.0 candidate is available from source. Use Rust 1.91 or later, a native C toolchain for AWS-LC, and a Tokio runtime with I/O and timers enabled. Go is used only for reference tests and benchmarks. For a checkout beside your application:
+
+```toml
+[dependencies]
+tailcat-rust = { path = "../tailcat-rust" }
+tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
+```
+
+## Pair two processes
+
+Run `cargo build --locked --examples` in each checkout. Start each binary from a **fresh, owner-only directory** outside source control. Use an authenticated channel to transfer files. Never send a complete invitation through logs, shell arguments or issue trackers.
+
+1. Start `/path/to/target/debug/examples/client /trusted/region.json`. It generates an identity in memory and writes exactly 32 raw public-key bytes to `client.pub`. Copy that file to the server's private directory, verifying who supplied it.
+2. Start `/path/to/target/debug/examples/server /trusted/region.json` there. It allows only that key, listens on virtual TCP port 4433 and writes `invitation.tc`. Copy that file **confidentially** to the client within two minutes. It contains a preshared key (PSK).
+3. Press Enter in the client. It sends five bytes, half-closes and checks a five-byte response through EOF. Both processes report the selected path and close. Remove the private directories afterwards. On Windows append `.exe` to the binary names and restrict directory access with ACLs. The examples create new files only; on Unix their mode is 0600.
+
+Provide the same trusted DERP region independently to both sides. Use one JSON `Region` object with a `Nodes` array of TLS relay nodes, not a whole map. The client checks the hosts, ports, IP overrides and certificate names or pins before approving embedded destinations. To choose the default public map instead, pass `--public-map` **in place of** the region path on both sides. Use only relays whose terms permit your traffic.
+
+## Embed the library
+
+An application can register a client key out of band, then accept the resulting stream on the server:
+
+```no_run
+use tailcat_rust::{Admission, PeerKey, Server, ServerConfig};
+
+async fn listen(authorized: PeerKey) -> tailcat_rust::Result<()> {
+    let server = Server::start(ServerConfig {
+        admission: Admission::Only([authorized].into()),
+        ..Default::default()
+    }).await?;
+    let mut listener = server.listen(4433).await?;
+    // Transfer server.address().encode() privately to the authorized client.
+    let stream = listener.accept().await?;
+    assert_eq!(stream.peer_key(), authorized);
+    // Apply application authorization before handling a request.
+    drop(stream);
+    server.close().await
+}
+```
+
+- Parse invitations with `Address::parse` offline. Set `ClientConfig::new(address).identity` to the identity whose public key you registered. After `Client::connect`, use `client.dial(4433).await`. Both sides get a Tokio `AsyncRead + AsyncWrite` stream, not a message protocol. The examples show framing and bounded reads.
+- Embedded relays are denied before DNS or dialing. Check **every** destination in `Address::embedded_region()` against independent policy before calling `ClientConfig::approve_embedded`. Do not approve a host, IP override or certificate pin just because an invitation contains it.
+- Endpoints generate fresh identities by default. For persistent pairing, store the bytes from `Identity::export_secret` in a secret store and restore them with `Identity::from_secret`. Keep the server identity, PSK and region selection stable or issue a new invitation. Do not log secrets or encoded addresses. No-PSK compatibility requires explicit `disable_preshared_key` and `Address::parse_allowing_no_psk`; prefer the default PSK.
+- Hybrid invitations return `Error::UnsupportedHybrid`, even when no PSK is required. Neither parser downgrades a hybrid invitation to classic mode.
+- Server admission defaults to an empty allowlist. `Admission::Any` is an explicit opt-in. `allow` admits future streams; `revoke` invalidates that peer's queued accepts, existing local streams and undelivered local data before returning. It cannot recall sent bytes, undo side effects or guarantee remote notification. Re-allowing a key does not resurrect streams. **Authorize each application operation separately.**
+
+## Network and lifetime
+
+A TLS DERP connection bootstraps discovery and carries encrypted WireGuard packets until a direct UDP route is authenticated. A stale direct route falls back to the relay. Each endpoint's `path(peer)` is a snapshot, not proof of delivery. Both endpoints need outbound access. Public relays can observe connection metadata, impose rate limits or be unavailable. The default map is [tailcat.dev/derpmap.json](https://tailcat.dev/derpmap.json); configure a trusted `derp_map_url` on both ends or supply a private region for controlled deployments.
+
+- `UdpMode::Auto` advertises interface and STUN candidates. `StunOnly` omits interface addresses but still probes peers. `Disabled` prevents UDP. Setting `http_proxy` to an HTTP CONNECT proxy address requires that proxy for map and relay requests and disables UDP. A refused DERP upgrade can fall back to WebSocket without bypassing the proxy.
+- Call `network_changed().await` after a wake or route change. It invalidates old paths and schedules recovery without waiting for reconnection. Interrupted streams can fail; the recovery window defaults to 60 seconds and may be shortened. The library does not replay application requests.
+- Drop a pending dial to cancel it. Dropping a listener releases its port without closing accepted streams. Use `shutdown` on a stream's writer to send EOF and keep reading. Acknowledge delivery in your protocol; `drain_tcp` is not an application receipt. Await endpoint `close()` for termination and socket release. Drop alone signals cancellation.
+- Each endpoint admits 32 pending and established streams combined. Each listener queues up to 16 accepts. Stream payload storage is capped at 256 KiB per slot (8 MiB total), including TCP buffers and the final receive window. This is not a process memory cap.
+
+## Compatibility and measurements
+
+The reference matrix checks Go ↔ Rust and same-language pairs with 2 MiB each way, including a response after EOF. Private DERP/STUN tests exercise TLS rejection, proxy policy, IPv4/IPv6 path changes, loss of a direct route and recovery. No arbitrary NAT, Internet relay availability or cloud-agent network policy is guaranteed.
+
+The native transport tests passed on macOS, Linux and Windows. The mixed Go suite runs on Linux CI and was also run locally on macOS. Tests use private fixtures, not the public relay network.
+
+| Client → Go v0.8.0 | Idle CPU (% of one core) | Wakes/s | Payload cap/stream | Peak RSS (KiB) | Local shutdown (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tailcat-rs b24e19b | 0.850 | 499.89 | 1 MiB | 22,928 | 0.001 (signal only) |
+| tailcat-rust c70fdc0 | 0.043 | 8.67 | 256 KiB | 22,912 | 0.065 (joined) |
+| Same, TCP stream held open | 0.046 | 8.75 | 256 KiB | 22,960 | 0.062 (joined) |
+
+Measured with `cargo bench --locked --bench transport` on a Mac mini M4, arm64 macOS 27.2.1, release mode, fresh process per trial, two seconds of warmup and 60 seconds idle. The first two trials measure a connected peer before TCP dial. The unmodified reference did not keep an idle stream usable for the full minute, so the open-stream trial is candidate-only. Each reported trial then verified 2,097,152 bytes each way via local DERP. Wakes count Tokio worker unparks, including I/O. Peak resident memory is process-wide. The reference signals cancellation without joining; those shutdown times are not equivalent.
+
+Not included: an application-level datagram API, subnet routing, port-forwarding commands, SSH, browser clients, service discovery for applications, account management or operation-level permissions.
+
+## License
+
+BSD-3-Clause. For redistribution, include [LICENSE](LICENSE), [third-party notices](THIRD_PARTY_NOTICES.md) and [dependency licenses](DEPENDENCY_LICENSES.txt). This project is not endorsed by Tailscale or by the authors of tailcat-rs.
