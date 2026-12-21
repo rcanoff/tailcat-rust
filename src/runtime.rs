@@ -196,7 +196,7 @@ struct Link {
     write_closed: bool,
     read_closed: bool,
     started: Instant,
-    detached_until: Option<SmolInstant>,
+    detached: Option<(SmolInstant, usize)>,
     received_fin: bool,
     control: StreamControl,
     recover_by: Option<Instant>,
@@ -870,7 +870,7 @@ impl Actor {
             idle_reply: None,
             retried_syn: false,
             started: Instant::now(),
-            detached_until: None,
+            detached: None,
             control,
             recover_by: None,
         });
@@ -911,9 +911,11 @@ impl Actor {
             if let Some(closed) = self.time_wait.get_mut(&flow) {
                 // Reuse only the stack's final ACK, never reply to a reset or
                 // admit a new SYN on a tuple still in TIME-WAIT.
-                if tcp.control == TcpControl::Fin {
+                if !matches!(tcp.control, TcpControl::Rst | TcpControl::Syn)
+                    && (tcp.control == TcpControl::Fin || !tcp.payload.is_empty())
+                {
                     let ack = TcpPacket::new_unchecked(&closed.ack[40..]);
-                    if tcp.seq_number + tcp.payload.len() + 1 == ack.ack_number()
+                    if tcp.seq_number + tcp.payload.len() + tcp.control.len() <= ack.ack_number()
                         && tcp.ack_number == Some(ack.seq_number())
                     {
                         closed.expires = Instant::now() + CLOSE_DELAY;
@@ -988,7 +990,7 @@ impl Actor {
             for link in &self.links {
                 let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
                 if link.recover_by.is_none()
-                    && link.detached_until.is_none()
+                    && link.detached.is_none()
                     && matches!(
                         socket.state(),
                         State::Established | State::CloseWait | State::FinWait2
@@ -1007,9 +1009,11 @@ impl Actor {
         // RST. Release their buffers and permits in this same actor turn.
         for index in retire.into_iter().rev() {
             let link = &self.links[index];
-            if self.sockets.get::<tcp::Socket>(link.socket).state() == State::TimeWait {
-                // smoltcp cannot detach its two payload rings. Keep the final
-                // ACK only once all received bytes are safe in the app pipe.
+            if self.sockets.get::<tcp::Socket>(link.socket).state() == State::TimeWait
+                && !self.time_wait.contains_key(&link.flow)
+            {
+                // smoltcp cannot detach its two payload rings. Save its final
+                // ACK now, but keep the link while it holds unread bytes.
                 if self.time_wait.len() == MAX_TIME_WAIT {
                     continue;
                 }
@@ -1038,6 +1042,9 @@ impl Actor {
                         ack: ack.clone(),
                     },
                 );
+                if !link.read_closed {
+                    continue;
+                }
             }
             let link = self.links.swap_remove(index);
             self.sockets.remove(link.socket);
@@ -1174,15 +1181,20 @@ impl Actor {
         let mut discard_invalid = false;
         for (index, link) in self.links.iter_mut().enumerate() {
             let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
-            // Give an abandoned writer time to finish its queued data and FIN,
-            // but do not let traffic from the peer keep the slot indefinitely.
+            // Only ACKs advancing our write extend an abandoned stream's
+            // deadline. Inbound traffic alone must not pin the slot.
             if link.pending.is_none()
                 && link.pipe.is_detached()
-                && now >= *link.detached_until.get_or_insert(now + TCP_TIMEOUT)
+                && !matches!(socket.state(), State::TimeWait | State::Closed)
             {
-                socket.abort();
-                remove.push(index);
-                continue;
+                let (deadline, queued) = link.detached.get_or_insert((now + TCP_TIMEOUT, 0));
+                if socket.send_queue() < *queued {
+                    *deadline = now + TCP_TIMEOUT;
+                } else if now >= *deadline {
+                    socket.abort();
+                    remove.push(index);
+                    continue;
+                }
             }
             let had_fin = link.received_fin;
             link.received_fin |= matches!(
@@ -1285,6 +1297,9 @@ impl Actor {
                     Poll::Pending => break,
                 }
             }
+            if let Some((_, queued)) = &mut link.detached {
+                *queued = socket.send_queue();
+            }
             while socket.can_recv() && link.pending.is_none() {
                 let progress = socket
                     .recv(
@@ -1329,7 +1344,9 @@ impl Actor {
             {
                 link.read_closed = true;
             }
-            if !had_fin && socket.state() == State::TimeWait && link.read_closed {
+            if socket.state() == State::TimeWait
+                && (!had_fin || link.read_closed && self.time_wait.contains_key(&link.flow))
+            {
                 remove.push(index);
                 continue;
             }
@@ -1731,6 +1748,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_a_writer_does_not_truncate_a_slow_but_progressing_send() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let data = vec![47; BUFFER_SIZE];
+        app.write_all(&data).await.unwrap();
+        app.shutdown().await.unwrap();
+        drop(app);
+        forward(&mut client, &mut server, 4);
+        // Delay consecutive windows past a minute in total, never a minute
+        // without progress. The peer must get the entire write and FIN.
+        for ms in [31_000, 62_000] {
+            forward(&mut server, &mut client, ms);
+            forward(&mut client, &mut server, ms + 1);
+        }
+        for ms in 62_002..62_050 {
+            forward(&mut server, &mut client, ms);
+            forward(&mut client, &mut server, ms);
+        }
+        let mut remote = listener.try_accept().unwrap();
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), remote.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(received == data, "lost data after dropping a slow writer");
+    }
+
+    #[tokio::test]
     async fn short_connections_reuse_slots_and_reack_a_lost_final_ack() {
         let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
         let mut ms = 3;
@@ -1749,10 +1795,24 @@ mod tests {
             forward(&mut client, &mut server, ms + 1);
             forward(&mut server, &mut client, ms + 2);
             let mut remote = listener.try_accept().unwrap();
+            let repeated_data = if i == 1 {
+                remote.write_u8(9).await.unwrap();
+                forward(&mut server, &mut client, ms + 2);
+                client.device.incoming.back().cloned()
+            } else {
+                None
+            };
             remote.shutdown().await.unwrap();
             drop(remote);
             forward(&mut server, &mut client, ms + 3);
             client.poll_tcp(SmolInstant::from_millis(ms + 4));
+            if i == 1 {
+                assert_eq!(app.read_u8().await.unwrap(), 9);
+                let final_ack = client.device.outgoing.pop_back().unwrap();
+                client.device.outgoing.clear();
+                client.receive_ip(server.key.public_key(), &repeated_data.unwrap());
+                assert_eq!(client.device.outgoing.back(), Some(&final_ack));
+            }
             assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
             assert_eq!(client.status().available_tcp_slots, MAX_CONNECTIONS - 1);
             drop(app);
@@ -2124,6 +2184,11 @@ mod tests {
 
     #[tokio::test]
     async fn active_closer_keeps_the_response_after_time_wait_expires() {
+        retained_reply(true).await;
+        retained_reply(false).await;
+    }
+
+    async fn retained_reply(expire: bool) {
         let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
         forward(&mut client, &mut server, 3);
         let mut app = dial.try_recv().unwrap().unwrap();
@@ -2150,12 +2215,16 @@ mod tests {
                 .state(),
             State::TimeWait
         );
-        client.poll_tcp(SmolInstant::from_secs(12));
+        if expire {
+            client.poll_tcp(SmolInstant::from_secs(12));
+        }
         let mut reply = vec![0; BUFFER_SIZE];
         app.read_exact(&mut reply).await.unwrap();
-        client.poll_tcp(SmolInstant::from_secs(13));
+        client.poll_tcp(SmolInstant::from_millis(if expire { 13_000 } else { 121 }));
         app.read_to_end(&mut reply).await.unwrap();
         assert!(reply == payload, "truncated reply: {} bytes", reply.len());
+        drop(app);
+        assert_eq!(client.status().available_tcp_slots, MAX_CONNECTIONS);
     }
 
     #[tokio::test]
