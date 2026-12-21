@@ -1,0 +1,9 @@
+[package]
+name = "tailcat-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "BSD-3-Clause"
+description = "Independent Rust library for Tailcat-compatible TCP streams"
+repository = "https://github.com/rcanoff/tailcat-rust"
+include = ["src/**", "LICENSE", "THIRD_PARTY_NOTICES.md"]
