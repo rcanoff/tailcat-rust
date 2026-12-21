@@ -1,7 +1,16 @@
 // Copyright (c) 2020 Tailscale Inc & contributors.
 // SPDX-License-Identifier: BSD-3-Clause
 // Adapted from spullara/tailcat-rs b24e19b; see THIRD_PARTY_NOTICES.md.
-use super::*;
+use super::{Identity, Node, Region, wire::*};
+use anyhow::{Context, Result, anyhow, bail};
+use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::mpsc,
+    task::JoinHandle,
+    time::timeout,
+};
 
 /// Loopback relay owned by a single test.
 pub struct LocalRelayGuard {
@@ -92,19 +101,19 @@ async fn local_relay_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     clients: LocalClients,
 ) -> Result<()> {
     let mut greeting = DERP_MAGIC.to_vec();
-    greeting.extend(key.public());
+    greeting.extend(key.public_key().to_bytes());
     write_frame(&mut stream, 1, &greeting).await?;
     let (kind, info) = timeout(Duration::from_secs(5), read_frame(&mut stream)).await??;
     if kind != 2 || info.len() < 72 {
         bail!("invalid DERP client info");
     }
     let public: [u8; 32] = info[..32].try_into()?;
-    let info = open_box(&key.0, &public, &info[32..])?;
+    let info = open_box(&key.export_secret(), &public, &info[32..])?;
     let info: serde_json::Value = serde_json::from_slice(&info)?;
     if info["version"] != 2 {
         bail!("local DERP requires protocol version 2");
     }
-    let info = seal_box(&key.0, &public, br#"{"version":2}"#)?;
+    let info = seal_box(&key.export_secret(), &public, br#"{"version":2}"#)?;
     let (tx, mut rx) = mpsc::channel::<Packet>(256);
     clients.lock().await.insert(public, tx.clone());
     let result = async {

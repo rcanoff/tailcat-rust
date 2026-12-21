@@ -1,13 +1,20 @@
 //! An independent Rust implementation of Tailcat's TCP transport.
-//!
-//! Unpublished extraction for interoperability verification. These reference
-//! interfaces are not the library's stable API.
+//! TCP streams are authenticated by peer key. The server rejects unknown peers by default.
 
+mod client;
 mod derp;
 mod error;
+mod listener;
 mod protocol;
-pub mod runtime;
+mod runtime;
+mod server;
+mod stream;
+mod wire;
 
+pub use client::{Client, ClientConfig};
 pub use error::{Error, Result};
+pub use listener::Listener;
 pub use protocol::{Address, Identity, Node, PeerKey, Region};
-pub use runtime::{Client, ClientConfig, Server, ServerConfig};
+pub use runtime::{PeerStatus, PingResult, RuntimeStatus};
+pub use server::{Admission, Server, ServerConfig};
+pub use stream::Stream;

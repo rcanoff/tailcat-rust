@@ -5,8 +5,10 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
-use tailcat::{Address, Client, ClientConfig, Error, Identity, Server, ServerConfig};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tailcat::{
+    Address, Admission, Client, ClientConfig, Error, Identity, Server, ServerConfig, Stream,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 static PARKS: AtomicUsize = AtomicUsize::new(0);
 static BLOCKING_THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -81,7 +83,7 @@ async fn refusal(role: &str, input: &str) -> Result<()> {
             let client = Client::connect(config.approve_embedded()).await?;
             client.ping().await?;
             ensure!(
-                tokio::time::timeout(Duration::from_secs(1), client.dial_tcp_port(1234))
+                tokio::time::timeout(Duration::from_secs(1), client.dial(1234))
                     .await
                     .is_err()
             );
@@ -96,10 +98,11 @@ async fn refusal(role: &str, input: &str) -> Result<()> {
 async fn server(input: &str) -> Result<()> {
     let server = Server::start(ServerConfig {
         region: Some(serde_json::from_str(input)?),
+        admission: Admission::Any,
         ..Default::default()
     })
     .await?;
-    let mut listener = server.listen("tcp", 1234).await?;
+    let mut listener = server.listen(1234).await?;
     println!("{}", server.address().encode());
     let mut stream = listener.accept().await?;
     receive(&mut stream, 53).await?;
@@ -118,7 +121,7 @@ async fn server(input: &str) -> Result<()> {
 
 async fn client(config: ClientConfig) -> Result<()> {
     let client = Client::connect(config).await?;
-    let mut stream = client.dial_tcp_port(1234).await?;
+    let mut stream = client.dial(1234).await?;
     tokio::time::sleep(Duration::from_millis(250)).await;
     let start = usage()?.0;
     PARKS.store(0, Ordering::Relaxed);
@@ -163,13 +166,13 @@ fn payload(seed: u8) -> Vec<u8> {
     data
 }
 
-async fn send(stream: &mut DuplexStream, seed: u8) -> Result<()> {
+async fn send(stream: &mut Stream, seed: u8) -> Result<()> {
     stream.write_all(&payload(seed)).await?;
     stream.shutdown().await?;
     Ok(())
 }
 
-async fn receive(stream: &mut DuplexStream, seed: u8) -> Result<()> {
+async fn receive(stream: &mut Stream, seed: u8) -> Result<()> {
     let mut data = Vec::with_capacity(SIZE + 1);
     stream.take(SIZE as u64 + 1).read_to_end(&mut data).await?;
     ensure!(data == payload(seed), "corrupt or truncated stream");

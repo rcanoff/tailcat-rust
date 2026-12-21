@@ -16,6 +16,12 @@ pub enum Error {
     RelayUnavailable,
     Tls,
     DiscoveryFailed,
+    PortInUse,
+    InvalidPort,
+    Capacity,
+    ConnectionRefused,
+    TimedOut,
+    Closed,
 }
 
 impl fmt::Display for Error {
@@ -31,6 +37,12 @@ impl fmt::Display for Error {
             Self::RelayUnavailable => "could not establish a relay connection",
             Self::Tls => "relay TLS authentication failed",
             Self::DiscoveryFailed => "peer discovery failed",
+            Self::PortInUse => "TCP port already in use",
+            Self::InvalidPort => "invalid TCP port",
+            Self::Capacity => "endpoint capacity reached",
+            Self::ConnectionRefused => "TCP connection refused",
+            Self::TimedOut => "operation timed out",
+            Self::Closed => "endpoint closed",
         })
     }
 }

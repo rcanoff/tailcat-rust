@@ -5,10 +5,10 @@
 //! Application streams are bounded duplex pipes; TCP FIN is propagated independently
 //! in each direction, and drain waits for outstanding packets before shutdown.
 use crate::{
-    Address, Error, derp,
+    Error, Listener, PeerKey, ServerConfig, Stream, derp,
     protocol::{self, ConnInfo, DISCO_MAGIC, Identity, Region, open_disco, seal_disco},
 };
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use boringtun::noise::{Tunn, TunnResult};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
@@ -21,7 +21,6 @@ use smoltcp::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::Arc,
@@ -31,77 +30,23 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
     net::UdpSocket,
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
 };
 use tokio_util::sync::CancellationToken;
 
-mod datagram;
-pub use datagram::Listener;
-pub type TcpHandler =
-    Arc<dyn Fn(DuplexStream) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
-/// Authenticated metadata available while a TCP service handler runs.
-#[derive(Clone, Debug)]
-pub struct ConnectionInfo {
-    pub peer_key: [u8; 32],
-    pub remote_addr: SocketAddr,
-    pub local_addr: SocketAddr,
-}
-tokio::task_local! { pub static CONNECTION_INFO: ConnectionInfo; }
-type PortHandler = Arc<dyn Fn(u16) -> Option<TcpHandler> + Send + Sync>;
-type ForwardHandler = Arc<dyn Fn(SocketAddr) -> Option<TcpHandler> + Send + Sync>;
-const BUFFER_SIZE: usize = 256 * 1024;
+const BUFFER_SIZE: usize = 64 * 1024;
 // A TCP window can arrive as a burst of encrypted UDP packets. Small socket
 // defaults drop these bursts before the actor can receive them.
 const UDP_RECEIVE_BUFFER_SIZE: usize = 512 * 1024;
 const MAX_PEERS: usize = 1024;
-// Each stream has two TCP buffers and two bounded application buffers (1 MiB).
-// Include half-open connections in this budget so SYN floods cannot allocate GiB.
-const MAX_CONNECTIONS: usize = 256;
+// Reserve capacity before creating a socket, including half-open connections.
+const MAX_CONNECTIONS: usize = 32;
+const ACCEPT_BACKLOG: usize = 16;
 const MAX_CANDIDATES: usize = 32;
 const MAX_PENDING_PINGS: usize = 128;
 
-/// Approval applies only to the immutable invitation supplied at construction.
-pub struct ClientConfig {
-    address: Address,
-    approved: bool,
-    pub identity: Identity,
-    pub derp_map_url: Option<String>,
-}
-
-impl ClientConfig {
-    pub fn new(address: Address) -> Self {
-        Self {
-            address,
-            approved: false,
-            identity: Identity::generate(),
-            derp_map_url: None,
-        }
-    }
-
-    /// Call only after checking every node from Address::embedded_region,
-    /// including IP overrides, ports and certificate names or pins.
-    pub fn approve_embedded(mut self) -> Self {
-        self.approved = true;
-        self
-    }
-}
-
-fn connection_error(error: anyhow::Error) -> Error {
+pub(crate) fn connection_error(error: anyhow::Error) -> Error {
     error.downcast::<Error>().unwrap_or(Error::RelayUnavailable)
-}
-
-#[derive(Default, Clone)]
-pub struct ServerConfig {
-    pub key: Option<Identity>,
-    pub preshared_key: Option<[u8; 32]>,
-    pub disable_preshared_key: bool,
-    pub region: Option<Region>,
-    pub region_id: i64,
-    pub derp_map_url: Option<String>,
-    pub allowed_clients: Vec<[u8; 32]>,
-    pub on_tcp: Option<PortHandler>,
-    pub on_tcp_forward: Option<ForwardHandler>,
-    pub served_tcp_ports: Option<Vec<(u16, u16)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,7 +60,7 @@ pub struct PingResult {
 #[derive(Debug, Clone)]
 pub struct RuntimeStatus {
     pub address: Ipv6Addr,
-    pub public_key: [u8; 32],
+    pub public_key: PeerKey,
     pub derp_region_id: i64,
     pub active_tcp_connections: usize,
     pub peers: Vec<PeerStatus>,
@@ -123,7 +68,7 @@ pub struct RuntimeStatus {
 
 #[derive(Debug, Clone)]
 pub struct PeerStatus {
-    pub public_key: [u8; 32],
+    pub public_key: PeerKey,
     pub address: Ipv6Addr,
     pub direct_endpoint: Option<SocketAddr>,
     pub handshake_age: Option<Duration>,
@@ -131,33 +76,34 @@ pub struct PeerStatus {
     pub rx_bytes: u64,
 }
 
-struct Handle {
-    commands: mpsc::Sender<Command>,
+pub(crate) struct Handle {
+    pub(crate) commands: mpsc::Sender<Command>,
     cancel: CancellationToken,
 }
 impl Handle {
-    async fn status(&self) -> Result<RuntimeStatus> {
+    pub(crate) async fn status(&self) -> crate::Result<RuntimeStatus> {
         let (tx, rx) = oneshot::channel();
         self.commands
             .send(Command::Status(tx))
             .await
-            .map_err(|_| anyhow!("tailcat is closed"))?;
-        rx.await.context("tailcat closed before providing status")
+            .map_err(|_| Error::Closed)?;
+        rx.await.map_err(|_| Error::Closed)
     }
-    async fn drain(&self, timeout: Duration) -> Result<()> {
+    pub(crate) async fn drain(&self, timeout: Duration) -> crate::Result<()> {
         let (tx, rx) = oneshot::channel();
         self.commands
             .send(Command::Drain(tx))
             .await
-            .map_err(|_| anyhow!("tailcat is closed"))?;
+            .map_err(|_| Error::Closed)?;
         tokio::time::timeout(timeout, rx)
             .await
-            .context("timed out draining TCP")??;
+            .map_err(|_| Error::TimedOut)?
+            .map_err(|_| Error::Closed)?;
         // Let the final FIN acknowledgement reach the relay writer.
         tokio::time::sleep(Duration::from_millis(50)).await;
         Ok(())
     }
-    async fn close(&self) {
+    pub(crate) async fn close(&self) {
         self.cancel.cancel();
     }
 }
@@ -167,226 +113,46 @@ impl Drop for Handle {
     }
 }
 
-pub struct Server {
-    handle: Handle,
-    info: ConnInfo,
-}
-impl Server {
-    pub async fn start(mut config: ServerConfig) -> crate::Result<Self> {
-        let key = config.key.take().unwrap_or_default();
-        if config.preshared_key == Some([0; 32])
-            || (config.disable_preshared_key && config.preshared_key.is_some())
-        {
-            return Err(Error::InvalidKey);
-        }
-        if config.region_id < 0 || (config.region_id != 0 && config.region.is_some()) {
-            return Err(Error::InvalidRegion);
-        }
-        let psk = (!config.disable_preshared_key)
-            .then(|| config.preshared_key.unwrap_or_else(rand::random));
-        config.preshared_key = psk;
-        let mut info = ConnInfo {
-            preshared_key: psk,
-            server_public: key.public(),
-            server_disco_public: Some(key.discovery_key()),
-            region: config.region.take().into_iter().collect(),
-            region_id: if config.region_id == 0 {
-                -1
-            } else {
-                config.region_id
-            },
-        };
-        if !info.region.is_empty() {
-            info.region_id = 0;
-        }
-        info.expand(config.derp_map_url.as_deref(), true)
-            .await
-            .map_err(|_| Error::MapUnavailable)?;
-        let region = if info.region_id > 0 {
-            info.region.pop().ok_or(Error::InvalidRegion)?
-        } else {
-            info.region.first().ok_or(Error::InvalidRegion)?.clone()
-        };
-        region.validate()?;
-        if !info.region.is_empty() {
-            info.addr().map_err(|_| Error::InvalidAddress)?;
-        }
-        let handle = Actor::start(key, region, Some(config), None)
-            .await
-            .map_err(connection_error)?;
-        Ok(Self { handle, info })
-    }
-    pub async fn listen(&self, network: &str, port: u16) -> Result<Listener> {
-        if network != "tcp" {
-            bail!("network must be tcp");
-        }
-        let (tx, rx) = oneshot::channel();
-        self.handle
-            .commands
-            .send(Command::Listen { port, result: tx })
-            .await
-            .map_err(|_| anyhow!("server is closed"))?;
-        rx.await?
-    }
-    pub fn address(&self) -> Address {
-        Address(self.info.clone())
-    }
-    pub fn public_key(&self) -> [u8; 32] {
-        self.info.server_public
-    }
-    pub fn addr(&self) -> Ipv6Addr {
-        protocol::tc_addr_for_key(&self.info.server_public)
-    }
-    pub async fn status(&self) -> Result<RuntimeStatus> {
-        self.handle.status().await
-    }
-    pub async fn drain_tcp(&self, timeout: Duration) -> Result<()> {
-        self.handle.drain(timeout).await
-    }
-    pub async fn close(&self) {
-        self.handle.close().await;
-    }
-    pub async fn add_allowed_client(&self, key: [u8; 32]) -> Result<()> {
-        self.handle
-            .commands
-            .send(Command::Allow(key))
-            .await
-            .map_err(|_| anyhow!("server is closed"))
-    }
-}
-
-pub struct Client {
-    handle: Handle,
-    public_key: [u8; 32],
-    server_addr: Ipv6Addr,
-}
-impl Client {
-    pub async fn connect(config: ClientConfig) -> crate::Result<Self> {
-        if config.address.embedded_region().is_some() && !config.approved {
-            return Err(Error::UnapprovedRelay);
-        }
-        let mut info = config.address.0;
-        info.expand(config.derp_map_url.as_deref(), false)
-            .await
-            .map_err(|_| Error::MapUnavailable)?;
-        let region = info.region.pop().ok_or(Error::InvalidRegion)?;
-        region.validate()?;
-        let key = config.identity;
-        let public_key = key.public();
-        let server_addr = protocol::tc_addr_for_key(&info.server_public);
-        let handle = Actor::start(key, region, None, Some(info))
-            .await
-            .map_err(connection_error)?;
-        let client = Self {
-            handle,
-            public_key,
-            server_addr,
-        };
-        client.ping().await.map_err(|_| Error::DiscoveryFailed)?;
-        Ok(client)
-    }
-    pub fn public_key(&self) -> [u8; 32] {
-        self.public_key
-    }
-    pub fn server_addr(&self) -> Ipv6Addr {
-        self.server_addr
-    }
-    pub async fn status(&self) -> Result<RuntimeStatus> {
-        self.handle.status().await
-    }
-    pub async fn ping(&self) -> Result<Duration> {
-        Ok(self.do_ping(false).await?.latency)
-    }
-    pub async fn disco_ping(&self) -> Result<PingResult> {
-        self.do_ping(true).await
-    }
-    async fn do_ping(&self, disco: bool) -> Result<PingResult> {
-        let (tx, rx) = oneshot::channel();
-        self.handle
-            .commands
-            .send(Command::Ping { disco, result: tx })
-            .await
-            .map_err(|_| anyhow!("client is closed"))?;
-        tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .context("ping timed out")??
-    }
-    pub async fn dial_tcp_port(&self, port: u16) -> Result<DuplexStream> {
-        self.dial_tcp(SocketAddr::new(self.server_addr.into(), port))
-            .await
-    }
-    pub async fn dial_tcp(&self, addr: SocketAddr) -> Result<DuplexStream> {
-        let (tx, rx) = oneshot::channel();
-        self.handle
-            .commands
-            .send(Command::Dial {
-                target: to_ipv6(addr),
-                result: tx,
-            })
-            .await
-            .map_err(|_| anyhow!("client is closed"))?;
-        tokio::time::timeout(Duration::from_secs(20), rx)
-            .await
-            .context("TCP connection timed out")??
-    }
-    pub async fn drain_tcp(&self, timeout: Duration) -> Result<()> {
-        self.handle.drain(timeout).await
-    }
-    pub async fn close(&self) {
-        self.handle.close().await;
-    }
-}
-
-fn to_ipv6(addr: SocketAddr) -> SocketAddr {
-    match addr.ip() {
-        IpAddr::V6(_) => addr,
-        IpAddr::V4(ip) => {
-            let mut bytes = [0; 16];
-            bytes[..4].copy_from_slice(&[0, 0x64, 0xff, 0x9b]);
-            bytes[12..].copy_from_slice(&ip.octets());
-            SocketAddr::new(Ipv6Addr::from(bytes).into(), addr.port())
-        }
-    }
-}
-fn from_ipv6(addr: SocketAddr) -> SocketAddr {
-    if let IpAddr::V6(ip) = addr.ip() {
-        let bytes = ip.octets();
-        if bytes[..12] == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
-            return SocketAddr::new(
-                Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]).into(),
-                addr.port(),
-            );
-        }
-    }
-    addr
-}
-
-enum Command {
+pub(crate) enum Command {
     Listen {
         port: u16,
-        result: oneshot::Sender<Result<Listener>>,
+        result: oneshot::Sender<crate::Result<Listener>>,
     },
     Status(oneshot::Sender<RuntimeStatus>),
     Dial {
-        target: SocketAddr,
-        result: oneshot::Sender<Result<DuplexStream>>,
+        port: u16,
+        result: oneshot::Sender<crate::Result<Stream>>,
     },
     Ping {
         disco: bool,
         result: oneshot::Sender<Result<PingResult>>,
     },
     Drain(oneshot::Sender<()>),
-    Allow([u8; 32]),
 }
+enum Delivery {
+    Dial(oneshot::Sender<crate::Result<Stream>>),
+    Accept {
+        queue: mpsc::Sender<Stream>,
+        permit: mpsc::OwnedPermit<Stream>,
+    },
+}
+impl Delivery {
+    fn cancelled(&self) -> bool {
+        match self {
+            Self::Dial(tx) => tx.is_closed(),
+            Self::Accept { queue, .. } => queue.is_closed(),
+        }
+    }
+}
+
 struct Link {
     socket: SocketHandle,
     // A listening smoltcp socket has no remote endpoint until it accepts its
     // SYN. Remember the intended flow now to deduplicate retransmissions.
     flow: (IpEndpoint, IpEndpoint),
     pipe: DuplexStream,
-    app: Option<DuplexStream>,
-    connected: Option<oneshot::Sender<Result<DuplexStream>>>,
-    handler: Option<TcpHandler>,
+    pending: Option<(Stream, Delivery)>,
+    _slot: Arc<OwnedSemaphorePermit>,
     write_closed: bool,
     read_closed: bool,
     started: Instant,
@@ -406,7 +172,7 @@ struct PendingPing {
     result: oneshot::Sender<Result<PingResult>>,
 }
 
-struct Actor {
+pub(crate) struct Actor {
     key: Identity,
     local: Ipv6Addr,
     region: Region,
@@ -418,8 +184,10 @@ struct Actor {
     iface: Interface,
     sockets: SocketSet<'static>,
     links: Vec<Link>,
+    slots: Arc<Semaphore>,
+    relay_only: bool,
     commands: mpsc::Receiver<Command>,
-    listeners: HashMap<u16, mpsc::Sender<DuplexStream>>,
+    listeners: HashMap<u16, mpsc::Sender<Stream>>,
     cancel: CancellationToken,
     relay: derp::DerpConnection,
     udp: Arc<UdpSocket>,
@@ -436,13 +204,14 @@ struct Actor {
     stun_txid: [u8; 12],
 }
 impl Actor {
-    async fn start(
+    pub(crate) async fn start(
         key: Identity,
         region: Region,
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
+        relay_only: bool,
     ) -> Result<Handle> {
-        let (mut actor, handle) = Self::new(key, region, config, server).await?;
+        let (mut actor, handle) = Self::new(key, region, config, server, relay_only).await?;
         actor.send_stun().await;
         tokio::spawn(async move {
             actor.run().await;
@@ -455,6 +224,7 @@ impl Actor {
         region: Region,
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
+        relay_only: bool,
     ) -> Result<(Self, Handle)> {
         let relay = derp::connect(&key, &region, config.is_some()).await?;
         let udp = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
@@ -465,7 +235,7 @@ impl Actor {
             configure_udp_receive_buffer(socket).context("configure IPv6 UDP receive buffer")?;
         }
         let mut endpoints = Vec::new();
-        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        if !relay_only && let Ok(interfaces) = if_addrs::get_if_addrs() {
             for iface in interfaces {
                 let ip = iface.ip();
                 // Hermetic unit peers must not probe LAN, bridge or VPN interfaces.
@@ -496,19 +266,20 @@ impl Actor {
             .routes_mut()
             .add_default_ipv6_route(local)
             .map_err(|e| anyhow!("route: {e:?}"))?;
-        iface.set_any_ip(config.is_some());
         let (tx, commands) = mpsc::channel(128);
         let cancel = CancellationToken::new();
         let mut actor = Self {
             key,
             local,
             region,
-            config: config.clone(),
+            relay_only,
+            slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             server: server.as_ref().map(|s| s.server_public),
             preshared_key: config
                 .as_ref()
                 .and_then(|c| c.preshared_key)
                 .or_else(|| server.as_ref().and_then(|s| s.preshared_key)),
+            config,
             peers: HashMap::new(),
             device,
             iface,
@@ -546,6 +317,8 @@ impl Actor {
             || self.peers.len() >= MAX_PEERS
             || key == [0; 32]
             || disco_key == [0; 32]
+            || key == disco_key
+            || self.peers.keys().any(|other| other[..10] == key[..10])
         {
             return;
         }
@@ -603,50 +376,48 @@ impl Actor {
                         .unwrap_or(0);
                 }
                 if port == 0 || self.listeners.contains_key(&port) {
-                    let _ = result.send(Err(anyhow!("port is already in use")));
+                    let _ = result.send(Err(Error::PortInUse));
                     return;
                 }
-                let (tx, incoming) = mpsc::channel(32);
+                let (tx, incoming) = mpsc::channel(ACCEPT_BACKLOG);
                 self.listeners.insert(port, tx);
                 let _ = result.send(Ok(Listener { port, incoming }));
             }
             Command::Status(result) => {
                 let _ = result.send(self.status());
             }
-            Command::Dial { target, result } => {
+            Command::Dial {
+                port: remote,
+                result,
+            } => {
                 if result.is_closed() {
                     return;
                 }
-                if self.links.len() >= MAX_CONNECTIONS {
-                    let _ = result.send(Err(anyhow!("too many connections")));
+                let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+                    let _ = result.send(Err(Error::Capacity));
                     return;
-                }
+                };
+                let peer = self.server.expect("dial is client-only");
+                let target = IpEndpoint::new(protocol::tc_addr_for_key(&peer).into(), remote);
+                let local = loop {
+                    let port = self.next_port;
+                    self.next_port = port.checked_add(1).unwrap_or(32768);
+                    if !self.links.iter().any(|link| link.flow.0.port == port) {
+                        break IpEndpoint::new(self.local.into(), port);
+                    }
+                };
                 let mut socket = new_socket();
-                let port = self.next_port;
-                self.next_port = if port == u16::MAX { 32768 } else { port + 1 };
-                let target =
-                    IpEndpoint::new(protocol::nat64_addr(target.ip()).into(), target.port());
-                if let Err(e) = socket.connect(
-                    self.iface.context(),
-                    target,
-                    IpEndpoint::new(self.local.into(), port),
-                ) {
-                    let _ = result.send(Err(anyhow!("TCP connect: {e:?}")));
+                if socket.connect(self.iface.context(), target, local).is_err() {
+                    let _ = result.send(Err(Error::ConnectionRefused));
                     return;
                 }
-                let (app, pipe) = tokio::io::duplex(BUFFER_SIZE);
-                let socket = self.sockets.add(socket);
-                self.links.push(Link {
+                self.insert_link(
                     socket,
-                    flow: (IpEndpoint::new(self.local.into(), port), target),
-                    pipe,
-                    app: Some(app),
-                    connected: Some(result),
-                    handler: None,
-                    write_closed: false,
-                    read_closed: false,
-                    started: Instant::now(),
-                });
+                    (local, target),
+                    PeerKey(peer),
+                    slot,
+                    Delivery::Dial(result),
+                );
                 self.advertise().await;
             }
             Command::Ping { disco, result } => {
@@ -672,13 +443,6 @@ impl Actor {
                 }
             }
             Command::Drain(tx) => self.drains.push(tx),
-            Command::Allow(key) => {
-                if let Some(c) = &mut self.config
-                    && !c.allowed_clients.contains(&key)
-                {
-                    c.allowed_clients.push(key);
-                }
-            }
         }
     }
     fn status(&self) -> RuntimeStatus {
@@ -688,7 +452,7 @@ impl Actor {
             .map(|peer| {
                 let (handshake_age, tx_bytes, rx_bytes, _, _) = peer.tunnel.stats();
                 PeerStatus {
-                    public_key: peer.key,
+                    public_key: PeerKey(peer.key),
                     address: protocol::tc_addr_for_key(&peer.key),
                     direct_endpoint: peer
                         .direct
@@ -703,7 +467,7 @@ impl Actor {
         peers.sort_by_key(|peer| peer.public_key);
         RuntimeStatus {
             address: self.local,
-            public_key: self.key.public(),
+            public_key: self.key.public_key(),
             derp_region_id: self.region.region_id,
             active_tcp_connections: self
                 .links
@@ -745,7 +509,7 @@ impl Actor {
             if let Some(config) = &self.config {
                 if let Some((sender, disco)) = protocol::parse_meow_ping(&data)
                     && sender == key
-                    && (config.allowed_clients.is_empty() || config.allowed_clients.contains(&key))
+                    && config.admission.permits(PeerKey(key))
                 {
                     self.add_peer(key, disco);
                     if self.peers.contains_key(&key) {
@@ -774,6 +538,9 @@ impl Actor {
             return;
         }
         if data.starts_with(DISCO_MAGIC) {
+            if self.relay_only {
+                return;
+            }
             self.disco_packet(key, &data, source).await;
             return;
         }
@@ -794,13 +561,7 @@ impl Actor {
                     self.send_packet(key, out).await;
                 }
                 TunnResult::WriteToTunnelV6(b, _) => {
-                    let b = b.to_vec();
-                    if b.len() >= 40
-                        && (self.config.is_none()
-                            || b[8..24] == protocol::tc_addr_for_key(&key).octets())
-                    {
-                        self.receive_ip(b);
-                    }
+                    self.receive_ip(PeerKey(key), b);
                 }
                 TunnResult::Err(e) => {
                     tracing::trace!(?e, "WireGuard packet rejected");
@@ -811,98 +572,83 @@ impl Actor {
             packet = &[];
         }
     }
-    fn receive_ip(&mut self, packet: Vec<u8>) {
-        let Ok(ip) = Ipv6Packet::new_checked(packet.as_slice()) else {
+    fn insert_link(
+        &mut self,
+        socket: tcp::Socket<'static>,
+        flow: (IpEndpoint, IpEndpoint),
+        peer: PeerKey,
+        permit: OwnedSemaphorePermit,
+        delivery: Delivery,
+    ) {
+        let slot = Arc::new(permit);
+        let (inner, pipe) = tokio::io::duplex(BUFFER_SIZE);
+        let app = Stream {
+            inner,
+            peer,
+            _slot: slot.clone(),
+        };
+        self.links.push(Link {
+            socket: self.sockets.add(socket),
+            flow,
+            pipe,
+            pending: Some((app, delivery)),
+            _slot: slot,
+            write_closed: false,
+            read_closed: false,
+            started: Instant::now(),
+        });
+    }
+
+    fn receive_ip(&mut self, peer: PeerKey, bytes: &[u8]) {
+        let Ok(ip) = Ipv6Packet::new_checked(bytes) else {
             return;
         };
-        if ip.version() != 6 {
+        let dest = ip.dst_addr();
+        if ip.version() != 6
+            || dest != self.local
+            || ip.src_addr() != protocol::tc_addr_for_key(&peer.0)
+            || ip.next_header() != IpProtocol::Tcp
+        {
             return;
         }
-        if ip.next_header() == IpProtocol::Udp {
-            return;
-        }
-        if let Some(config) = &self.config {
-            let dest = ip.dst_addr();
-            if ip.next_header() == IpProtocol::Tcp {
-                let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
-                    return;
-                };
-                // Parse with the same validation as the network stack before
-                // allocating buffers or invoking user-supplied port handlers.
-                // This checks lengths, flags, options, ports, and checksum.
-                let parsed = TcpRepr::parse(
-                    &tcp,
-                    &ip.src_addr().into(),
-                    &dest.into(),
-                    &ChecksumCapabilities::default(),
+        if self.config.is_some() {
+            let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+                return;
+            };
+            // Validate ports, flags, options and checksum before reserving any resources.
+            let Ok(tcp) = TcpRepr::parse(
+                &tcp,
+                &ip.src_addr().into(),
+                &dest.into(),
+                &ChecksumCapabilities::default(),
+            ) else {
+                return;
+            };
+            if tcp.control == TcpControl::Syn && tcp.ack_number.is_none() {
+                let flow = (
+                    IpEndpoint::new(dest.into(), tcp.dst_port),
+                    IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
                 );
-                let Ok(tcp) = parsed else {
-                    return;
-                };
-                let sport = tcp.src_port;
-                let port = tcp.dst_port;
-                if dest == self.local
-                    && !self.listeners.get(&port).is_some_and(|tx| !tx.is_closed())
-                    && config
-                        .served_tcp_ports
-                        .as_ref()
-                        .is_some_and(|ports| !ports.iter().any(|(a, b)| *a <= port && port <= *b))
+                if !self.links.iter().any(|l| l.flow == flow)
+                    && let Some(queue) = self.listeners.get(&tcp.dst_port).cloned()
+                    && let Ok(permit) = queue.clone().try_reserve_owned()
+                    && let Ok(slot) = self.slots.clone().try_acquire_owned()
                 {
-                    tracing::debug!("dropping traffic for unserved TCP port");
-                    return;
-                }
-                if tcp.control == TcpControl::Syn && tcp.ack_number.is_none() {
-                    let flow = (
-                        IpEndpoint::new(dest.into(), port),
-                        IpEndpoint::new(ip.src_addr().into(), sport),
-                    );
-                    let duplicate = self.links.iter().any(|link| link.flow == flow);
-                    if !duplicate && self.links.len() < MAX_CONNECTIONS {
-                        let listener = self
-                            .listeners
-                            .get(&port)
-                            .filter(|tx| dest == self.local && !tx.is_closed())
-                            .cloned();
-                        let handler = if let Some(tx) = listener {
-                            Some(Arc::new(move |stream| {
-                                let tx = tx.clone();
-                                Box::pin(async move {
-                                    let _ = tx.try_send(stream);
-                                })
-                                    as Pin<Box<dyn Future<Output = ()> + Send>>
-                            }) as TcpHandler)
-                        } else if dest == self.local {
-                            config.on_tcp.as_ref().and_then(|f| f(port))
-                        } else {
-                            config
-                                .on_tcp_forward
-                                .as_ref()
-                                .and_then(|f| f(from_ipv6(SocketAddr::new(dest.into(), port))))
-                        };
-                        if let Some(handler) = handler {
-                            let mut socket = new_socket();
-                            if socket.listen(IpEndpoint::new(dest.into(), port)).is_ok() {
-                                let (app, pipe) = tokio::io::duplex(BUFFER_SIZE);
-                                let socket = self.sockets.add(socket);
-                                self.links.push(Link {
-                                    socket,
-                                    flow,
-                                    pipe,
-                                    app: Some(app),
-                                    connected: None,
-                                    handler: Some(handler),
-                                    write_closed: false,
-                                    read_closed: false,
-                                    started: Instant::now(),
-                                });
-                            }
-                        }
+                    let mut socket = new_socket();
+                    if socket.listen(flow.0).is_ok() {
+                        self.insert_link(
+                            socket,
+                            flow,
+                            peer,
+                            slot,
+                            Delivery::Accept { queue, permit },
+                        );
                     }
                 }
-            } else if dest != self.local {
-                return;
             }
         }
+        // Missing listener or full queue: smoltcp sees an unclaimed SYN and sends RST.
+        let packet = bytes.to_vec();
         self.device.incoming.push_back(packet);
     }
     async fn send_packet(&self, key: [u8; 32], packet: Vec<u8>) {
@@ -1000,38 +746,30 @@ impl Actor {
         let mut remove = Vec::new();
         for (index, link) in self.links.iter_mut().enumerate() {
             let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
-            if matches!(socket.state(), State::Established | State::CloseWait)
-                && let Some(app) = link.app.take()
+            if let Some((_, delivery)) = &link.pending
+                && socket.state() != State::Closed
+                && (delivery.cancelled() || link.started.elapsed() > Duration::from_secs(20))
             {
-                if let Some(result) = link.connected.take() {
-                    if result.send(Ok(app)).is_err() {
-                        socket.abort();
+                socket.abort();
+                // The next interface poll sends RST before the slot is reclaimed.
+                continue;
+            }
+            if matches!(socket.state(), State::Established | State::CloseWait)
+                && let Some((stream, delivery)) = link.pending.take()
+            {
+                match delivery {
+                    Delivery::Dial(tx) => {
+                        if tx.send(Ok(stream)).is_err() {
+                            socket.abort();
+                            continue;
+                        }
                     }
-                } else if let Some(handler) = link.handler.take() {
-                    let peer_key = self
-                        .peers
-                        .keys()
-                        .find(|key| {
-                            smoltcp::wire::IpAddress::from(protocol::tc_addr_for_key(key))
-                                == link.flow.1.addr
-                        })
-                        .copied()
-                        .unwrap_or_default();
-                    let context = ConnectionInfo {
-                        peer_key,
-                        local_addr: SocketAddr::new(link.flow.0.addr.into(), link.flow.0.port),
-                        remote_addr: SocketAddr::new(link.flow.1.addr.into(), link.flow.1.port),
-                    };
-                    tokio::spawn(CONNECTION_INFO.scope(context, handler(app)));
+                    Delivery::Accept { permit, .. } => {
+                        permit.send(stream);
+                    }
                 }
             }
-            if link.connected.as_ref().is_some_and(|r| r.is_closed()) {
-                socket.abort();
-            }
-            if link.app.is_some() && link.started.elapsed() > Duration::from_secs(20) {
-                socket.abort();
-            }
-            if socket.can_send() && !link.write_closed && link.app.is_none() {
+            if socket.can_send() && !link.write_closed && link.pending.is_none() {
                 let available = (socket.send_capacity() - socket.send_queue()).min(16384);
                 let mut data = vec![0; available];
                 let mut buf = ReadBuf::new(&mut data);
@@ -1049,7 +787,7 @@ impl Actor {
                     Poll::Pending => {}
                 }
             }
-            if socket.can_recv() && link.app.is_none() {
+            if socket.can_recv() && link.pending.is_none() {
                 let _ =
                     socket.recv(
                         |data| match Pin::new(&mut link.pipe).poll_write(&mut cx, data) {
@@ -1064,7 +802,7 @@ impl Actor {
             }
             if !socket.may_recv()
                 && !link.read_closed
-                && link.app.is_none()
+                && link.pending.is_none()
                 && Pin::new(&mut link.pipe).poll_shutdown(&mut cx).is_ready()
             {
                 link.read_closed = true;
@@ -1073,8 +811,8 @@ impl Actor {
             // still queued behind a full application pipe. Preserve them until
             // the application drains them (or drops its read side).
             if socket.state() == State::Closed && (!socket.can_recv() || link.read_closed) {
-                if let Some(result) = link.connected.take() {
-                    let _ = result.send(Err(anyhow!("TCP connection refused or closed")));
+                if let Some((_, Delivery::Dial(result))) = link.pending.take() {
+                    let _ = result.send(Err(Error::ConnectionRefused));
                 }
                 remove.push(index);
             }
@@ -1086,6 +824,9 @@ impl Actor {
     }
     async fn advertise(&mut self) {
         self.last_advertise = Instant::now();
+        if self.relay_only {
+            return;
+        }
         let payload = protocol::encode_call_me_maybe(&self.endpoints);
         let keys = self.peers.keys().copied().collect::<Vec<_>>();
         for key in keys {
@@ -1186,6 +927,9 @@ impl Actor {
         }
     }
     async fn udp_packet(&mut self, data: &[u8], source: SocketAddr) {
+        if self.relay_only {
+            return;
+        }
         if data.len() >= 20
             && data[0..2] == [1, 1]
             && data[4..8] == [0x21, 0x12, 0xa4, 0x42]
@@ -1224,6 +968,9 @@ impl Actor {
         }
     }
     async fn send_stun(&self) {
+        if self.relay_only {
+            return;
+        }
         let mut packet = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
         packet.extend_from_slice(&self.stun_txid);
         for node in self.region.nodes.iter().take(3) {
@@ -1393,6 +1140,7 @@ impl Device for PacketDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Address, Admission, Client, ClientConfig, Server};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn syn_packet(source: Ipv6Addr, destination: Ipv6Addr, source_port: u16) -> Vec<u8> {
@@ -1417,22 +1165,19 @@ mod tests {
     #[tokio::test]
     async fn invalid_syns_allocate_nothing_and_pending_flows_are_deduplicated() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let called = calls.clone();
-        let config = ServerConfig {
-            on_tcp: Some(Arc::new(move |_| {
-                called.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(
-                    Arc::new(|_| Box::pin(async {}) as Pin<Box<dyn Future<Output = ()> + Send>>)
-                        as TcpHandler,
-                )
-            })),
-            ..Default::default()
-        };
-        let (mut actor, _handle) = Actor::new(Identity::generate(), region, Some(config), None)
-            .await
-            .unwrap();
-        let source = protocol::tc_addr_for_key(&Identity::generate().public());
+        let (mut actor, _handle) = Actor::new(
+            Identity::generate(),
+            region,
+            Some(ServerConfig::default()),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let (tx, rx) = mpsc::channel(ACCEPT_BACKLOG);
+        actor.listeners.insert(1234, tx);
+        let peer = Identity::generate().public_key();
+        let source = protocol::tc_addr_for_key(&peer.0);
         let valid = syn_packet(source, actor.local, 4321);
         let mut checksum = valid.clone();
         checksum[56] ^= 1;
@@ -1460,16 +1205,17 @@ mod tests {
             vec![],
             valid[..30].to_vec(),
         ] {
-            actor.receive_ip(malformed);
+            actor.receive_ip(peer, &malformed);
             assert!(actor.links.is_empty());
         }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        actor.receive_ip(Identity::generate().public_key(), &valid);
+        assert_eq!(rx.capacity(), ACCEPT_BACKLOG);
         for _ in 0..10 {
-            actor.receive_ip(valid.clone());
+            actor.receive_ip(peer, &valid);
         }
         assert_eq!(actor.links.len(), 1);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        actor.receive_ip(syn_packet(source, actor.local, 4322));
+        assert_eq!(rx.capacity(), ACCEPT_BACKLOG - 1);
+        actor.receive_ip(peer, &syn_packet(source, actor.local, 4322));
         assert_eq!(actor.links.len(), 2);
     }
 
@@ -1509,8 +1255,12 @@ mod tests {
         let (mut actor, _handle) = Actor::new(
             Identity::generate(),
             region,
-            Some(ServerConfig::default()),
+            Some(ServerConfig {
+                admission: Admission::Any,
+                ..Default::default()
+            }),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1549,7 +1299,7 @@ mod tests {
     #[tokio::test]
     async fn pending_pings_are_bounded_and_cancellation_reclaims_capacity() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
-        let (mut actor, _handle) = Actor::new(Identity::generate(), region, None, None)
+        let (mut actor, _handle) = Actor::new(Identity::generate(), region, None, None, false)
             .await
             .unwrap();
         let mut receivers = Vec::new();
@@ -1611,6 +1361,7 @@ mod tests {
             region,
             Some(ServerConfig::default()),
             None,
+            false,
         )
         .await
         .unwrap();
@@ -1641,13 +1392,6 @@ mod tests {
     }
 
     #[test]
-    fn nat64_roundtrip() {
-        let addr: SocketAddr = "192.0.2.20:8080".parse().unwrap();
-        assert_eq!(to_ipv6(addr).to_string(), "[64:ff9b::c000:214]:8080");
-        assert_eq!(from_ipv6(to_ipv6(addr)), addr);
-    }
-
-    #[test]
     fn disco_authentication_and_key_separation() {
         let alice = Identity::generate();
         let bob = Identity::generate();
@@ -1664,33 +1408,30 @@ mod tests {
             let (region, _relay) = derp::start_local_relay().await.unwrap();
             let server = Server::start(ServerConfig {
                 region: Some(region),
-                on_tcp: Some(Arc::new(|port| {
-                    (port == 1234).then(|| {
-                        Arc::new(|mut stream: DuplexStream| {
-                            Box::pin(async move {
-                                let mut request = Vec::new();
-                                stream.read_to_end(&mut request).await.unwrap();
-                                stream.write_all(&request).await.unwrap();
-                                stream.shutdown().await.unwrap();
-                            })
-                                as Pin<Box<dyn Future<Output = ()> + Send>>
-                        }) as TcpHandler
-                    })
-                })),
+                admission: Admission::Any,
                 ..Default::default()
             })
             .await
             .unwrap();
+            let mut listener = server.listen(1234).await.unwrap();
+            let echo = tokio::spawn(async move {
+                let mut stream = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await.unwrap();
+                stream.write_all(&request).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
             let client = Client::connect(ClientConfig::new(server.address()).approve_embedded())
                 .await
                 .unwrap();
-            let mut stream = client.dial_tcp_port(1234).await.unwrap();
+            let mut stream = client.dial(1234).await.unwrap();
             let payload: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
             stream.write_all(&payload).await.unwrap();
             stream.shutdown().await.unwrap();
             let mut reply = Vec::new();
             stream.read_to_end(&mut reply).await.unwrap();
             assert_eq!(reply, payload);
+            echo.await.unwrap();
             client.drain_tcp(Duration::from_secs(3)).await.unwrap();
             let mut direct = false;
             for _ in 0..20 {
@@ -1722,44 +1463,31 @@ mod tests {
     async fn closed_tcp_retains_received_data_until_application_reads() {
         tokio::time::timeout(Duration::from_secs(15), async {
             let (region, _relay) = derp::start_local_relay().await.unwrap();
-            let (close_tx, close_rx) = oneshot::channel();
-            let (read_tx, read_rx) = oneshot::channel();
-            let (result_tx, result_rx) = oneshot::channel();
-            let controls = Arc::new(std::sync::Mutex::new(Some((close_rx, read_rx, result_tx))));
-            let handler: TcpHandler = Arc::new(move |mut stream| {
-                let (close, read, result) = controls.lock().unwrap().take().unwrap();
-                Box::pin(async move {
-                    close.await.unwrap();
-                    stream.shutdown().await.unwrap();
-                    read.await.unwrap();
-                    let mut data = Vec::new();
-                    stream.read_to_end(&mut data).await.unwrap();
-                    let _ = result.send(data);
-                })
-            });
             let server = Server::start(ServerConfig {
                 region: Some(region),
-                on_tcp: Some(Arc::new(move |_| Some(handler.clone()))),
+                admission: Admission::Any,
                 ..Default::default()
             })
             .await
             .unwrap();
+            let mut listener = server.listen(1234).await.unwrap();
             let client = Client::connect(ClientConfig::new(server.address()).approve_embedded())
                 .await
                 .unwrap();
-            let mut stream = client.dial_tcp_port(1234).await.unwrap();
+            let mut stream = client.dial(1234).await.unwrap();
+            let mut peer = listener.accept().await.unwrap();
             // More than one application buffer, so unread bytes remain in the
             // TCP receive queue until after its close handshake completes.
             let payload = vec![37; BUFFER_SIZE + BUFFER_SIZE / 2];
             stream.write_all(&payload).await.unwrap();
             stream.shutdown().await.unwrap();
             client.drain_tcp(Duration::from_secs(5)).await.unwrap();
-            close_tx.send(()).unwrap();
+            peer.shutdown().await.unwrap();
             let mut reply = Vec::new();
             stream.read_to_end(&mut reply).await.unwrap();
             client.drain_tcp(Duration::from_secs(5)).await.unwrap();
-            read_tx.send(()).unwrap();
-            let received = result_rx.await.unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
             assert_eq!(received.len(), payload.len(), "received data was truncated");
             assert!(received == payload, "received data was corrupted");
             client.close().await;
@@ -1775,7 +1503,7 @@ mod tests {
         let allowed = Identity::generate();
         let server = Server::start(ServerConfig {
             region: Some(region),
-            allowed_clients: vec![allowed.public()],
+            admission: Admission::Only([allowed.public_key()].into()),
             ..Default::default()
         })
         .await

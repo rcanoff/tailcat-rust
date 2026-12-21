@@ -5,13 +5,10 @@
 //!
 //! These encodings are intentionally independent of the networking backend.
 use crate::Error;
+use crate::wire::{open_box, seal_box};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ciborium::Value;
-use crypto_box::{
-    PublicKey, SalsaBox, SecretKey,
-    aead::{Aead, AeadCore},
-};
 use hmac::{Hmac, Mac};
 use rand::{RngCore, rngs::OsRng, seq::SliceRandom};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -668,28 +665,6 @@ pub fn tc_addr_for_key(key: &[u8; 32]) -> Ipv6Addr {
     Ipv6Addr::from(raw)
 }
 
-pub fn nat64_addr(addr: IpAddr) -> Ipv6Addr {
-    match addr {
-        IpAddr::V6(a) => a,
-        IpAddr::V4(a) => {
-            let mut raw = [0; 16];
-            raw[..4].copy_from_slice(&[0, 0x64, 0xff, 0x9b]);
-            raw[12..].copy_from_slice(&a.octets());
-            Ipv6Addr::from(raw)
-        }
-    }
-}
-
-#[cfg(test)]
-pub fn unmap_nat64(addr: Ipv6Addr) -> IpAddr {
-    let raw = addr.octets();
-    if raw[..12] == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
-        IpAddr::from([raw[12], raw[13], raw[14], raw[15]])
-    } else {
-        IpAddr::V6(addr)
-    }
-}
-
 pub fn encode_meow_ping(node: &[u8; 32], disco: &[u8; 32]) -> Vec<u8> {
     let mut b = b"meow\x01".to_vec();
     b.extend_from_slice(node);
@@ -714,32 +689,6 @@ pub fn parse_meow_ping(b: &[u8]) -> Option<([u8; 32], [u8; 32])> {
         return None;
     }
     Some((b[5..37].try_into().ok()?, disco))
-}
-
-/// NaCl's Curve25519/XSalsa20/Poly1305 box, including the 24-byte nonce.
-pub fn seal_box(private: &[u8; 32], public: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>> {
-    if *private == [0; 32] || *public == [0; 32] {
-        bail!("cannot seal with zero key");
-    }
-    let cipher = SalsaBox::new(&PublicKey::from(*public), &SecretKey::from(*private));
-    let nonce = SalsaBox::generate_nonce(&mut OsRng);
-    let mut out = nonce.to_vec();
-    out.extend(
-        cipher
-            .encrypt(&nonce, payload)
-            .map_err(|_| anyhow!("NaCl box encryption failed"))?,
-    );
-    Ok(out)
-}
-
-pub fn open_box(private: &[u8; 32], public: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>> {
-    if *private == [0; 32] || *public == [0; 32] || payload.len() < 40 {
-        bail!("invalid NaCl box");
-    }
-    let cipher = SalsaBox::new(&PublicKey::from(*public), &SecretKey::from(*private));
-    cipher
-        .decrypt(payload[..24].into(), &payload[24..])
-        .map_err(|_| anyhow!("NaCl box authentication failed"))
 }
 
 pub fn seal_disco(key: &Identity, peer_disco: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>> {
@@ -1069,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_and_nat64_roundtrips() {
+    fn endpoint_roundtrips() {
         let endpoints = [
             "192.0.2.1:1234".parse().unwrap(),
             "[2001:db8::1]:2345".parse().unwrap(),
@@ -1078,9 +1027,6 @@ mod tests {
             parse_call_me_maybe(&encode_call_me_maybe(&endpoints)).collect::<Vec<_>>(),
             endpoints
         );
-        let ip: IpAddr = "192.0.2.1".parse().unwrap();
-        assert_eq!(nat64_addr(ip).to_string(), "64:ff9b::c000:201");
-        assert_eq!(unmap_nat64(nat64_addr(ip)), ip);
         assert_eq!(tc_addr_for_key(&[0; 32]).to_string(), "fd7a:115c:a1e0::");
     }
 

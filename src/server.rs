@@ -1,0 +1,122 @@
+// Copyright (c) 2020 Tailscale Inc & contributors.
+// SPDX-License-Identifier: BSD-3-Clause
+// Adapted from spullara/tailcat-rs b24e19b; see THIRD_PARTY_NOTICES.md.
+use crate::{
+    Address, Error, Identity, Listener, PeerKey, Region, Result, RuntimeStatus,
+    protocol::{self, ConnInfo},
+    runtime::{Actor, Command, Handle, connection_error},
+};
+use std::{collections::BTreeSet, net::Ipv6Addr, time::Duration};
+use tokio::sync::oneshot;
+
+/// The default is an empty allowlist. Accepting any authenticated peer is explicit.
+#[derive(Clone)]
+pub enum Admission {
+    Only(BTreeSet<PeerKey>),
+    Any,
+}
+impl Default for Admission {
+    fn default() -> Self {
+        Self::Only(BTreeSet::new())
+    }
+}
+impl Admission {
+    pub(crate) fn permits(&self, peer: PeerKey) -> bool {
+        match self {
+            Self::Only(peers) => peers.contains(&peer),
+            Self::Any => true,
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct ServerConfig {
+    pub key: Option<Identity>,
+    pub preshared_key: Option<[u8; 32]>,
+    pub disable_preshared_key: bool,
+    pub region: Option<Region>,
+    pub region_id: i64,
+    pub derp_map_url: Option<String>,
+    pub admission: Admission,
+    pub relay_only: bool,
+}
+
+pub struct Server {
+    handle: Handle,
+    info: ConnInfo,
+}
+impl Server {
+    pub async fn start(mut config: ServerConfig) -> crate::Result<Self> {
+        let key = config.key.take().unwrap_or_default();
+        if config.preshared_key == Some([0; 32])
+            || (config.disable_preshared_key && config.preshared_key.is_some())
+        {
+            return Err(Error::InvalidKey);
+        }
+        if config.region_id < 0 || (config.region_id != 0 && config.region.is_some()) {
+            return Err(Error::InvalidRegion);
+        }
+        let psk = (!config.disable_preshared_key)
+            .then(|| config.preshared_key.unwrap_or_else(rand::random));
+        config.preshared_key = psk;
+        let mut info = ConnInfo {
+            preshared_key: psk,
+            server_public: key.public(),
+            server_disco_public: Some(key.discovery_key()),
+            region: config.region.take().into_iter().collect(),
+            region_id: if config.region_id == 0 {
+                -1
+            } else {
+                config.region_id
+            },
+        };
+        if !info.region.is_empty() {
+            info.region_id = 0;
+        }
+        info.expand(config.derp_map_url.as_deref(), true)
+            .await
+            .map_err(|_| Error::MapUnavailable)?;
+        let region = if info.region_id > 0 {
+            info.region.pop().ok_or(Error::InvalidRegion)?
+        } else {
+            info.region.first().ok_or(Error::InvalidRegion)?.clone()
+        };
+        region.validate()?;
+        if !info.region.is_empty() {
+            info.addr().map_err(|_| Error::InvalidAddress)?;
+        }
+        let relay_only = config.relay_only;
+        let handle = Actor::start(key, region, Some(config), None, relay_only)
+            .await
+            .map_err(connection_error)?;
+        Ok(Self { handle, info })
+    }
+    /// Claim a port, or use zero to choose an available port.
+    pub async fn listen(&self, port: u16) -> Result<Listener> {
+        let (result, rx) = oneshot::channel();
+        self.handle
+            .commands
+            .send(Command::Listen { port, result })
+            .await
+            .map_err(|_| Error::Closed)?;
+        rx.await.map_err(|_| Error::Closed)?
+    }
+    pub fn address(&self) -> Address {
+        Address(self.info.clone())
+    }
+    pub fn public_key(&self) -> PeerKey {
+        PeerKey(self.info.server_public)
+    }
+    pub fn addr(&self) -> Ipv6Addr {
+        protocol::tc_addr_for_key(&self.info.server_public)
+    }
+    pub async fn status(&self) -> Result<RuntimeStatus> {
+        self.handle.status().await
+    }
+    pub async fn drain_tcp(&self, timeout: Duration) -> Result<()> {
+        self.handle.drain(timeout).await
+    }
+    pub async fn close(&self) {
+        self.handle.close().await;
+    }
+}
