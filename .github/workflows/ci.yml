@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install 1.91.0 --profile minimal
+      - run: cargo +1.91.0 check --locked --lib
+      - name: Require a single library and no binary
+        run: |
+          cargo +1.91.0 metadata --locked --no-deps --format-version 1 |
+            jq -e '[.packages[].targets[].kind[] | select(. == "lib" or . == "bin")] == ["lib"]'
+      - name: Check distribution contents
+        run: |
+          cargo +1.91.0 package --locked --list > "$RUNNER_TEMP/package-files"
+          grep -Fx LICENSE "$RUNNER_TEMP/package-files"
+          grep -Fx THIRD_PARTY_NOTICES.md "$RUNNER_TEMP/package-files"
+          if grep '^interop/' "$RUNNER_TEMP/package-files"; then exit 1; fi
+
+  reference:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: interop/go/go.mod
+          cache: false
+      - name: Check Tailcat reference version
+        working-directory: interop/go
+        run: |
+          test "$(go list -m github.com/tailscale/tailcat)" = 'github.com/tailscale/tailcat v0.8.0'
