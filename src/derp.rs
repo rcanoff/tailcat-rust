@@ -156,9 +156,9 @@ async fn relay_targets(node: &Node) -> Result<Vec<SocketAddr>> {
 async fn tcp_connect(node: &Node) -> Result<TcpStream> {
     let targets = relay_targets(node).await?;
     // Racing v4/v6 avoids serial delays on hosts with broken IPv6 routes.
-    let mut attempts = tokio::task::JoinSet::new();
+    let mut attempts = futures_util::stream::FuturesUnordered::new();
     for (index, target) in targets.into_iter().enumerate() {
-        attempts.spawn(async move {
+        attempts.push(async move {
             if index > 0 {
                 sleep(Duration::from_millis(100 * index as u64)).await;
             }
@@ -166,8 +166,8 @@ async fn tcp_connect(node: &Node) -> Result<TcpStream> {
         });
     }
     let mut error = None;
-    while let Some(result) = attempts.join_next().await {
-        match result? {
+    while let Some(result) = attempts.next().await {
+        match result {
             Ok(stream) => {
                 stream.set_nodelay(true)?;
                 return Ok(stream);

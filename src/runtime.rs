@@ -191,8 +191,10 @@ struct Link {
     write_closed: bool,
     read_closed: bool,
     started: Instant,
+    received_fin: bool,
     control: StreamControl,
     recover_by: Option<Instant>,
+    recovery_packet: Option<(usize, usize)>,
 }
 struct Peer {
     key: [u8; 32],
@@ -229,7 +231,6 @@ pub(crate) struct Actor {
     cancel: CancellationToken,
     relay: derp::DerpConnection,
     network: Network,
-    next_port: u16,
     start: Instant,
     last_timers: Instant,
     last_advertise: Instant,
@@ -240,6 +241,7 @@ pub(crate) struct Actor {
     last_stun: Instant,
     last_registration: Instant,
     recovery_timeout: Duration,
+    bind_retry: Option<(Instant, u8)>,
 }
 impl Actor {
     pub(crate) async fn start(
@@ -305,7 +307,7 @@ impl Actor {
             cancel: cancel.clone(),
             relay,
             network,
-            next_port: 32768,
+            bind_retry: None,
             start: Instant::now(),
             last_timers: Instant::now(),
             last_advertise: Instant::now() - Duration::from_secs(60),
@@ -340,14 +342,7 @@ impl Actor {
             return;
         }
         let index = (self.peers.len() + 1) as u32;
-        let tunnel = Tunn::new(
-            self.key.0.into(),
-            key.into(),
-            self.preshared_key,
-            Some(25),
-            index,
-            None,
-        );
+        let tunnel = fresh_tunnel(&self.key, key, self.preshared_key, index);
         self.paths.set(PeerKey(key), None);
         self.peers.insert(
             key,
@@ -441,9 +436,16 @@ impl Actor {
     }
     async fn rebind(&mut self) -> crate::Result<()> {
         self.probes.clear();
-        for peer in self.peers.values_mut() {
+        for (index, peer) in self.peers.values_mut().enumerate() {
             self.paths.set(PeerKey(peer.key), None);
             peer.candidates = Candidates::default();
+            // A packet queued on the previous network must never prove
+            // recovery. Keep identity and TCP state but require a new, mutual
+            // WireGuard handshake before an interrupted flow can make progress.
+            if self.links.iter().any(|link| link.peer == PeerKey(peer.key)) {
+                peer.tunnel =
+                    fresh_tunnel(&self.key, peer.key, self.preshared_key, (index + 1) as u32);
+            }
         }
         // A second wake must not extend an existing recovery deadline. Active
         // TCP keepalives test each flow; no application payload is resubmitted.
@@ -452,21 +454,36 @@ impl Actor {
             let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
             if !matches!(socket.state(), State::Closed | State::TimeWait) {
                 link.recover_by.get_or_insert(now + self.recovery_timeout);
+                link.recovery_packet = None;
                 socket.set_keep_alive(Some(smoltcp::time::Duration::from_millis(500)));
             }
         }
         self.relay.refresh();
         self.network.lookups.shutdown().await;
+        self.bind_network(0).await
+    }
+    async fn bind_network(&mut self, attempt: u8) -> crate::Result<()> {
         let mode = self.network.mode;
-        let bound = Network::bind(mode).await;
-        let failed = bound.is_err();
-        self.network = bound.unwrap_or_else(|_| Network::empty(mode));
-        self.last_stun = now - Duration::from_secs(60);
-        self.last_advertise = self.last_stun;
-        if failed {
-            Err(Error::NetworkUnavailable)
-        } else {
-            Ok(())
+        match Network::bind(mode).await {
+            Ok(network) => {
+                self.network = network;
+                self.bind_retry = None;
+                self.last_stun = Instant::now() - Duration::from_secs(60);
+                self.last_advertise = self.last_stun;
+                Ok(())
+            }
+            Err(_) => {
+                // A wake can precede usable local interfaces. Keep the relay
+                // usable and retry locally without extending any flow deadline.
+                self.network = Network::empty(mode);
+                self.bind_retry = (attempt < 7).then(|| {
+                    (
+                        Instant::now() + Duration::from_millis(100 << attempt),
+                        attempt + 1,
+                    )
+                });
+                Err(Error::NetworkUnavailable)
+            }
         }
     }
     // A restarted server has the same identity but has forgotten our discovery
@@ -547,8 +564,15 @@ impl Actor {
                 let peer = self.server.expect("dial is client-only");
                 let target = IpEndpoint::new(protocol::tc_addr_for_key(&peer).into(), remote);
                 let local = loop {
-                    let port = self.next_port;
-                    self.next_port = port.checked_add(1).unwrap_or(32768);
+                    // Randomize the first port across processes; within this
+                    // process don't restart the sequence with each endpoint.
+                    use std::sync::{
+                        LazyLock,
+                        atomic::{AtomicU16, Ordering},
+                    };
+                    static NEXT_PORT: LazyLock<AtomicU16> =
+                        LazyLock::new(|| AtomicU16::new(rand::random()));
+                    let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed) | 0x8000;
                     if !self.links.iter().any(|link| link.flow.0.port == port) {
                         break IpEndpoint::new(self.local.into(), port);
                     }
@@ -742,6 +766,8 @@ impl Actor {
             _slot: slot,
             write_closed: false,
             read_closed: false,
+            received_fin: false,
+            recovery_packet: None,
             started: Instant::now(),
             control,
             recover_by: None,
@@ -784,10 +810,8 @@ impl Actor {
                     .iter_mut()
                     .find(|l| l.flow == flow && l.recover_by.is_some())
             {
-                link.recover_by = None;
-                self.sockets
-                    .get_mut::<tcp::Socket>(link.socket)
-                    .set_keep_alive(None);
+                let socket = self.sockets.get::<tcp::Socket>(link.socket);
+                link.recovery_packet = Some((socket.send_queue(), socket.recv_queue()));
             }
             if self.policy.is_some()
                 && tcp.control == TcpControl::Syn
@@ -836,6 +860,11 @@ impl Actor {
         }
     }
     async fn tick(&mut self) {
+        if let Some((at, attempt)) = self.bind_retry
+            && at <= Instant::now()
+        {
+            let _ = self.bind_network(attempt).await;
+        }
         self.listeners.retain(|_, q| !q.tx.is_closed());
         let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
         self.poll_tcp(now);
@@ -897,7 +926,7 @@ impl Actor {
         if self.last_advertise.elapsed() > Duration::from_secs(5) {
             self.advertise().await;
         }
-        if self.last_stun.elapsed() >= Duration::from_secs(25) {
+        if self.network.v4.is_some() && self.last_stun.elapsed() >= Duration::from_secs(25) {
             self.last_stun = Instant::now();
             self.network.resolve(&self.region);
         }
@@ -921,12 +950,32 @@ impl Actor {
         let mut discard_invalid = false;
         for (index, link) in self.links.iter_mut().enumerate() {
             let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
+            link.received_fin |= matches!(
+                socket.state(),
+                State::CloseWait | State::Closing | State::LastAck | State::TimeWait
+            );
+            // Inspect smoltcp after ingress, never declare recovery in the raw
+            // packet parser. For an idle flow the authenticated post-wake
+            // keepalive reply suffices; queued writes need actual TCP progress.
+            if let Some((tx, rx)) = link.recovery_packet.take()
+                && !matches!(
+                    socket.state(),
+                    State::Closed | State::SynSent | State::SynReceived | State::Listen
+                )
+                && (tx == 0
+                    || socket.send_queue() < tx
+                    || socket.recv_queue() > rx
+                    || link.received_fin)
+            {
+                link.recover_by = None;
+                socket.set_keep_alive(None);
+            }
             let timed_out = link
                 .recover_by
                 .is_some_and(|deadline| Instant::now() >= deadline);
             let reset = socket.state() == State::Closed
                 && link.pending.is_none()
-                && !link.write_closed
+                && !link.received_fin
                 && !link.read_closed;
             if timed_out || reset {
                 link.control.abort(if timed_out {
@@ -1212,6 +1261,10 @@ impl Actor {
     }
 }
 
+fn fresh_tunnel(key: &Identity, remote: [u8; 32], psk: Option<[u8; 32]>, index: u32) -> Tunn {
+    Tunn::new(key.0.into(), remote.into(), psk, Some(25), index, None)
+}
+
 fn new_socket() -> tcp::Socket<'static> {
     let mut socket = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; TCP_RX]),
@@ -1344,6 +1397,67 @@ mod tests {
         while let Some(packet) = from.device.outgoing.pop_front() {
             to.receive_ip(from.key.public_key(), &packet);
         }
+    }
+
+    #[tokio::test]
+    async fn reset_after_local_fin_is_not_end_of_response() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let _request = listener.try_accept().unwrap();
+        let retired = server.links.pop().unwrap();
+        server.sockets.remove(retired.socket);
+        app.shutdown().await.unwrap();
+        forward(&mut client, &mut server, 5);
+        forward(&mut server, &mut client, 6);
+        client.poll_tcp(SmolInstant::from_millis(7));
+        assert_eq!(
+            app.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delayed_pre_wake_wireguard_ack_cannot_cancel_the_deadline() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let _peer = listener.try_accept().unwrap();
+        app.write_u8(42).await.unwrap();
+        forward(&mut client, &mut server, 5);
+        server.poll_tcp(SmolInstant::from_millis(6));
+        let ack = server.device.outgoing.pop_front().unwrap();
+        let server_key = server.key.public();
+        let client_key = client.key.public();
+        client.add_peer(server_key, server.key.discovery_key());
+        server.add_peer(client_key, client.key.discovery_key());
+        let from = &mut server.peers.get_mut(&client_key).unwrap().tunnel;
+        let to = &mut client.peers.get_mut(&server_key).unwrap().tunnel;
+        let (mut a, mut b) = ([0; 2048], [0; 2048]);
+        let TunnResult::WriteToNetwork(init) = from.format_handshake_initiation(&mut a, false)
+        else {
+            panic!()
+        };
+        let TunnResult::WriteToNetwork(response) = to.decapsulate(None, init, &mut b) else {
+            panic!()
+        };
+        let TunnResult::WriteToNetwork(proof) = from.decapsulate(None, response, &mut a) else {
+            panic!()
+        };
+        let _ = to.decapsulate(None, proof, &mut b);
+        let TunnResult::WriteToNetwork(delayed) = from.encapsulate(&ack, &mut a) else {
+            panic!()
+        };
+        client.recovery_timeout = Duration::ZERO;
+        client.rebind().await.unwrap();
+        client.incoming(server_key, delayed.to_vec(), None).await;
+        client.poll_tcp(SmolInstant::from_millis(7));
+        let result = tokio::time::timeout(Duration::from_secs(1), app.read_u8())
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

@@ -30,10 +30,50 @@ async fn reuse(port: u16) {
         .expect("endpoint still holds its UDP port");
 }
 
+// Only advertise loopback through real STUN. Holding replies across a wake
+// makes the relay-only interval observable without racing a fresh UDP probe.
+async fn gated_stun(
+    region: &mut tailcat_rust::Region,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    region.nodes[0].stun_port = socket.local_addr().unwrap().port().into();
+    let (enable, mut enabled) = tokio::sync::watch::channel(true);
+    let task = tokio::spawn(async move {
+        let mut response = [0; 32];
+        loop {
+            let (n, src) = socket.recv_from(&mut response).await.unwrap();
+            assert_eq!(n, 20);
+            if enabled.wait_for(|ready| *ready).await.is_err() {
+                break;
+            }
+            response[..4].copy_from_slice(&[1, 1, 0, 12]);
+            response[20..26].copy_from_slice(&[0, 32, 0, 8, 0, 1]);
+            response[26..28].copy_from_slice(&(src.port() ^ 0x2112).to_be_bytes());
+            response[28..].copy_from_slice(&(0x7f000001u32 ^ 0x2112a442).to_be_bytes());
+            socket.send_to(&response, src).await.unwrap();
+        }
+    });
+    (enable, task)
+}
+async fn direct(client: &Client, server: &Server, client_port: u16, server_port: u16) {
+    loop {
+        if matches!(client.path(server.public_key()),Some(Path::Direct(addr)) if addr.port()==server_port)
+            && matches!(server.path(client.public_key()),Some(Path::Direct(addr)) if addr.port()==client_port)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn wake_rebinds_both_endpoints_preserves_identity_and_does_not_replay() {
-    timeout(Duration::from_secs(12), async {
-        let (region, _relay) = support::start_local_relay().await.unwrap();
+    timeout(Duration::from_secs(20), async {
+        let (mut region, _relay) = support::start_local_relay().await.unwrap();
+        let (enable, stun) = gated_stun(&mut region).await;
         let server = Server::start(server_config(region)).await.unwrap();
         let mut listener = server.listen(1234).await.unwrap();
         let client = Client::connect(client_config(&server)).await.unwrap();
@@ -45,6 +85,8 @@ async fn wake_rebinds_both_endpoints_preserves_identity_and_does_not_replay() {
         assert_eq!(&received, b"first");
         let old_c = client.status().await.unwrap().udp_port.unwrap();
         let old_s = server.status().await.unwrap().udp_port.unwrap();
+        direct(&client, &server, old_c, old_s).await;
+        enable.send(false).unwrap();
         client.network_changed().await.unwrap();
         reuse(old_c).await;
         server.network_changed().await.unwrap();
@@ -63,6 +105,9 @@ async fn wake_rebinds_both_endpoints_preserves_identity_and_does_not_replay() {
         b.write_all(b"reply").await.unwrap();
         a.read_exact(&mut received).await.unwrap();
         assert_eq!(&received, b"reply");
+        enable.send(true).unwrap();
+        direct(&client, &server, c, s).await;
+        stun.abort();
         let _fresh = client.dial(1234).await.unwrap();
         assert_eq!(
             listener.accept().await.unwrap().peer_key(),
@@ -108,6 +153,33 @@ async fn a_fresh_dial_renegotiates_after_same_key_server_restart() {
         );
         client.close().await.unwrap();
         restarted.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn restarting_a_client_does_not_collide_with_its_old_live_flow() {
+    timeout(Duration::from_secs(10), async {
+        let (region, _relay) = support::start_local_relay().await.unwrap();
+        let server = Server::start(server_config(region)).await.unwrap();
+        let mut listener = server.listen(1234).await.unwrap();
+        let config = client_config(&server);
+        let identity = config.identity.clone();
+        let client = Client::connect(config).await.unwrap();
+        let _old = client.dial(1234).await.unwrap();
+        let previous = listener.accept().await.unwrap();
+        client.close().await.unwrap();
+        let mut config = client_config(&server);
+        config.identity = identity;
+        let client = Client::connect(config).await.unwrap();
+        let mut fresh = client.dial(1234).await.unwrap();
+        let mut request = listener.accept().await.unwrap();
+        assert_eq!(request.peer_key(), previous.peer_key());
+        fresh.write_u8(42).await.unwrap();
+        assert_eq!(request.read_u8().await.unwrap(), 42);
+        client.close().await.unwrap();
+        server.close().await.unwrap();
     })
     .await
     .unwrap();
