@@ -3,7 +3,9 @@
 // Adapted from spullara/tailcat-rs b24e19b; see THIRD_PARTY_NOTICES.md.
 //! Native DERP v2 client. A connection authenticates with the WireGuard node key.
 //! Datagram channels survive relay reconnections; delivery remains best effort.
-use crate::protocol::{Identity, Node, Region, open_box, seal_box};
+#[cfg(test)]
+use crate::wire;
+use crate::{Identity, Node, Region, wire::*};
 use anyhow::{Context, Result, anyhow, bail};
 use rand::{RngCore, rngs::OsRng};
 use rustls::{
@@ -27,11 +29,6 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout},
 };
-
-pub type Packet = ([u8; 32], Vec<u8>);
-const MAX_PACKET: usize = 64 << 10;
-const MAX_FRAME: usize = (1 << 20) + 64;
-const DERP_MAGIC: &[u8] = b"DERP\xf0\x9f\x94\x91";
 
 pub struct DerpConnection {
     pub outgoing: mpsc::Sender<Packet>,
@@ -349,44 +346,6 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(u8, Vec<u8>)> {
-    let kind = reader.read_u8().await?;
-    let length = reader.read_u32().await? as usize;
-    if length > MAX_FRAME {
-        bail!("DERP frame too large: {length}");
-    }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).await?;
-    Ok((kind, body))
-}
-
-pub async fn write_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    kind: u8,
-    body: &[u8],
-) -> Result<()> {
-    if body.len() > MAX_FRAME {
-        bail!("DERP frame too large: {}", body.len());
-    }
-    let mut header = [kind, 0, 0, 0, 0];
-    header[1..].copy_from_slice(&(body.len() as u32).to_be_bytes());
-    timeout(Duration::from_secs(10), async {
-        writer.write_all(&header).await?;
-        writer.write_all(body).await?;
-        writer.flush().await
-    })
-    .await
-    .context("DERP write timed out")??;
-    Ok(())
-}
-
-struct ReaderTask(JoinHandle<()>);
-impl Drop for ReaderTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 async fn relay_session(
     stream: RelayStream,
     outgoing: &mut mpsc::Receiver<Packet>,
@@ -533,6 +492,7 @@ async fn relay_loop(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/relay.rs"]
 mod local;
 #[cfg(test)]
 pub(crate) use local::start_local_relay;
