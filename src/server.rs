@@ -19,6 +19,8 @@ pub struct ServerConfig {
     pub derp_map_url: Option<String>,
     pub admission: Admission,
     pub udp: crate::UdpMode,
+    /// Local TCP buffer capacity per direction for each incoming stream (default: 1 MiB).
+    pub tcp_buffer_size: crate::TcpBufferSize,
     /// Require this HTTP CONNECT proxy for relay and map requests. This
     /// overrides the UDP setting: neither direct probes nor STUN are sent.
     pub http_proxy: Option<std::net::SocketAddr>,
@@ -73,9 +75,18 @@ impl Server {
             info.addr().map_err(|_| Error::InvalidAddress)?;
         }
         let recovery_timeout = config.recovery_timeout;
-        let handle = Actor::start(key, region, Some(config), None, route, recovery_timeout)
-            .await
-            .map_err(connection_error)?;
+        let tcp_buffer_size = config.tcp_buffer_size;
+        let handle = Actor::start(
+            key,
+            region,
+            Some(config),
+            None,
+            route,
+            recovery_timeout,
+            tcp_buffer_size,
+        )
+        .await
+        .map_err(connection_error)?;
         Ok(Self { handle, info })
     }
     /// Claim a port, or use zero to choose an available port.

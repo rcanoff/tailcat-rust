@@ -5,16 +5,13 @@
 //! Application streams are bounded duplex pipes; TCP FIN is propagated independently
 //! in each direction, and drain waits for outstanding packets before shutdown.
 use crate::{
-    Error, Listener, Path, PeerKey, ServerConfig, Stream, UdpMode,
+    Error, Listener, Path, PeerKey, ServerConfig, Stream, TcpBufferSize, UdpMode,
     admission::Policy,
     derp,
     discovery::{Candidates, MAX_CANDIDATES, Network, PROBE_TTL, Paths, Route, usable_endpoint},
     listener::Queue,
     protocol::{self, ConnInfo, DISCO_MAGIC, Identity, Region, open_disco, seal_disco},
-    stream::{
-        PipeReady, StreamControl,
-        limits::{MAX_CONNECTIONS, TCP_RX, TCP_TX},
-    },
+    stream::{PipeReady, StreamControl, limits::MAX_CONNECTIONS},
 };
 use anyhow::{Context as _, Result, anyhow};
 use boringtun::noise::{Tunn, TunnResult};
@@ -225,6 +222,7 @@ pub(crate) struct Actor {
     device: PacketDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
+    tcp_buffer_size: TcpBufferSize,
     links: Vec<Link>,
     ready: Arc<PipeReady>,
     scratch: Vec<u8>,
@@ -258,8 +256,10 @@ impl Actor {
         server: Option<ConnInfo>,
         route: Route,
         recovery_timeout: Option<Duration>,
+        tcp_buffer_size: TcpBufferSize,
     ) -> Result<Handle> {
-        let (mut actor, mut handle) = Self::new(key, region, config, server, route).await?;
+        let (mut actor, mut handle) =
+            Self::new(key, region, config, server, route, tcp_buffer_size).await?;
         if let Some(timeout) = recovery_timeout {
             actor.recovery_timeout = actor.recovery_timeout.min(timeout);
         }
@@ -273,6 +273,7 @@ impl Actor {
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
         route: Route,
+        tcp_buffer_size: TcpBufferSize,
     ) -> Result<(Self, Handle)> {
         let relay = derp::connect(&key, &region, config.is_some(), route.proxy).await?;
         let network = Network::bind(route.udp).await.context("bind UDP")?;
@@ -308,6 +309,7 @@ impl Actor {
             device,
             iface,
             sockets: SocketSet::new(vec![]),
+            tcp_buffer_size,
             links: vec![],
             ready: Arc::default(),
             scratch: vec![0; 65536 + 128],
@@ -653,7 +655,7 @@ impl Actor {
                 let target = IpEndpoint::new(protocol::tc_addr_for_key(&peer).into(), remote);
                 let local = self.dial_address(self.next_port);
                 self.next_port = local.port.wrapping_add(1) | 0x8000;
-                let mut socket = new_socket();
+                let mut socket = new_socket(self.tcp_buffer_size);
                 if socket.connect(self.iface.context(), target, local).is_err() {
                     let _ = result.send(Err(Error::ConnectionRefused));
                     return;
@@ -907,7 +909,7 @@ impl Actor {
                 && let Ok(permit) = queue.clone().try_reserve_owned()
                 && let Ok(slot) = self.slots.clone().try_acquire_owned()
             {
-                let mut socket = new_socket();
+                let mut socket = new_socket(self.tcp_buffer_size);
                 if socket.listen(flow.0).is_ok() {
                     self.insert_link(socket, flow, peer, slot, Delivery::Accept { queue, permit });
                 }
@@ -1418,11 +1420,9 @@ fn fresh_tunnel(key: &Identity, remote: [u8; 32], psk: Option<[u8; 32]>, index: 
     Tunn::new(key.0.into(), remote.into(), psk, Some(25), index, None)
 }
 
-fn new_socket() -> tcp::Socket<'static> {
-    let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; TCP_RX]),
-        tcp::SocketBuffer::new(vec![0; TCP_TX]),
-    );
+fn new_socket(size: TcpBufferSize) -> tcp::Socket<'static> {
+    let buffer = || tcp::SocketBuffer::new(vec![0; size as usize]);
+    let mut socket = tcp::Socket::new(buffer(), buffer());
     socket.set_congestion_control(tcp::CongestionControl::Cubic);
     socket.set_nagle_enabled(false);
     socket.set_ack_delay(None);
@@ -1482,6 +1482,19 @@ mod tests {
     use crate::{Address, Admission, Client, ClientConfig, Server};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn tcp_socket_reserves_the_selected_capacity_in_both_directions() {
+        for (size, bytes) in [
+            (TcpBufferSize::KiB128, 128 * 1024),
+            (TcpBufferSize::KiB256, 256 * 1024),
+            (TcpBufferSize::default(), 1024 * 1024),
+        ] {
+            let socket = new_socket(size);
+            assert_eq!(socket.send_capacity(), bytes);
+            assert_eq!(socket.recv_capacity(), bytes);
+        }
+    }
+
     fn syn_packet(source: Ipv6Addr, destination: Ipv6Addr, source_port: u16) -> Vec<u8> {
         let mut bytes = vec![0; 60];
         let mut ip = Ipv6Packet::new_unchecked(bytes.as_mut_slice());
@@ -1517,6 +1530,7 @@ mod tests {
             None,
             None,
             Route::new(UdpMode::Disabled, None),
+            TcpBufferSize::default(),
         )
         .await
         .unwrap();
@@ -1526,6 +1540,7 @@ mod tests {
             Some(ServerConfig::default()),
             None,
             Route::new(UdpMode::Disabled, None),
+            TcpBufferSize::default(),
         )
         .await
         .unwrap();
@@ -1970,6 +1985,7 @@ mod tests {
             Some(ServerConfig::default()),
             None,
             Route::new(UdpMode::Auto, None),
+            TcpBufferSize::default(),
         )
         .await
         .unwrap();
@@ -2061,6 +2077,7 @@ mod tests {
             }),
             None,
             Route::new(UdpMode::Auto, None),
+            TcpBufferSize::default(),
         )
         .await
         .unwrap();
@@ -2108,6 +2125,7 @@ mod tests {
             None,
             None,
             Route::new(UdpMode::Auto, None),
+            TcpBufferSize::default(),
         )
         .await
         .unwrap();
@@ -2171,6 +2189,7 @@ mod tests {
             Some(ServerConfig::default()),
             None,
             Route::new(UdpMode::Auto, None),
+            TcpBufferSize::default(),
         )
         .await
         .unwrap();

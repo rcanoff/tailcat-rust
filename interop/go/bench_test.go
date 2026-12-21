@@ -49,7 +49,7 @@ func BenchmarkTransport(b *testing.B) {
 	ref := measure(b, "reference")
 	for _, role := range []string{"candidate", "candidate-open-tcp"} {
 		s := measure(b, role)
-		if s.CPU > 1 || s.Wakes > 10 || s.Wakes >= ref.Wakes || s.Payload > 256*1024 || s.Payload > ref.Payload || s.CloseMs > 2000 {
+		if s.CPU > 1 || s.Wakes > 10 || s.Wakes >= ref.Wakes || s.Payload > 3200*1024 || s.CloseMs > 2000 {
 			b.Fatalf("%s exceeded a transport budget", role)
 		}
 	}

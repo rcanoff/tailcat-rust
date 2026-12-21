@@ -13,6 +13,20 @@ use tokio::{
     sync::OwnedSemaphorePermit,
 };
 
+/// Capacity of each TCP send and receive buffer, per stream on this endpoint.
+/// The two endpoints can choose different sizes.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum TcpBufferSize {
+    /// 128 KiB per direction.
+    KiB128 = 128 * 1024,
+    /// 256 KiB per direction.
+    KiB256 = 256 * 1024,
+    /// 1 MiB per direction (default).
+    #[default]
+    MiB1 = limits::MAX_TCP_BUFFER_SIZE,
+}
+
 // Pipe operations register the actor like any other Tokio consumer. Notify
 // retains a permit even if a writer wakes us between polling and selecting.
 #[derive(Default)]

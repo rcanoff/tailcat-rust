@@ -55,13 +55,36 @@ A TLS DERP connection bootstraps discovery and carries encrypted WireGuard packe
 - `UdpMode::Auto` advertises interface and STUN candidates. `StunOnly` omits interface addresses but still probes peers. `Disabled` prevents UDP. Setting `http_proxy` to an HTTP CONNECT proxy address requires that proxy for map and relay requests and disables UDP. A refused DERP upgrade can fall back to WebSocket without bypassing the proxy.
 - Call `network_changed().await` after a wake or route change. It invalidates old paths and schedules recovery without waiting for reconnection. Interrupted streams can fail; the recovery window defaults to 60 seconds and may be shortened. The library does not replay application requests.
 - Drop a pending dial to cancel it. Dropping a listener releases its port without closing accepted streams. Use `shutdown` on a stream's writer to send EOF and keep reading. Acknowledge delivery in your protocol; `drain_tcp` is not an application receipt. Await endpoint `close()` for termination and socket release. Drop alone signals cancellation.
-- Each endpoint admits 32 pending and established streams combined. Each listener queues up to 16 accepts. Stream payload storage is capped at 256 KiB per slot (8 MiB total), including TCP buffers and the final receive window. This is not a process memory cap.
+- Each endpoint admits 32 pending and established streams combined. Each listener queues up to 16 accepts.
+
+### TCP buffer size
+
+Each stream defaults to 1 MiB for sending and 1 MiB for receiving. To reduce memory use, set `tcp_buffer_size` on `ClientConfig` before connecting or `ServerConfig` before starting. The two sides can choose independently.
+
+```rust
+use tailcat_rust::{ClientConfig, ServerConfig, TcpBufferSize};
+
+# fn configure(client: &mut ClientConfig, server: &mut ServerConfig) {
+client.tcp_buffer_size = TcpBufferSize::KiB256;
+server.tcp_buffer_size = TcpBufferSize::KiB128;
+# }
+```
+
+| Buffer size per direction | Maximum payload per stream | Maximum across 32 streams |
+| --- | ---: | ---: |
+| `MiB1` (default) | 3,200 KiB | 100 MiB |
+| `KiB256` | 896 KiB | 28 MiB |
+| `KiB128` | 512 KiB | 16 MiB |
+
+These bounds include the application buffers and unread data retained during close. They are not process memory limits. Smaller buffers can reduce throughput on high-latency connections.
 
 ## Compatibility and measurements
 
 The reference matrix checks Go ↔ Rust and same-language pairs with 2 MiB each way, including a response after EOF. Private DERP/STUN tests exercise TLS rejection, proxy policy, IPv4/IPv6 path changes, loss of a direct route and recovery. No arbitrary NAT, Internet relay availability or cloud-agent network policy is guaranteed.
 
 The native transport tests passed on macOS, Linux and Windows. The mixed Go suite runs on Linux CI and was also run locally on macOS. Tests use private fixtures, not the public relay network.
+
+The historical measurements below predate configurable TCP buffers.
 
 | Client → Go v0.8.0 | Idle CPU (% of one core) | Wakes/s | Payload cap/stream | Peak RSS (KiB) | Local shutdown (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |

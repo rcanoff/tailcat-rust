@@ -20,4 +20,4 @@ pub use listener::Listener;
 pub use protocol::{Address, Identity, Node, PeerKey, Region};
 pub use runtime::{PeerStatus, PingResult, RuntimeStatus};
 pub use server::{Server, ServerConfig};
-pub use stream::Stream;
+pub use stream::{Stream, TcpBufferSize};

@@ -13,6 +13,8 @@ pub struct ClientConfig {
     address: Address,
     approved: bool,
     pub udp: crate::UdpMode,
+    /// Local TCP buffer capacity per direction for each dialed stream (default: 1 MiB).
+    pub tcp_buffer_size: crate::TcpBufferSize,
     /// Require this HTTP CONNECT proxy for relay and map requests. This
     /// overrides the UDP setting: neither direct probes nor STUN are sent.
     pub http_proxy: Option<std::net::SocketAddr>,
@@ -29,6 +31,7 @@ impl ClientConfig {
             address,
             approved: false,
             udp: crate::UdpMode::Auto,
+            tcp_buffer_size: crate::TcpBufferSize::default(),
             http_proxy: None,
             recovery_timeout: None,
             identity: Identity::generate(),
@@ -69,6 +72,7 @@ impl Client {
             Some(info),
             route,
             config.recovery_timeout,
+            config.tcp_buffer_size,
         )
         .await
         .map_err(connection_error)?;
