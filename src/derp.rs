@@ -459,7 +459,13 @@ async fn http_headers<R: AsyncRead + Unpin>(stream: &mut R) -> Result<(u16, Stri
         if headers.len() >= 16384 {
             bail!("DERP HTTP headers too large");
         }
-        headers.push(stream.read_u8().await?);
+        match stream.read_u8().await {
+            Ok(byte) => headers.push(byte),
+            // Only a failure before any response is a transport failure.
+            // A partial status or header block must never authorize a retry.
+            Err(_) if !headers.is_empty() => bail!("truncated HTTP response"),
+            Err(error) => return Err(error.into()),
+        }
     }
     let text = String::from_utf8(headers).context("invalid HTTP headers")?;
     let mut status = text

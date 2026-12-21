@@ -75,6 +75,19 @@ func policyProxy(t *testing.T, f *fixture, mode string) *proxyFixture {
 		}
 		n := p.tunnels.Add(1)
 		expected := authority
+		if mode == "truncated" {
+			if r.Host == authority {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\n")
+				return
+			}
+			expected = fmt.Sprintf("[::1]:%d", f.region.Nodes[0].DERPPort)
+		}
 		if mode == "dual-stack" {
 			if r.Host == authority {
 				http.Error(w, "IPv4 unavailable", http.StatusBadGateway)
@@ -173,7 +186,7 @@ func untrustedRelay(t *testing.T) string {
 
 func TestProxy(t *testing.T) {
 	bin := buildPeer(t)
-	for _, mode := range []string{"client", "server", "map", "unapproved", "denied", "invalid-tls", "cancel", "no-ipv4", "no-ipv6", "dual-stack", "slow-first", "reset-alternate", "mapped", "mapped-host"} {
+	for _, mode := range []string{"client", "server", "map", "unapproved", "denied", "invalid-tls", "cancel", "no-ipv4", "no-ipv6", "dual-stack", "truncated", "slow-first", "reset-alternate", "mapped", "mapped-host"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -191,7 +204,7 @@ func TestProxy(t *testing.T) {
 			}
 			addr := server.line(t)
 			switch mode {
-			case "no-ipv4", "no-ipv6", "dual-stack", "slow-first", "reset-alternate", "mapped", "mapped-host":
+			case "no-ipv4", "no-ipv6", "dual-stack", "truncated", "slow-first", "reset-alternate", "mapped", "mapped-host":
 				info, err := tailcat.ParseAddr(tailcat.Addr(addr))
 				if err != nil {
 					t.Fatal("bad invitation")
@@ -206,7 +219,7 @@ func TestProxy(t *testing.T) {
 					node.IPv4, node.IPv6 = "none", "::ffff:127.0.0.1"
 				case "mapped-host":
 					node.HostName, node.IPv4, node.IPv6 = "::ffff:127.0.0.1", "none", ""
-				case "dual-stack", "slow-first", "reset-alternate":
+				case "dual-stack", "truncated", "slow-first", "reset-alternate":
 					node.IPv6 = "::1"
 				}
 				addr = string(info.Addr())
@@ -256,7 +269,7 @@ func TestProxy(t *testing.T) {
 				if p.tunnels.Load() != 0 {
 					t.Fatal("unapproved or family-restricted destination reached proxy")
 				}
-			case "denied":
+			case "denied", "truncated":
 				if p.tunnels.Load() != 1 || p.refused.Load() != 0 {
 					t.Fatal("denied CONNECT was retried or bypassed")
 				}
