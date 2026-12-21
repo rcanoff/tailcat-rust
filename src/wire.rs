@@ -35,15 +35,41 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     kind: u8,
     body: &[u8],
 ) -> Result<()> {
+    write_frame_until(writer, kind, body, std::future::pending()).await
+}
+
+pub(crate) async fn write_frame_until<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    kind: u8,
+    body: &[u8],
+    cancelled: impl Future<Output = ()>,
+) -> Result<()> {
     if body.len() > MAX_FRAME {
         bail!("DERP frame too large: {}", body.len());
     }
     let mut header = [kind, 0, 0, 0, 0];
     header[1..].copy_from_slice(&(body.len() as u32).to_be_bytes());
     timeout(Duration::from_secs(10), async {
-        writer.write_all(&header).await?;
-        writer.write_all(body).await?;
-        writer.flush().await
+        // write() is cancellation-safe. Only a *partially* committed frame
+        // forces the relay session to be discarded on revocation.
+        tokio::pin!(cancelled);
+        let n = tokio::select! {
+            biased;
+            _=&mut cancelled=>return Ok(()),
+            written=writer.write(&header)=>written?,
+        };
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        tokio::select! {
+            biased;
+            _=&mut cancelled=>Err(std::io::ErrorKind::Interrupted.into()),
+            result=async {
+                writer.write_all(&header[n..]).await?;
+                writer.write_all(body).await?;
+                writer.flush().await
+            }=>result,
+        }
     })
     .await
     .context("DERP write timed out")??;

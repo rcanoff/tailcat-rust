@@ -420,13 +420,7 @@ async fn relay_frames(
                 if permit.revoked.is_cancelled(){continue;}
                 if packet.len() > MAX_PACKET { tracing::warn!(length = packet.len(), "discarding oversized DERP packet"); continue; }
                 let mut body = destination.to_vec(); body.extend(packet);
-                // Cancelling mid-frame must also drop this transport. Continuing
-                // it could corrupt framing for unrelated peers.
-                tokio::select! {
-                    biased;
-                    _=permit.revoked.cancelled()=>bail!("relay write cancelled"),
-                    result=write_frame(&mut writer,4,&body)=>result?,
-                }
+                write_frame_until(&mut writer,4,&body,permit.revoked.cancelled()).await?;
             }
             frame = frames_rx.recv() => {
                 let (kind, body) = frame.ok_or_else(|| anyhow!("DERP reader stopped"))??;
@@ -524,6 +518,46 @@ pub(crate) use local::start_local_relay;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_before_header_keeps_the_other_peer_on_the_same_session() {
+        timeout(Duration::from_secs(2), async {
+            let (send, mut outgoing) = mpsc::channel(1);
+            let (incoming, _recv) = mpsc::channel(1);
+            // Exactly one send-packet frame fits. The second header must block.
+            let (stream, mut reader) = tokio::io::duplex(5 + 32 + 1);
+            let mut deadline = None;
+            let (session, ()) = tokio::join!(
+                relay_session(
+                    BufReader::new(Box::new(stream)),
+                    &mut outgoing,
+                    &incoming,
+                    &mut deadline
+                ),
+                async {
+                    let revoked = Arc::new(RelayPermit::default());
+                    send.send(([1; 32], vec![1], Arc::default())).await.unwrap();
+                    send.send(([2; 32], vec![2], revoked.clone()))
+                        .await
+                        .unwrap();
+                    // Capacity one: this enqueue requires the writer to have
+                    // taken the second packet before we invalidate its grant.
+                    send.send(([1; 32], vec![3], Arc::default())).await.unwrap();
+                    revoked.invalidate().await;
+                    drop(send);
+                    for n in [1, 3] {
+                        let (kind, body) = read_frame(&mut reader).await.unwrap();
+                        assert_eq!(kind, 4);
+                        assert_eq!(&body[..32], &[1; 32]);
+                        assert_eq!(&body[32..], &[n]);
+                    }
+                }
+            );
+            session.unwrap();
+        })
+        .await
+        .expect("stalled peer interrupted the shared relay");
+    }
 
     #[tokio::test]
     async fn revoked_packets_do_not_survive_a_stalled_relay_or_reauthorization() {
