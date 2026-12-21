@@ -26,7 +26,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -45,7 +45,10 @@ impl RelayPermit {
         let _idle = self.writing.lock().await;
     }
 }
-type Outbound = ([u8; 32], Vec<u8>, Arc<RelayPermit>);
+pub(crate) enum Outbound {
+    Packet([u8; 32], Vec<u8>, Arc<RelayPermit>),
+    Drain(watch::Sender<()>),
+}
 
 pub struct DerpConnection {
     pub outgoing: mpsc::Sender<Outbound>,
@@ -586,7 +589,16 @@ async fn relay_frames(
     loop {
         tokio::select! {
             packet = outgoing.recv() => {
-                let Some((destination,packet,permit))=packet else{return Ok(());};
+                let (destination, packet, permit) = match packet {
+                    None => return Ok(()),
+                    Some(Outbound::Drain(done)) => {
+                        // write_frame_until flushes every frame before the next
+                        // item is dequeued. This marker never goes on the wire.
+                        let _ = done.send(());
+                        continue;
+                    }
+                    Some(Outbound::Packet(key, bytes, grant)) => (key, bytes, grant),
+                };
                 let _writing=permit.writing.lock().await;
                 if permit.revoked.is_cancelled(){continue;}
                 if packet.len() > MAX_PACKET { tracing::warn!(length = packet.len(), "discarding oversized DERP packet"); continue; }
@@ -690,6 +702,39 @@ pub(crate) use local::start_local_relay;
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn drain_waits_for_the_preceding_frame_on_a_stalled_writer() {
+        let (send, mut outgoing) = mpsc::channel(2);
+        let (incoming, _recv) = mpsc::channel(1);
+        let (stream, mut reader) = tokio::io::duplex(8);
+        let (done, mut flushed) = watch::channel(());
+        send.try_send(Outbound::Packet([1; 32], vec![7; 64], Arc::default()))
+            .unwrap();
+        send.try_send(Outbound::Drain(done)).unwrap();
+        drop(send);
+        let mut deadline = None;
+        let (result, ()) = tokio::join!(
+            relay_session(
+                BufReader::new(Box::new(stream)),
+                &mut outgoing,
+                &incoming,
+                &mut deadline
+            ),
+            async {
+                assert!(
+                    timeout(Duration::from_secs(1), flushed.changed())
+                        .await
+                        .is_err()
+                );
+                let (kind, body) = read_frame(&mut reader).await.unwrap();
+                assert_eq!(kind, 4);
+                assert_eq!(&body[32..], &[7; 64]);
+                flushed.changed().await.unwrap();
+            }
+        );
+        result.unwrap();
+    }
+
     #[tokio::test]
     async fn cancellation_before_header_keeps_the_other_peer_on_the_same_session() {
         timeout(Duration::from_secs(2), async {
@@ -707,13 +752,17 @@ mod tests {
                 ),
                 async {
                     let revoked = Arc::new(RelayPermit::default());
-                    send.send(([1; 32], vec![1], Arc::default())).await.unwrap();
-                    send.send(([2; 32], vec![2], revoked.clone()))
+                    send.send(Outbound::Packet([1; 32], vec![1], Arc::default()))
+                        .await
+                        .unwrap();
+                    send.send(Outbound::Packet([2; 32], vec![2], revoked.clone()))
                         .await
                         .unwrap();
                     // Capacity one: this enqueue requires the writer to have
                     // taken the second packet before we invalidate its grant.
-                    send.send(([1; 32], vec![3], Arc::default())).await.unwrap();
+                    send.send(Outbound::Packet([1; 32], vec![3], Arc::default()))
+                        .await
+                        .unwrap();
                     revoked.invalidate().await;
                     drop(send);
                     for n in [1, 3] {
@@ -737,8 +786,9 @@ mod tests {
             let (incoming, _recv) = mpsc::channel(1);
             let peer = [7; 32];
             let prior = Arc::new(RelayPermit::default());
-            send.try_send((peer, vec![1; 1024], prior.clone())).unwrap();
-            send.try_send((peer, b"queued".to_vec(), prior.clone()))
+            send.try_send(Outbound::Packet(peer, vec![1; 1024], prior.clone()))
+                .unwrap();
+            send.try_send(Outbound::Packet(peer, b"queued".to_vec(), prior.clone()))
                 .unwrap();
             let (stream, mut stalled) = tokio::io::duplex(8);
             let mut deadline = None;
@@ -758,7 +808,7 @@ mod tests {
                 result.is_err(),
                 "a partially written frame requires a fresh session"
             );
-            send.try_send((peer, b"new".to_vec(), Arc::default()))
+            send.try_send(Outbound::Packet(peer, b"new".to_vec(), Arc::default()))
                 .unwrap();
             drop(send);
             let (stream, mut recovered) = tokio::io::duplex(2048);
@@ -915,7 +965,11 @@ mod tests {
         let mut second = connect(&b, &region, true, None).await.unwrap();
         first
             .outgoing
-            .send((b.public(), b"hello".to_vec(), Arc::default()))
+            .send(Outbound::Packet(
+                b.public(),
+                b"hello".to_vec(),
+                Arc::default(),
+            ))
             .await
             .unwrap();
         assert_eq!(
@@ -927,7 +981,11 @@ mod tests {
         );
         second
             .outgoing
-            .send((a.public(), b"world".to_vec(), Arc::default()))
+            .send(Outbound::Packet(
+                a.public(),
+                b"world".to_vec(),
+                Arc::default(),
+            ))
             .await
             .unwrap();
         assert_eq!(

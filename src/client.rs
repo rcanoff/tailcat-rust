@@ -125,6 +125,8 @@ impl Client {
             .map_err(|_| Error::TimedOut)?
             .map_err(|_| Error::Closed)?
     }
+    /// Wait for all local TCP writers to finish and earlier queued relay writes
+    /// to be processed. The timeout covers the whole call, not remote delivery.
     pub async fn drain_tcp(&self, timeout: Duration) -> Result<()> {
         self.handle.drain(timeout).await
     }

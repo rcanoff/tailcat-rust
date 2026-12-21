@@ -35,7 +35,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -107,18 +107,17 @@ impl Handle {
         rx.await.map_err(|_| Error::Closed)
     }
     pub(crate) async fn drain(&self, timeout: Duration) -> crate::Result<()> {
-        let (tx, rx) = oneshot::channel();
-        self.commands
-            .send(Command::Drain(tx))
-            .await
-            .map_err(|_| Error::Closed)?;
-        tokio::time::timeout(timeout, rx)
-            .await
-            .map_err(|_| Error::TimedOut)?
-            .map_err(|_| Error::Closed)?;
-        // Let the final FIN acknowledgement reach the relay writer.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        Ok(())
+        tokio::time::timeout(timeout, async {
+            let (tx, rx) = oneshot::channel();
+            self.commands
+                .send(Command::Drain(tx))
+                .await
+                .map_err(|_| Error::Closed)?;
+            let mut flushed = rx.await.map_err(|_| Error::Closed)?;
+            flushed.changed().await.map_err(|_| Error::Closed)
+        })
+        .await
+        .map_err(|_| Error::TimedOut)?
     }
     pub(crate) async fn network_changed(&self) -> crate::Result<()> {
         let (tx, rx) = oneshot::channel();
@@ -163,7 +162,7 @@ pub(crate) enum Command {
         disco: bool,
         result: oneshot::Sender<Result<PingResult>>,
     },
-    Drain(oneshot::Sender<()>),
+    Drain(oneshot::Sender<watch::Receiver<()>>),
 }
 enum Delivery {
     Dial(oneshot::Sender<crate::Result<Stream>>),
@@ -257,7 +256,7 @@ pub(crate) struct Actor {
     pings: Vec<PendingPing>,
     // Transactions bind a direct-path candidate to an authenticated pong.
     probes: HashMap<[u8; 12], ([u8; 32], SocketAddr, Instant)>,
-    drains: Vec<oneshot::Sender<()>>,
+    drain: Option<watch::Sender<()>>,
     last_stun: Instant,
     last_registration: Instant,
     recovery_timeout: Duration,
@@ -342,7 +341,7 @@ impl Actor {
             last_advertise: Instant::now() - Duration::from_secs(60),
             pings: vec![],
             probes: HashMap::new(),
-            drains: vec![],
+            drain: None,
             last_stun: Instant::now() - Duration::from_secs(60),
             last_registration: Instant::now() - Duration::from_secs(2),
             recovery_timeout: Duration::from_secs(60),
@@ -444,11 +443,20 @@ impl Actor {
         };
         let mut udp_buf = vec![0; size];
         let mut udp6_buf = vec![0; size];
+        let outgoing = self.relay.outgoing.clone();
         self.tick().await;
         loop {
             let deadline = self.next_deadline();
             tokio::select! {
                 Some(command) = self.commands.recv() => self.command(command).await,
+                // Reserve without blocking the actor: incoming frames, revocation
+                // and shutdown must still run if the relay is backpressured.
+                permit = outgoing.reserve(), if self.drain_ready() => {
+                    let permit = permit.map_err(|_| Error::RelayUnavailable)?;
+                    if let Some(done) = self.drain.take() {
+                        permit.send(derp::Outbound::Drain(done));
+                    }
+                }
                 packet = self.relay.incoming.recv() => {
                     match packet {Some((key,data))=>self.incoming(key,&data,None).await,None=>return Err(Error::RelayUnavailable)}
                 }
@@ -712,7 +720,12 @@ impl Actor {
                     self.advertise().await;
                 }
             }
-            Command::Drain(tx) => self.drains.push(tx),
+            Command::Drain(tx) => {
+                // One signal per drain cycle, regardless of how many callers
+                // time out or cancel while a TCP stream is still open.
+                let drain = self.drain.get_or_insert_with(|| watch::Sender::new(()));
+                let _ = tx.send(drain.subscribe());
+            }
         }
     }
     fn status(&self) -> RuntimeStatus {
@@ -974,7 +987,10 @@ impl Actor {
     }
     fn send_relay(&self, key: [u8; 32], packet: Vec<u8>) {
         let grant = self.peers[&key].grant.clone();
-        let _ = self.relay.outgoing.try_send((key, packet, grant));
+        let _ = self
+            .relay
+            .outgoing
+            .try_send(derp::Outbound::Packet(key, packet, grant));
     }
     fn poll_tcp(&mut self, now: SmolInstant) {
         // smoltcp emits the final handshake ACK on egress. Commit delivery
@@ -1160,7 +1176,12 @@ impl Actor {
             self.last_stun = Instant::now();
             self.network.resolve(&self.region);
         }
-        if !self.drains.is_empty()
+        self.drain.take_if(|signal| signal.is_closed());
+    }
+    fn drain_ready(&self) -> bool {
+        self.drain
+            .as_ref()
+            .is_some_and(|signal| !signal.is_closed())
             && self.links.iter().all(|l| {
                 matches!(
                     self.sockets.get::<tcp::Socket>(l.socket).state(),
@@ -1168,11 +1189,6 @@ impl Actor {
                 )
             })
             && self.device.outgoing.is_empty()
-        {
-            for tx in self.drains.drain(..) {
-                let _ = tx.send(());
-            }
-        }
     }
     fn poll_links(&mut self, now: SmolInstant) -> Vec<usize> {
         let waker = futures_util::task::waker_ref(&self.ready);
@@ -2316,6 +2332,72 @@ mod tests {
         assert_eq!(endpoints.len(), MAX_CANDIDATES);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn drain_deadline_includes_command_backpressure_and_writer_completion() {
+        let (commands, mut rx) = mpsc::channel(1);
+        let handle = Handle {
+            commands,
+            cancel: CancellationToken::new(),
+            paths: Paths::default(),
+            task: None,
+        };
+        let (status, _read) = oneshot::channel();
+        handle.commands.try_send(Command::Status(status)).unwrap();
+        let budget = Duration::from_millis(5);
+        assert_eq!(handle.drain(budget).await, Err(Error::TimedOut));
+        assert!(matches!(rx.recv().await, Some(Command::Status(_))));
+
+        let mut pending = std::pin::pin!(handle.drain(budget));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let Some(Command::Drain(tx)) = rx.recv().await else {
+            panic!()
+        };
+        let (writer, wait) = watch::channel(());
+        tx.send(wait).unwrap();
+        assert_eq!(pending.await, Err(Error::TimedOut));
+        assert!(writer.is_closed());
+
+        let start = tokio::time::Instant::now();
+        let mut ready = std::pin::pin!(handle.drain(budget));
+        assert!(futures_util::poll!(&mut ready).is_pending());
+        let Some(Command::Drain(tx)) = rx.recv().await else {
+            panic!()
+        };
+        let (writer, wait) = watch::channel(());
+        tx.send(wait).unwrap();
+        writer.send(()).unwrap();
+        ready.await.unwrap();
+        assert!(start.elapsed() < budget);
+    }
+
+    #[tokio::test]
+    async fn cancelled_drains_behind_a_live_stream_release_their_waits() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let _remote = listener.try_accept().unwrap();
+        let (tx, rx) = oneshot::channel();
+        client.command(Command::Drain(tx)).await;
+        let held = rx.await.unwrap();
+        for _ in 0..1024 {
+            let (tx, rx) = oneshot::channel();
+            client.command(Command::Drain(tx)).await;
+            let wait = rx.await.unwrap();
+            assert!(held.same_channel(&wait));
+        }
+        assert_eq!(client.drain.as_ref().unwrap().receiver_count(), 1);
+        assert!(!client.drain_ready());
+        assert!(!held.has_changed().unwrap());
+        app.shutdown().await.unwrap();
+        forward(&mut client, &mut server, 5);
+        forward(&mut server, &mut client, 6);
+        client.poll_tcp(SmolInstant::from_millis(7));
+        assert!(client.drain_ready());
+        drop(held);
+        assert!(!client.drain_ready());
+    }
+
     #[tokio::test]
     async fn full_relay_queue_cannot_stall_meow_or_close() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
@@ -2337,7 +2419,11 @@ mod tests {
         actor.server = Some(peer.public());
         let (outgoing, _receiver) = mpsc::channel(1);
         outgoing
-            .try_send((peer.public(), vec![], Arc::default()))
+            .try_send(derp::Outbound::Packet(
+                peer.public(),
+                vec![],
+                Arc::default(),
+            ))
             .unwrap();
         actor.relay.outgoing = outgoing;
         let (result, _received) = oneshot::channel();
