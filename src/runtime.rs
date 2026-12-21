@@ -171,7 +171,9 @@ enum Delivery {
 impl Delivery {
     fn cancelled(&mut self, cx: &mut Context<'_>) -> bool {
         match self {
-            Self::Dial(tx) => tx.poll_closed(cx).is_ready(),
+            // poll_closed may yield on Tokio's cooperative budget before it
+            // checks the channel. A slot that's already free must be reusable.
+            Self::Dial(tx) => tx.is_closed() || tx.poll_closed(cx).is_ready(),
             Self::Accept { queue, .. } => queue.is_closed(),
         }
     }
@@ -1831,6 +1833,41 @@ mod tests {
         let _connected = rx.try_recv().unwrap().unwrap();
         let _accepted = listener.try_accept().unwrap();
         assert!(listener.try_accept().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_a_slot_even_when_tokio_would_yield() {
+        use tokio::task::coop::{consume_budget, has_budget_remaining};
+        let (mut client, mut server, mut listener, dial) = pending_tcp().await;
+        // Lose the SYN-ACK and all other outgoing SYNs. No handshake can
+        // complete or time out to free a client slot.
+        client.device.incoming.clear();
+        let mut pending = Vec::new();
+        for _ in 1..MAX_CONNECTIONS {
+            let (result, rx) = oneshot::channel();
+            client.command(Command::Dial { port: 1234, result }).await;
+            pending.push(rx);
+        }
+        client.poll_tcp(SmolInstant::from_millis(3));
+        client.device.outgoing.clear();
+        assert_eq!(client.slots.available_permits(), 0);
+        drop(dial);
+        let (result, mut rx) = oneshot::channel();
+        let mut client = tokio::spawn(async move {
+            while has_budget_remaining() {
+                consume_budget().await;
+            }
+            client.command(Command::Dial { port: 1234, result }).await;
+            client
+        })
+        .await
+        .unwrap();
+        for ms in [4, 6, 8] {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        let _connected = rx.try_recv().unwrap().unwrap();
+        let _accepted = listener.try_accept().unwrap();
     }
 
     #[tokio::test]
