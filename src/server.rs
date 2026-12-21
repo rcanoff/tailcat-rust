@@ -135,6 +135,9 @@ impl Server {
     pub async fn status(&self) -> Result<RuntimeStatus> {
         self.handle.status().await
     }
+    /// Wait for all local TCP writers to finish and earlier queued relay writes
+    /// to be processed. The timeout covers the whole call, not remote delivery.
+    /// An interrupted relay write is reported by the next drain as [`Error::RelayUnavailable`].
     pub async fn drain_tcp(&self, timeout: Duration) -> Result<()> {
         self.handle.drain(timeout).await
     }

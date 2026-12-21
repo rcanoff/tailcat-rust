@@ -10,4 +10,5 @@ First library-only release candidate, tested against Tailcat Go v0.8.0. No crate
 - Choose TCP buffers independently on clients and servers: 1 MiB per direction by default, or 256 KiB or 128 KiB to reduce memory use.
 - Bound connections and stream payload buffers. Cancel pending dials by dropping them, report network changes explicitly and await endpoint shutdown.
 - Keep half-closed streams usable for delayed replies, reclaim abandoned streams and report available TCP slots separately from active connections.
+- Apply one deadline to `drain_tcp`, including queueing and local relay writes. Dropping a drain no longer leaves a separate pending request behind.
 - Include a paired client and server example and distribution notices. There is no Go runtime, CLI, application protocol or background service.
