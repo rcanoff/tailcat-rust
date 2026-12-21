@@ -77,7 +77,11 @@ fn main() -> Result<()> {
                         config = config.approve_embedded();
                     }
                     match role {
-                        "proxy-client" | "proxy-map" | "proxy-dual-stack" | "proxy-slow-first" => {
+                        "proxy-client"
+                        | "proxy-map"
+                        | "proxy-dual-stack"
+                        | "proxy-slow-first"
+                        | "proxy-reset-alternate" => {
                             return client(config).await;
                         }
                         "proxy-unapproved" => ensure!(matches!(

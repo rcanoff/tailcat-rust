@@ -82,9 +82,19 @@ func policyProxy(t *testing.T, f *fixture, mode string) *proxyFixture {
 			}
 			expected = fmt.Sprintf("[::1]:%d", f.region.Nodes[0].DERPPort)
 		}
-		if mode == "slow-first" {
+		if mode == "slow-first" || mode == "reset-alternate" {
 			if r.Host == fmt.Sprintf("[::1]:%d", f.region.Nodes[0].DERPPort) {
-				http.Error(w, "IPv6 unavailable", http.StatusBadGateway)
+				if mode == "reset-alternate" {
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					conn.(*net.TCPConn).SetLinger(0)
+					conn.Close()
+				} else {
+					http.Error(w, "IPv6 unavailable", http.StatusBadGateway)
+				}
 				alternate <- struct{}{}
 				return
 			}
@@ -92,6 +102,9 @@ func policyProxy(t *testing.T, f *fixture, mode string) *proxyFixture {
 			// IPv4 at the stagger deadline must not strand this connection.
 			select {
 			case <-alternate:
+				if mode == "reset-alternate" {
+					time.Sleep(50 * time.Millisecond)
+				}
 			case <-time.After(2 * time.Second):
 				t.Error("alternate CONNECT missing")
 				return
@@ -160,7 +173,7 @@ func untrustedRelay(t *testing.T) string {
 
 func TestProxy(t *testing.T) {
 	bin := buildPeer(t)
-	for _, mode := range []string{"client", "server", "map", "unapproved", "denied", "invalid-tls", "cancel", "no-ipv4", "no-ipv6", "dual-stack", "slow-first", "mapped", "mapped-host"} {
+	for _, mode := range []string{"client", "server", "map", "unapproved", "denied", "invalid-tls", "cancel", "no-ipv4", "no-ipv6", "dual-stack", "slow-first", "reset-alternate", "mapped", "mapped-host"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -178,7 +191,7 @@ func TestProxy(t *testing.T) {
 			}
 			addr := server.line(t)
 			switch mode {
-			case "no-ipv4", "no-ipv6", "dual-stack", "slow-first", "mapped", "mapped-host":
+			case "no-ipv4", "no-ipv6", "dual-stack", "slow-first", "reset-alternate", "mapped", "mapped-host":
 				info, err := tailcat.ParseAddr(tailcat.Addr(addr))
 				if err != nil {
 					t.Fatal("bad invitation")
@@ -193,7 +206,7 @@ func TestProxy(t *testing.T) {
 					node.IPv4, node.IPv6 = "none", "::ffff:127.0.0.1"
 				case "mapped-host":
 					node.HostName, node.IPv4, node.IPv6 = "::ffff:127.0.0.1", "none", ""
-				case "dual-stack", "slow-first":
+				case "dual-stack", "slow-first", "reset-alternate":
 					node.IPv6 = "::1"
 				}
 				addr = string(info.Addr())
@@ -226,10 +239,10 @@ func TestProxy(t *testing.T) {
 				client.finish(t)
 			}
 			switch mode {
-			case "client", "server", "map", "dual-stack", "slow-first":
+			case "client", "server", "map", "dual-stack", "slow-first", "reset-alternate":
 				server.finish(t)
 				want := int64(2)
-				if mode == "dual-stack" || mode == "slow-first" {
+				if mode == "dual-stack" || mode == "slow-first" || mode == "reset-alternate" {
 					want = 4
 				}
 				if p.tunnels.Load() != want || p.refused.Load() != 1 || p.websocket.Load() != 1 || f.data.Load() < size {

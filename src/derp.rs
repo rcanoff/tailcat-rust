@@ -291,40 +291,47 @@ async fn connect_proxy(proxy: SocketAddr, node: &Node) -> Result<TcpStream> {
     let primary = target
         .map(|ip| SocketAddr::new(ip, port).to_string())
         .unwrap_or_else(|| authority(&node.host_name, port));
-    let first = tunnel(proxy, &primary);
-    tokio::pin!(first);
     let Some(other) = v6.filter(|ip| v4.is_some() && Some(*ip) != v4) else {
-        return first.await?.context("proxy cannot reach relay");
+        return tunnel(proxy, &primary)
+            .await?
+            .context("proxy cannot reach relay");
     };
     // Stagger the alternate literal, but keep both viable until the common
     // node deadline. A proxy policy denial is terminal, not a routing failure.
     let alternate = SocketAddr::new(other, port).to_string();
+    let first = tunnel(proxy, &primary);
+    tokio::pin!(first);
     let second = tunnel(proxy, &alternate);
     tokio::pin!(second);
-    let stream = match timeout(Duration::from_millis(250), &mut first).await {
-        Ok(result) => match result? {
-            Some(stream) => Some(stream),
-            None => second.await?,
-        },
+    let (result, remaining) = match timeout(Duration::from_millis(250), &mut first).await {
+        Ok(result) => (result, second),
         Err(_) => tokio::select! {
-            result=&mut first=>match result?{Some(stream)=>Some(stream),None=>second.await?},
-            result=&mut second=>match result?{Some(stream)=>Some(stream),None=>first.await?},
+            result = &mut first => (result, second),
+            result = &mut second => (result, first),
         },
     };
-    stream.context("proxy cannot reach relay")
+    match result? {
+        Some(stream) => Ok(stream),
+        None => remaining.await?.context("proxy cannot reach relay"),
+    }
 }
 async fn tunnel(proxy: SocketAddr, target: &str) -> Result<Option<TcpStream>> {
+    match request_connect(proxy, target).await {
+        Ok((200, stream)) => Ok(Some(stream)),
+        Ok((502..=504, _)) => Ok(None),
+        Ok(_) => bail!("proxy refused CONNECT"),
+        Err(e) if e.is::<std::io::Error>() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+async fn request_connect(proxy: SocketAddr, target: &str) -> Result<(u16, TcpStream)> {
     let mut stream = TcpStream::connect(proxy).await?;
     stream.set_nodelay(true)?;
     stream
         .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
         .await?;
     let (status, _) = http_headers(&mut stream).await?;
-    match status {
-        200 => Ok(Some(stream)),
-        502..=504 => Ok(None),
-        _ => bail!("proxy refused CONNECT"),
-    }
+    Ok((status, stream))
 }
 fn authority(host: &str, port: u16) -> String {
     if host.contains(':') {
