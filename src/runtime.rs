@@ -5,15 +5,11 @@
 //! Application streams are bounded duplex pipes; TCP FIN is propagated independently
 //! in each direction, and drain waits for outstanding packets before shutdown.
 use crate::{
-    derp,
-    protocol::{self, ConnInfo, PrivateKey, Region},
+    Address, Error, derp,
+    protocol::{self, ConnInfo, DISCO_MAGIC, Identity, Region, open_disco, seal_disco},
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use boringtun::noise::{Tunn, TunnResult};
-use crypto_box::{
-    PublicKey as BoxPublic, SalsaBox, SecretKey as BoxSecret,
-    aead::{Aead, AeadCore, OsRng},
-};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken},
@@ -63,11 +59,40 @@ const MAX_PEERS: usize = 1024;
 const MAX_CONNECTIONS: usize = 256;
 const MAX_CANDIDATES: usize = 32;
 const MAX_PENDING_PINGS: usize = 128;
-const DISCO_MAGIC: &[u8] = b"TS\xf0\x9f\x92\xac";
+
+/// Approval applies only to the immutable invitation supplied at construction.
+pub struct ClientConfig {
+    address: Address,
+    approved: bool,
+    pub identity: Identity,
+    pub derp_map_url: Option<String>,
+}
+
+impl ClientConfig {
+    pub fn new(address: Address) -> Self {
+        Self {
+            address,
+            approved: false,
+            identity: Identity::generate(),
+            derp_map_url: None,
+        }
+    }
+
+    /// Call only after checking every node from Address::embedded_region,
+    /// including IP overrides, ports and certificate names or pins.
+    pub fn approve_embedded(mut self) -> Self {
+        self.approved = true;
+        self
+    }
+}
+
+fn connection_error(error: anyhow::Error) -> Error {
+    error.downcast::<Error>().unwrap_or(Error::RelayUnavailable)
+}
 
 #[derive(Default, Clone)]
 pub struct ServerConfig {
-    pub key: Option<PrivateKey>,
+    pub key: Option<Identity>,
     pub preshared_key: Option<[u8; 32]>,
     pub disable_preshared_key: bool,
     pub region: Option<Region>,
@@ -147,38 +172,45 @@ pub struct Server {
     info: ConnInfo,
 }
 impl Server {
-    pub async fn start(mut config: ServerConfig) -> Result<Self> {
-        let key = config.key.clone().unwrap_or_default();
-        let psk = if config.disable_preshared_key {
-            None
-        } else {
-            Some(
-                config
-                    .preshared_key
-                    .filter(|k| *k != [0; 32])
-                    .unwrap_or_else(rand::random),
-            )
-        };
+    pub async fn start(mut config: ServerConfig) -> crate::Result<Self> {
+        let key = config.key.take().unwrap_or_default();
+        if config.preshared_key == Some([0; 32])
+            || (config.disable_preshared_key && config.preshared_key.is_some())
+        {
+            return Err(Error::InvalidKey);
+        }
+        if config.region_id < 0 || (config.region_id != 0 && config.region.is_some()) {
+            return Err(Error::InvalidRegion);
+        }
+        let psk = (!config.disable_preshared_key)
+            .then(|| config.preshared_key.unwrap_or_else(rand::random));
         config.preshared_key = psk;
         let mut info = ConnInfo {
             preshared_key: psk,
             server_public: key.public(),
-            server_disco_public: Some(key.disco_public()),
-            region: config.region.clone().into_iter().collect(),
+            server_disco_public: Some(key.discovery_key()),
+            region: config.region.take().into_iter().collect(),
             region_id: if config.region_id == 0 {
                 -1
             } else {
                 config.region_id
             },
         };
-        info.expand(config.derp_map_url.as_deref(), true).await?;
-        let region = info
-            .region
-            .first()
-            .context("server has no DERP region")?
-            .clone();
-        config.region = Some(region.clone());
-        let handle = Actor::start(key, region, Some(config), None).await?;
+        if !info.region.is_empty() {
+            info.region_id = 0;
+        }
+        info.expand(config.derp_map_url.as_deref(), true)
+            .await
+            .map_err(|_| Error::MapUnavailable)?;
+        let region = if info.region_id > 0 {
+            info.region.pop().ok_or(Error::InvalidRegion)?
+        } else {
+            info.region.first().ok_or(Error::InvalidRegion)?.clone()
+        };
+        region.validate()?;
+        let handle = Actor::start(key, region, Some(config), None)
+            .await
+            .map_err(connection_error)?;
         Ok(Self { handle, info })
     }
     pub async fn listen(&self, network: &str, port: u16) -> Result<Listener> {
@@ -193,17 +225,14 @@ impl Server {
             .map_err(|_| anyhow!("server is closed"))?;
         rx.await?
     }
-    pub fn tailcat_addr(&self) -> String {
-        self.info.addr().expect("server connection info is valid")
+    pub fn address(&self) -> Address {
+        Address(self.info.clone())
     }
     pub fn public_key(&self) -> [u8; 32] {
         self.info.server_public
     }
     pub fn addr(&self) -> Ipv6Addr {
         protocol::tc_addr_for_key(&self.info.server_public)
-    }
-    pub fn region(&self) -> &Region {
-        &self.info.region[0]
     }
     pub async fn status(&self) -> Result<RuntimeStatus> {
         self.handle.status().await
@@ -229,34 +258,28 @@ pub struct Client {
     server_addr: Ipv6Addr,
 }
 impl Client {
-    pub async fn connect(
-        addr: &str,
-        key: Option<PrivateKey>,
-        derp_map_url: Option<&str>,
-    ) -> Result<Self> {
-        let mut info = protocol::parse_addr(addr)?;
-        if info.server_disco_public.is_none_or(|k| k == [0; 32]) {
-            bail!(
-                "legacy tailcat address lacks a separate disco key; generate a new address with an updated tailcat server"
-            );
+    pub async fn connect(config: ClientConfig) -> crate::Result<Self> {
+        if config.address.embedded_region().is_some() && !config.approved {
+            return Err(Error::UnapprovedRelay);
         }
-        info.expand(derp_map_url, false).await?;
-        if info.region.len() != 1 {
-            bail!("tailcat address must specify exactly one DERP region");
-        }
-        if info.server_public == [0; 32] {
-            bail!("tailcat address has a zero server public key");
-        }
-        let key = key.unwrap_or_default();
+        let mut info = config.address.0;
+        info.expand(config.derp_map_url.as_deref(), false)
+            .await
+            .map_err(|_| Error::MapUnavailable)?;
+        let region = info.region.pop().ok_or(Error::InvalidRegion)?;
+        region.validate()?;
+        let key = config.identity;
         let public_key = key.public();
         let server_addr = protocol::tc_addr_for_key(&info.server_public);
-        let handle = Actor::start(key, info.region[0].clone(), None, Some(info)).await?;
+        let handle = Actor::start(key, region, None, Some(info))
+            .await
+            .map_err(connection_error)?;
         let client = Self {
             handle,
             public_key,
             server_addr,
         };
-        client.ping().await?;
+        client.ping().await.map_err(|_| Error::DiscoveryFailed)?;
         Ok(client)
     }
     pub fn public_key(&self) -> [u8; 32] {
@@ -381,7 +404,7 @@ struct PendingPing {
 }
 
 struct Actor {
-    key: PrivateKey,
+    key: Identity,
     local: Ipv6Addr,
     region: Region,
     config: Option<ServerConfig>,
@@ -411,7 +434,7 @@ struct Actor {
 }
 impl Actor {
     async fn start(
-        key: PrivateKey,
+        key: Identity,
         region: Region,
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
@@ -425,7 +448,7 @@ impl Actor {
     }
 
     async fn new(
-        key: PrivateKey,
+        key: Identity,
         region: Region,
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
@@ -707,32 +730,30 @@ impl Actor {
                 self.send_packet(key, frame).await;
             }
         } else {
-            let mut data = b"meow\x01".to_vec();
-            data.extend_from_slice(&self.key.public());
-            data.extend_from_slice(&self.key.disco_public());
+            let data = protocol::encode_meow_ping(&self.key.public(), &self.key.discovery_key());
             let _ = self.relay.outgoing.try_send((key, data));
         }
     }
     async fn incoming(&mut self, key: [u8; 32], data: Vec<u8>, source: Option<SocketAddr>) {
-        if data.starts_with(b"meow") {
+        if protocol::is_meow_packet(&data) {
             if source.is_some() {
                 return;
             }
             if let Some(config) = &self.config {
-                if data.len() >= 69
-                    && data[4] == 1
-                    && data[5..37] == key
-                    && data[37..69] != [0; 32]
+                if let Some((sender, disco)) = protocol::parse_meow_ping(&data)
+                    && sender == key
                     && (config.allowed_clients.is_empty() || config.allowed_clients.contains(&key))
                 {
-                    let disco = data[37..69].try_into().unwrap();
                     self.add_peer(key, disco);
                     if self.peers.contains_key(&key) {
-                        let _ = self.relay.outgoing.try_send((key, b"meow\x02".to_vec()));
+                        let _ = self
+                            .relay
+                            .outgoing
+                            .try_send((key, protocol::encode_meowed()));
                         self.advertise().await;
                     }
                 }
-            } else if Some(key) == self.server && data.len() >= 5 && data[4] == 2 {
+            } else if Some(key) == self.server && protocol::is_meowed_packet(&data) {
                 let mut i = 0;
                 while i < self.pings.len() {
                     if !self.pings[i].disco {
@@ -824,13 +845,7 @@ impl Actor {
                         .as_ref()
                         .is_some_and(|ports| !ports.iter().any(|(a, b)| *a <= port && port <= *b))
                 {
-                    tracing::debug!(
-                        "Drop: TCP{{[{}]:{} > [{}]:{}}}",
-                        ip.src_addr(),
-                        sport,
-                        dest,
-                        port
-                    );
+                    tracing::debug!("dropping traffic for unserved TCP port");
                     return;
                 }
                 if tcp.control == TcpControl::Syn && tcp.ack_number.is_none() {
@@ -1068,11 +1083,7 @@ impl Actor {
     }
     async fn advertise(&mut self) {
         self.last_advertise = Instant::now();
-        let mut payload = vec![3, 0];
-        for endpoint in &self.endpoints {
-            payload.extend_from_slice(&ip16(endpoint.ip()));
-            payload.extend_from_slice(&endpoint.port().to_be_bytes());
-        }
+        let payload = protocol::encode_call_me_maybe(&self.endpoints);
         let keys = self.peers.keys().copied().collect::<Vec<_>>();
         for key in keys {
             let peer = &self.peers[&key];
@@ -1108,7 +1119,7 @@ impl Actor {
         if packet.len() < 78 || packet[6..38] != peer.disco_key {
             return;
         }
-        let Ok(data) = open_disco(&self.key, &peer.disco_key, packet) else {
+        let Ok((_, data)) = open_disco(&self.key, packet) else {
             return;
         };
         if data.len() < 2 || data[1] != 0 || source.is_some_and(|s| !usable_endpoint(s)) {
@@ -1158,15 +1169,7 @@ impl Actor {
                 }
             }
             3 if source.is_none() && (data.len() - 2).is_multiple_of(18) => {
-                let announced = data[2..].as_chunks::<18>().0.iter().map(|p| {
-                    let ip = Ipv6Addr::from(<[u8; 16]>::try_from(&p[..16]).unwrap());
-                    SocketAddr::new(
-                        ip.to_ipv4_mapped()
-                            .map(IpAddr::V4)
-                            .unwrap_or(IpAddr::V6(ip)),
-                        u16::from_be_bytes([p[16], p[17]]),
-                    )
-                });
+                let announced = protocol::parse_call_me_maybe(&data);
                 let mut endpoints = Vec::new();
                 for endpoint in announced.take(MAX_CANDIDATES) {
                     remember_endpoint(&mut endpoints, endpoint);
@@ -1333,33 +1336,6 @@ fn ip16(ip: IpAddr) -> [u8; 16] {
         IpAddr::V6(ip) => ip.octets(),
     }
 }
-fn seal_disco(key: &PrivateKey, peer: &[u8; 32], data: &[u8]) -> Result<Vec<u8>> {
-    let cipher = SalsaBox::new(
-        &BoxPublic::from(*peer),
-        &BoxSecret::from(key.disco_private()),
-    );
-    let nonce = SalsaBox::generate_nonce(&mut OsRng);
-    let encrypted = cipher
-        .encrypt(&nonce, data)
-        .map_err(|_| anyhow!("disco encryption failed"))?;
-    let mut out = DISCO_MAGIC.to_vec();
-    out.extend_from_slice(&key.disco_public());
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&encrypted);
-    Ok(out)
-}
-fn open_disco(key: &PrivateKey, peer: &[u8; 32], data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() < 78 {
-        bail!("short disco packet");
-    }
-    let cipher = SalsaBox::new(
-        &BoxPublic::from(*peer),
-        &BoxSecret::from(key.disco_private()),
-    );
-    cipher
-        .decrypt(data[38..62].into(), &data[62..])
-        .map_err(|_| anyhow!("invalid disco authentication"))
-}
 fn parse_stun(data: &[u8]) -> Option<SocketAddr> {
     let mut offset = 20;
     let length = 20 + u16::from_be_bytes([*data.get(2)?, *data.get(3)?]) as usize;
@@ -1460,10 +1436,10 @@ mod tests {
             })),
             ..Default::default()
         };
-        let (mut actor, _handle) = Actor::new(PrivateKey::new(), region, Some(config), None)
+        let (mut actor, _handle) = Actor::new(Identity::generate(), region, Some(config), None)
             .await
             .unwrap();
-        let source = protocol::tc_addr_for_key(&PrivateKey::new().public());
+        let source = protocol::tc_addr_for_key(&Identity::generate().public());
         let valid = syn_packet(source, actor.local, 4321);
         let mut checksum = valid.clone();
         checksum[56] ^= 1;
@@ -1538,15 +1514,15 @@ mod tests {
     async fn full_relay_queue_cannot_stall_meow_or_close() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
         let (mut actor, _handle) = Actor::new(
-            PrivateKey::new(),
+            Identity::generate(),
             region,
             Some(ServerConfig::default()),
             None,
         )
         .await
         .unwrap();
-        let peer = PrivateKey::new();
-        actor.add_peer(peer.public(), peer.disco_public());
+        let peer = Identity::generate();
+        actor.add_peer(peer.public(), peer.discovery_key());
         actor.server = Some(peer.public());
         let (outgoing, _receiver) = mpsc::channel(1);
         outgoing.try_send((peer.public(), vec![])).unwrap();
@@ -1564,7 +1540,7 @@ mod tests {
             .expect("full relay queue stalled ping");
         let mut meow = b"meow\x01".to_vec();
         meow.extend_from_slice(&peer.public());
-        meow.extend_from_slice(&peer.disco_public());
+        meow.extend_from_slice(&peer.discovery_key());
         tokio::time::timeout(
             Duration::from_millis(200),
             actor.incoming(peer.public(), meow, None),
@@ -1580,7 +1556,7 @@ mod tests {
     #[tokio::test]
     async fn pending_pings_are_bounded_and_cancellation_reclaims_capacity() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
-        let (mut actor, _handle) = Actor::new(PrivateKey::new(), region, None, None)
+        let (mut actor, _handle) = Actor::new(Identity::generate(), region, None, None)
             .await
             .unwrap();
         let mut receivers = Vec::new();
@@ -1638,15 +1614,15 @@ mod tests {
     async fn direct_path_requires_authenticated_pong_from_probed_endpoint() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
         let (mut actor, _handle) = Actor::new(
-            PrivateKey::new(),
+            Identity::generate(),
             region,
             Some(ServerConfig::default()),
             None,
         )
         .await
         .unwrap();
-        let peer = PrivateKey::new();
-        actor.add_peer(peer.public(), peer.disco_public());
+        let peer = Identity::generate();
+        actor.add_peer(peer.public(), peer.discovery_key());
         let endpoint: SocketAddr = "127.0.0.1:12345".parse().unwrap();
         let txid = [42; 12];
         actor
@@ -1655,7 +1631,7 @@ mod tests {
         let mut pong = vec![2, 0];
         pong.extend_from_slice(&txid);
         pong.extend_from_slice(&[0; 18]);
-        let encrypted = seal_disco(&peer, &actor.key.disco_public(), &pong).unwrap();
+        let encrypted = seal_disco(&peer, &actor.key.discovery_key(), &pong).unwrap();
         actor
             .disco_packet(
                 peer.public(),
@@ -1680,16 +1656,13 @@ mod tests {
 
     #[test]
     fn disco_authentication_and_key_separation() {
-        let alice = PrivateKey::new();
-        let bob = PrivateKey::new();
-        assert_ne!(alice.public(), alice.disco_public());
-        let mut packet = seal_disco(&alice, &bob.disco_public(), b"hello").unwrap();
-        assert_eq!(
-            open_disco(&bob, &alice.disco_public(), &packet).unwrap(),
-            b"hello"
-        );
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        assert_ne!(alice.public(), alice.discovery_key());
+        let mut packet = seal_disco(&alice, &bob.discovery_key(), b"hello").unwrap();
+        assert_eq!(open_disco(&bob, &packet).unwrap().1, b"hello");
         *packet.last_mut().unwrap() ^= 1;
-        assert!(open_disco(&bob, &alice.disco_public(), &packet).is_err());
+        assert!(open_disco(&bob, &packet).is_err());
     }
 
     #[tokio::test]
@@ -1715,7 +1688,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let client = Client::connect(&server.tailcat_addr(), None, None)
+            let client = Client::connect(ClientConfig::new(server.address()).approve_embedded())
                 .await
                 .unwrap();
             let mut stream = client.dial_tcp_port(1234).await.unwrap();
@@ -1778,7 +1751,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let client = Client::connect(&server.tailcat_addr(), None, None)
+            let client = Client::connect(ClientConfig::new(server.address()).approve_embedded())
                 .await
                 .unwrap();
             let mut stream = client.dial_tcp_port(1234).await.unwrap();
@@ -1806,7 +1779,7 @@ mod tests {
     #[tokio::test]
     async fn allowlist_rejects_unknown_identity() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
-        let allowed = PrivateKey::new();
+        let allowed = Identity::generate();
         let server = Server::start(ServerConfig {
             region: Some(region),
             allowed_clients: vec![allowed.public()],
@@ -1816,27 +1789,23 @@ mod tests {
         .unwrap();
         let rejected = tokio::time::timeout(
             Duration::from_millis(500),
-            Client::connect(&server.tailcat_addr(), None, None),
+            Client::connect(ClientConfig::new(server.address()).approve_embedded()),
         )
         .await;
         assert!(
             rejected.is_err(),
             "unauthorized peer received meow acknowledgement"
         );
-        let client = Client::connect(&server.tailcat_addr(), Some(allowed), None)
-            .await
-            .unwrap();
+        let mut config = ClientConfig::new(server.address()).approve_embedded();
+        config.identity = allowed;
+        let client = Client::connect(config).await.unwrap();
         client.close().await;
         server.close().await;
     }
 
     #[tokio::test]
     async fn incomplete_address_is_an_error_without_network_access() {
-        let info = ConnInfo::for_key(&PrivateKey::new());
-        assert!(
-            Client::connect(&info.addr().unwrap(), None, Some("none"))
-                .await
-                .is_err()
-        );
+        let info = ConnInfo::for_key(&Identity::generate());
+        assert!(Address::parse_allowing_no_psk(&info.addr().unwrap()).is_err());
     }
 }

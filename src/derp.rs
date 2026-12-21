@@ -3,7 +3,7 @@
 // Adapted from spullara/tailcat-rs b24e19b; see THIRD_PARTY_NOTICES.md.
 //! Native DERP v2 client. A connection authenticates with the WireGuard node key.
 //! Datagram channels survive relay reconnections; delivery remains best effort.
-use crate::protocol::{Node, PrivateKey, Region, open_box, seal_box};
+use crate::protocol::{Identity, Node, Region, open_box, seal_box};
 use anyhow::{Context, Result, anyhow, bail};
 use rand::{RngCore, rngs::OsRng};
 use rustls::{
@@ -43,9 +43,6 @@ impl DerpConnection {
     pub fn close(&self) {
         self.task.abort();
     }
-    pub fn is_closed(&self) -> bool {
-        self.task.is_finished()
-    }
 }
 
 impl Drop for DerpConnection {
@@ -61,7 +58,7 @@ type RelayStream = BufReader<Box<dyn IoStream>>;
 /// Connect and authenticate before returning. Subsequent failures reconnect to
 /// any relay in the region without changing the channel handles.
 pub async fn connect(
-    private_key: &PrivateKey,
+    private_key: &Identity,
     region: &Region,
     is_server: bool,
 ) -> Result<DerpConnection> {
@@ -85,7 +82,7 @@ pub async fn connect(
     })
 }
 
-async fn open_region(key: &PrivateKey, region: &Region, is_server: bool) -> Result<RelayStream> {
+async fn open_region(key: &Identity, region: &Region, is_server: bool) -> Result<RelayStream> {
     let mut last_error = anyhow!("DERP region {} has no relay nodes", region.region_id);
     for node in region.nodes.iter().filter(|n| !n.stun_only) {
         match timeout(Duration::from_secs(5), open_node(key, node, is_server)).await {
@@ -159,8 +156,6 @@ struct NodeVerifier {
     normal: Arc<WebPkiServerVerifier>,
     expected_name: Option<ServerName<'static>>,
     expected_hash: Option<[u8; 32]>,
-    #[cfg(test)]
-    insecure_for_tests: bool,
 }
 
 impl ServerCertVerifier for NodeVerifier {
@@ -179,10 +174,6 @@ impl ServerCertVerifier for NodeVerifier {
                     "DERP certificate hash mismatch".into(),
                 ));
             }
-            return Ok(ServerCertVerified::assertion());
-        }
-        #[cfg(test)]
-        if self.insecure_for_tests {
             return Ok(ServerCertVerified::assertion());
         }
         self.normal.verify_server_cert(
@@ -232,7 +223,7 @@ fn verifier() -> Result<Arc<WebPkiServerVerifier>> {
     Ok(v)
 }
 
-async fn open_node(key: &PrivateKey, node: &Node, is_server: bool) -> Result<RelayStream> {
+async fn open_node(key: &Identity, node: &Node, is_server: bool) -> Result<RelayStream> {
     if node.host_name.contains(['\r', '\n']) {
         bail!("invalid DERP hostname");
     }
@@ -255,11 +246,9 @@ async fn open_node(key: &PrivateKey, node: &Node, is_server: bool) -> Result<Rel
     .with_safe_default_protocol_versions()?
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(NodeVerifier {
-        normal: verifier()?,
+        normal: tokio::task::spawn_blocking(verifier).await??,
         expected_name,
         expected_hash,
-        #[cfg(test)]
-        insecure_for_tests: node.insecure_for_tests,
     }))
     .with_no_client_auth();
     let server_name =
@@ -267,7 +256,7 @@ async fn open_node(key: &PrivateKey, node: &Node, is_server: bool) -> Result<Rel
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(server_name, tcp)
         .await
-        .context("DERP TLS handshake")?;
+        .map_err(|_| crate::Error::Tls)?;
     let mut stream = BufReader::new(Box::new(tls) as Box<dyn IoStream>);
     let host = if node.host_name.contains(':') {
         format!("[{}]", node.host_name)
@@ -321,7 +310,7 @@ async fn read_http_upgrade<R: AsyncRead + Unpin>(stream: &mut R) -> Result<()> {
 
 async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    key: &PrivateKey,
+    key: &Identity,
     is_server: bool,
 ) -> Result<()> {
     let (kind, greeting) = read_frame(stream).await?;
@@ -374,9 +363,13 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     }
     let mut header = [kind, 0, 0, 0, 0];
     header[1..].copy_from_slice(&(body.len() as u32).to_be_bytes());
-    writer.write_all(&header).await?;
-    writer.write_all(body).await?;
-    writer.flush().await?;
+    timeout(Duration::from_secs(10), async {
+        writer.write_all(&header).await?;
+        writer.write_all(body).await?;
+        writer.flush().await
+    })
+    .await
+    .context("DERP write timed out")??;
     Ok(())
 }
 
@@ -429,7 +422,7 @@ async fn relay_session(
                         if incoming.send((source, body[32..].to_vec())).await.is_err() { return Ok(()); }
                     }
                     0x12 if body.len() == 8 => write_frame(&mut writer, 0x13, &body).await?,
-                    0x14 if !body.is_empty() => tracing::warn!(message = %String::from_utf8_lossy(&body), "DERP health"),
+                    0x14 if !body.is_empty() => tracing::warn!("DERP health warning"),
                     0x15 => bail!("DERP server restarting"),
                     _ => (), // Keepalives, pongs, peer notifications and future extensions.
                 }
@@ -445,27 +438,35 @@ async fn relay_session(
 
 async fn relay_loop(
     mut stream: RelayStream,
-    key: PrivateKey,
+    key: Identity,
     region: Region,
     is_server: bool,
     mut outgoing: mpsc::Receiver<Packet>,
     incoming: mpsc::Sender<Packet>,
 ) {
     loop {
-        if let Err(error) = relay_session(stream, &mut outgoing, &incoming).await {
-            tracing::debug!(%error, "DERP reconnecting");
+        if relay_session(stream, &mut outgoing, &incoming)
+            .await
+            .is_err()
+        {
+            tracing::debug!("DERP reconnecting");
         }
         if outgoing.is_closed() || incoming.is_closed() {
             return;
         }
         let mut delay = Duration::from_millis(100);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
-            tokio::select! { _ = sleep(delay) => (), _ = incoming.closed() => return }
+            tokio::select! {
+                _ = sleep(delay) => (),
+                _ = incoming.closed() => return,
+                _ = tokio::time::sleep_until(deadline) => return,
+            }
             if outgoing.is_closed() {
                 return;
             }
-            match timeout(
-                Duration::from_secs(10),
+            match tokio::time::timeout_at(
+                deadline.min(tokio::time::Instant::now() + Duration::from_secs(10)),
                 open_region(&key, &region, is_server),
             )
             .await
@@ -474,7 +475,7 @@ async fn relay_loop(
                     stream = connected;
                     break;
                 }
-                Ok(Err(error)) => tracing::debug!(%error, "DERP reconnect failed"),
+                Ok(Err(_)) => tracing::debug!("DERP reconnect failed"),
                 Err(_) => tracing::debug!("DERP reconnect timed out"),
             }
             delay = (delay * 2).min(Duration::from_secs(10));
@@ -505,8 +506,8 @@ mod tests {
 
     #[tokio::test]
     async fn authentication_uses_nacl_and_protocol_v2() {
-        let client_key = PrivateKey([7; 32]);
-        let server_key = PrivateKey([8; 32]);
+        let client_key = Identity([7; 32]);
+        let server_key = Identity([8; 32]);
         let expected = client_key.public();
         let (mut client, mut server) = tokio::io::duplex(8192);
         let task = tokio::spawn(async move {
@@ -541,8 +542,8 @@ mod tests {
     #[tokio::test]
     async fn real_tls_relay_routes_authenticated_packets() {
         let (region, _guard) = start_local_relay().await.unwrap();
-        let a = PrivateKey::new();
-        let b = PrivateKey::new();
+        let a = Identity::generate();
+        let b = Identity::generate();
         let mut first = connect(&a, &region, false).await.unwrap();
         let mut second = connect(&b, &region, true).await.unwrap();
         first

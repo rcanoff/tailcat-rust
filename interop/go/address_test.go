@@ -85,21 +85,15 @@ func TestAddressFixtures(t *testing.T) {
 		}
 		fixture := addressFixture{Name: tc.name, Go: addr, ReferenceRust: tc.observation, Policy: tc.policy}
 		if reply == "rejected" {
-			if tc.observation != "rejected" {
+			if !tc.hybrid {
 				t.Fatalf("%s: unexpected rejection", tc.name)
 			}
 		} else {
-			if tc.observation == "rejected" {
-				t.Fatalf("%s: expected reference rejection", tc.name)
+			if tc.hybrid {
+				t.Fatalf("%s: candidate downgraded a hybrid address", tc.name)
 			}
-			// The older Rust reference ignores the hybrid bit without a PSK.
-			// Capture that behavior, never treat its downgraded output as valid.
-			classic := want
-			classic.Hybrid = false
-			assertDecoded(t, tailcat.Addr(reply), classic)
-			if !tc.hybrid {
-				fixture.Rust = tailcat.Addr(reply)
-			}
+			assertDecoded(t, tailcat.Addr(reply), want)
+			fixture.Rust = tailcat.Addr(reply)
 		}
 		if !*writeAddresses {
 			if len(saved) <= len(captured) {

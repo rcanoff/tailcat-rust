@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -24,6 +25,10 @@ import (
 type fixture struct {
 	region      *tailcfg.DERPRegion
 	data, disco atomic.Int64
+	accepted    atomic.Int64
+	mu          sync.Mutex
+	upstream    string
+	active      map[net.Conn]bool
 }
 
 // Terminate TLS on loopback and forward the upgraded connection to the real
@@ -31,9 +36,10 @@ type fixture struct {
 func localRelay(t *testing.T) *fixture {
 	f := &fixture{region: integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1").Regions[1]}
 	node := f.region.Nodes[0]
-	upstream := fmt.Sprintf("127.0.0.1:%d", node.DERPPort)
+	f.upstream = fmt.Sprintf("127.0.0.1:%d", node.DERPPort)
+	f.active = make(map[net.Conn]bool)
 	roots := x509.NewCertPool()
-	front := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	front := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/derp" {
 			http.NotFound(w, r)
 			return
@@ -43,6 +49,11 @@ func localRelay(t *testing.T) *fixture {
 			return
 		}
 		defer conn.Close()
+		f.mu.Lock()
+		upstream := f.upstream
+		f.active[conn] = true
+		f.mu.Unlock()
+		defer func() { f.mu.Lock(); delete(f.active, conn); f.mu.Unlock() }()
 		dialer := tls.Dialer{Config: &tls.Config{RootCAs: roots}}
 		back, err := dialer.DialContext(r.Context(), "tcp", upstream)
 		if err != nil {
@@ -55,6 +66,12 @@ func localRelay(t *testing.T) *fixture {
 		go func() { io.Copy(conn, back); conn.Close() }()
 		f.forward(rw.Reader, bufio.NewWriter(back))
 	}))
+	front.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			f.accepted.Add(1)
+		}
+	}
+	front.StartTLS()
 	t.Cleanup(front.Close)
 	// Both ends use Go's httptest certificate; the peers pin the front end.
 	roots.AddCert(front.Certificate())
@@ -62,6 +79,21 @@ func localRelay(t *testing.T) *fixture {
 	node.InsecureForTests = false
 	node.CertName = fmt.Sprintf("sha256-raw:%x", sha256.Sum256(front.Certificate().Raw))
 	return f
+}
+
+// Keep the advertised TLS endpoint but throw away all DERP state and sessions.
+func (f *fixture) restart(t *testing.T) {
+	t.Helper()
+	replacement := integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upstream = fmt.Sprintf("127.0.0.1:%d", replacement.Regions[1].Nodes[0].DERPPort)
+	if len(f.active) == 0 {
+		t.Fatal("no live sessions to restart")
+	}
+	for conn := range f.active {
+		conn.Close()
+	}
 }
 
 func (f *fixture) forward(r *bufio.Reader, w *bufio.Writer) {

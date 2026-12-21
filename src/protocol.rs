@@ -4,6 +4,7 @@
 //! Tailcat's stable wire vocabulary: keys, compact addresses, meow and disco.
 //!
 //! These encodings are intentionally independent of the networking backend.
+use crate::Error;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ciborium::Value;
@@ -16,35 +17,50 @@ use rand::{RngCore, rngs::OsRng, seq::SliceRandom};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Sha256;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt,
     net::{IpAddr, Ipv6Addr, SocketAddr},
-    str::FromStr,
-    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 pub const DEFAULT_DERP_MAP_URL: &str = "https://tailcat.dev/derpmap.json";
 pub const DISCO_MAGIC: &[u8] = b"TS\xf0\x9f\x92\xac";
-const MAX_ADDRESS_BYTES: usize = 1 << 20;
+const MAX_ADDRESS_BYTES: usize = 64 << 10;
 
 /// A Curve25519 node identity. Debug output deliberately excludes secret bytes.
 #[derive(Clone, PartialEq, Eq)]
-pub struct PrivateKey(pub [u8; 32]);
+pub struct Identity(pub(crate) [u8; 32]);
 
-impl PrivateKey {
-    pub fn new() -> Self {
+impl Identity {
+    pub fn generate() -> Self {
         let mut raw = [0; 32];
         OsRng.fill_bytes(&mut raw);
         clamp(&mut raw);
         Self(raw)
     }
 
-    pub fn public(&self) -> [u8; 32] {
+    /// Restore the exact secret previously returned by `export_secret`.
+    pub fn from_secret(secret: [u8; 32]) -> crate::Result<Self> {
+        if secret == [0; 32] {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Self(secret))
+    }
+
+    /// Keep these bytes in secure storage. They identify this endpoint.
+    pub fn export_secret(&self) -> [u8; 32] {
+        self.0
+    }
+
+    pub fn public_key(&self) -> PeerKey {
+        PeerKey(self.public())
+    }
+
+    pub(crate) fn public(&self) -> [u8; 32] {
         x25519_dalek::x25519(self.0, x25519_dalek::X25519_BASEPOINT_BYTES)
     }
 
-    pub fn disco_private(&self) -> [u8; 32] {
+    fn disco_private(&self) -> [u8; 32] {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC accepts any key");
         mac.update(b"github.com/tailscale/tailcat disco key v1");
         let mut raw: [u8; 32] = mac.finalize().into_bytes().into();
@@ -52,42 +68,42 @@ impl PrivateKey {
         raw
     }
 
-    pub fn disco_public(&self) -> [u8; 32] {
+    pub fn discovery_key(&self) -> [u8; 32] {
         x25519_dalek::x25519(self.disco_private(), x25519_dalek::X25519_BASEPOINT_BYTES)
     }
 }
 
-impl Default for PrivateKey {
+impl Default for Identity {
     fn default() -> Self {
-        Self::new()
+        Self::generate()
     }
 }
-impl fmt::Debug for PrivateKey {
+impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PrivateKey([REDACTED])")
+        f.write_str("Identity([REDACTED])")
     }
 }
-impl fmt::Display for PrivateKey {
+
+/// A persistent, public node identity, distinct from a discovery key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PeerKey(pub(crate) [u8; 32]);
+
+impl PeerKey {
+    pub fn from_bytes(bytes: [u8; 32]) -> crate::Result<Self> {
+        if bytes == [0; 32] {
+            return Err(Error::InvalidKey);
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn to_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+
+impl fmt::Debug for PeerKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "privkey:{}", hex::encode(self.0))
-    }
-}
-impl FromStr for PrivateKey {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> Result<Self> {
-        Ok(Self(parse_hex_key(s, "privkey:")?))
-    }
-}
-impl Serialize for PrivateKey {
-    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_string())
-    }
-}
-impl<'de> Deserialize<'de> for PrivateKey {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        String::deserialize(d)?
-            .parse()
-            .map_err(serde::de::Error::custom)
+        f.write_str("PeerKey([REDACTED])")
     }
 }
 
@@ -151,7 +167,7 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ConnInfo {
     #[serde(
@@ -177,6 +193,72 @@ pub struct ConnInfo {
     pub region_id: i64,
 }
 
+impl fmt::Debug for ConnInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConnInfo([REDACTED])")
+    }
+}
+
+/// A validated classic invitation. Parsing never performs network I/O.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Address(pub(crate) ConnInfo);
+
+impl fmt::Debug for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Address([REDACTED])")
+    }
+}
+
+impl Address {
+    pub fn parse(addr: &str) -> crate::Result<Self> {
+        let address = Self::parse_allowing_no_psk(addr)?;
+        if !address.has_psk() {
+            return Err(Error::PskRequired);
+        }
+        Ok(address)
+    }
+
+    /// Explicit opt-in for classic peers configured without a pre-shared key.
+    pub fn parse_allowing_no_psk(addr: &str) -> crate::Result<Self> {
+        let info =
+            parse_addr(addr).map_err(|e| e.downcast::<Error>().unwrap_or(Error::InvalidAddress))?;
+        let disco = info.server_disco_public.ok_or(Error::InvalidKey)?;
+        if info.server_public == [0; 32]
+            || disco == [0; 32]
+            || disco == info.server_public
+            || info.preshared_key == Some([0; 32])
+        {
+            return Err(Error::InvalidKey);
+        }
+        match info.region.as_slice() {
+            [] if info.region_id > 0 => (),
+            [region] if info.region_id == 0 => region.validate()?,
+            _ => return Err(Error::InvalidRegion),
+        }
+        Ok(Self(info))
+    }
+
+    /// Includes the pre-shared key. Never log the returned string.
+    pub fn encode(&self) -> String {
+        self.0.addr().expect("encoding into a Vec cannot fail")
+    }
+    pub fn peer_key(&self) -> PeerKey {
+        PeerKey(self.0.server_public)
+    }
+    pub fn discovery_key(&self) -> [u8; 32] {
+        self.0.server_disco_public.expect("validated discovery key")
+    }
+    pub fn has_psk(&self) -> bool {
+        self.0.preshared_key.is_some()
+    }
+    pub fn region_id(&self) -> Option<i64> {
+        (self.0.region_id > 0).then_some(self.0.region_id)
+    }
+    pub fn embedded_region(&self) -> Option<&Region> {
+        self.0.region.first()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Region {
@@ -184,7 +266,14 @@ pub struct Region {
     pub region_id: i64,
     pub region_code: String,
     pub region_name: String,
+    #[serde(deserialize_with = "region_nodes")]
     pub nodes: Vec<Node>,
+}
+
+// Go emits null for a nil node slice. An unrelated empty region must not
+// prevent selecting a usable one; validate the selected region before dialing.
+fn region_nodes<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Node>, D::Error> {
+    Ok(Option::<Vec<Node>>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +297,38 @@ pub struct Node {
     pub stun_only: bool,
 }
 
+impl Region {
+    pub(crate) fn validate(&self) -> crate::Result<()> {
+        use rustls::pki_types::ServerName;
+        if self.region_id < 0 || !self.nodes.iter().any(|n| !n.stun_only) {
+            return Err(Error::InvalidRegion);
+        }
+        for node in &self.nodes {
+            let valid_certificate = match node.cert_name.strip_prefix("sha256-raw:") {
+                Some(hash) => hex::decode_to_slice(hash, &mut [0; 32]).is_ok(),
+                None => {
+                    node.cert_name.is_empty()
+                        || ServerName::try_from(node.cert_name.as_str()).is_ok()
+                }
+            };
+            if node.insecure_for_tests
+                || !valid_certificate
+                || ServerName::try_from(node.host_name.as_str()).is_err()
+                || !(0..=65535).contains(&node.derp_port)
+                || !(-1..=65535).contains(&node.stun_port)
+                || (!matches!(node.ipv4.as_str(), "" | "none")
+                    && node.ipv4.parse::<std::net::Ipv4Addr>().is_err())
+                || (!matches!(node.ipv6.as_str(), "" | "none")
+                    && node.ipv6.parse::<Ipv6Addr>().is_err())
+                || (node.ipv4 == "none" && node.ipv6 == "none")
+            {
+                return Err(Error::InvalidRegion);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DerpMap {
@@ -218,10 +339,11 @@ impl ConnInfo {
     pub fn addr(&self) -> Result<String> {
         encode_addr(self)
     }
-    pub fn for_key(key: &PrivateKey) -> Self {
+    #[cfg(test)]
+    pub fn for_key(key: &Identity) -> Self {
         Self {
             server_public: key.public(),
-            server_disco_public: Some(key.disco_public()),
+            server_disco_public: Some(key.discovery_key()),
             ..Self::default()
         }
     }
@@ -303,18 +425,29 @@ fn decode_addr(addr: &str) -> Result<Value> {
     }
     let bytes = URL_SAFE_NO_PAD.decode(rest).context("base64 decode")?;
     let mut reader = bytes.as_slice();
-    let value = ciborium::de::from_reader(&mut reader).context("CBOR unmarshal")?;
+    let value = ciborium::de::from_reader_with_recursion_limit(&mut reader, 12)
+        .context("CBOR unmarshal")?;
     if !reader.is_empty() {
         bail!("trailing data after CBOR address");
     }
     Ok(value)
 }
 
-fn as_map(value: &Value) -> Result<&[(Value, Value)]> {
-    match value {
-        Value::Map(m) => Ok(m),
-        _ => bail!("expected CBOR map"),
+fn as_map<'a>(value: &'a Value, allowed: &str) -> Result<&'a [(Value, Value)]> {
+    let fields = value.as_map().context("expected CBOR map")?;
+    let mut seen = 0u32;
+    for (key, value) in fields {
+        let key = key
+            .as_text()
+            .filter(|k| k.len() == 1)
+            .context("invalid field")?;
+        let bit = 1u32 << allowed.find(key).context("unknown field")?;
+        if seen & bit != 0 || matches!(value, Value::Null) {
+            bail!("duplicate or null field");
+        }
+        seen |= bit;
     }
+    Ok(fields)
 }
 fn lookup<'a>(fields: &'a [(Value, Value)], name: &str) -> Option<&'a Value> {
     fields.iter().rev().find_map(|(k, v)| {
@@ -367,11 +500,15 @@ fn read_key(fields: &[(Value, Value)], name: &str) -> Result<Option<[u8; 32]>> {
 
 pub fn parse_addr(addr: &str) -> Result<ConnInfo> {
     let value = decode_addr(addr)?;
-    let fields = as_map(&value)?;
+    let fields = as_map(&value, "pkqyri")?;
+    // Test the Go mode bit before reading q: hybrid PSKs are only 16 bytes.
+    if read_bool(fields, "y")? {
+        return Err(Error::UnsupportedHybrid.into());
+    }
     let mut ci = ConnInfo {
         server_public: read_key(fields, "p")?.unwrap_or_default(),
         server_disco_public: read_key(fields, "k")?,
-        preshared_key: read_key(fields, "q")?.filter(|k| *k != [0; 32]),
+        preshared_key: read_key(fields, "q")?,
         region_id: read_int(fields, "i")?,
         region: Vec::new(),
     };
@@ -379,7 +516,7 @@ pub fn parse_addr(addr: &str) -> Result<ConnInfo> {
         if matches!(value, Value::Null) {
             bail!("invalid tailcat address: region {ri} is null");
         }
-        let fields = as_map(value)?;
+        let fields = as_map(value, "icmN")?;
         let id = read_int(fields, "i")?;
         let mut r = Region {
             region_id: if id == 0 { ri as i64 + 1 } else { id },
@@ -394,7 +531,7 @@ pub fn parse_addr(addr: &str) -> Result<ConnInfo> {
             if matches!(value, Value::Null) {
                 bail!("invalid tailcat address: region {ri} node {ni} is null");
             }
-            let fields = as_map(value)?;
+            let fields = as_map(value, "niht46sdx")?;
             let mut n = Node {
                 name: read_string(fields, "n")?,
                 region_id: read_int(fields, "i")?,
@@ -424,13 +561,14 @@ pub fn parse_addr(addr: &str) -> Result<ConnInfo> {
     Ok(ci)
 }
 
+#[cfg(test)]
 /// A diagnostic decode preserving null entries and implicit-field omissions.
 pub fn parse_addr_raw(addr: &str) -> Result<serde_json::Value> {
     fn convert(value: &Value, level: usize) -> Result<serde_json::Value> {
         if matches!(value, Value::Null) {
             return Ok(serde_json::Value::Null);
         }
-        let fields = as_map(value)?;
+        let fields = as_map(value, "pkqyricmNnht46sdx")?;
         let mut out = serde_json::Map::new();
         if level == 0 {
             out.insert(
@@ -518,6 +656,7 @@ pub fn nat64_addr(addr: IpAddr) -> Ipv6Addr {
     }
 }
 
+#[cfg(test)]
 pub fn unmap_nat64(addr: Ipv6Addr) -> IpAddr {
     let raw = addr.octets();
     if raw[..12] == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0] {
@@ -547,7 +686,7 @@ pub fn parse_meow_ping(b: &[u8]) -> Option<([u8; 32], [u8; 32])> {
         return None;
     }
     let disco: [u8; 32] = b[37..69].try_into().ok()?;
-    if disco == [0; 32] {
+    if disco == [0; 32] || b[5..37] == [0; 32] || b[5..37] == disco {
         return None;
     }
     Some((b[5..37].try_into().ok()?, disco))
@@ -579,14 +718,14 @@ pub fn open_box(private: &[u8; 32], public: &[u8; 32], payload: &[u8]) -> Result
         .map_err(|_| anyhow!("NaCl box authentication failed"))
 }
 
-pub fn seal_disco(key: &PrivateKey, peer_disco: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>> {
+pub fn seal_disco(key: &Identity, peer_disco: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>> {
     let mut b = DISCO_MAGIC.to_vec();
-    b.extend_from_slice(&key.disco_public());
+    b.extend_from_slice(&key.discovery_key());
     b.extend(seal_box(&key.disco_private(), peer_disco, payload)?);
     Ok(b)
 }
 
-pub fn open_disco(key: &PrivateKey, packet: &[u8]) -> Result<([u8; 32], Vec<u8>)> {
+pub fn open_disco(key: &Identity, packet: &[u8]) -> Result<([u8; 32], Vec<u8>)> {
     if packet.len() < 78 || !packet.starts_with(DISCO_MAGIC) {
         bail!("invalid disco wrapper");
     }
@@ -612,107 +751,52 @@ pub fn encode_call_me_maybe(endpoints: &[SocketAddr]) -> Vec<u8> {
     b
 }
 
-pub fn parse_call_me_maybe(payload: &[u8]) -> Vec<SocketAddr> {
-    if payload.len() < 2 || payload[..2] != [3, 0] || !(payload.len() - 2).is_multiple_of(18) {
-        return vec![];
-    }
-    payload[2..]
-        .as_chunks::<18>()
-        .0
-        .iter()
-        .map(|p| {
-            let a = Ipv6Addr::from(<[u8; 16]>::try_from(&p[..16]).expect("chunk size"));
-            SocketAddr::new(
-                a.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(a)),
-                u16::from_be_bytes([p[16], p[17]]),
-            )
-        })
-        .collect()
+pub fn parse_call_me_maybe(payload: &[u8]) -> impl Iterator<Item = SocketAddr> + '_ {
+    let payload = if payload.starts_with(&[3, 0]) && (payload.len() - 2).is_multiple_of(18) {
+        payload
+    } else {
+        &[3, 0]
+    };
+    payload[2..].as_chunks::<18>().0.iter().map(|p| {
+        let a = Ipv6Addr::from(<[u8; 16]>::try_from(&p[..16]).expect("chunk size"));
+        SocketAddr::new(
+            a.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(a)),
+            u16::from_be_bytes([p[16], p[17]]),
+        )
+    })
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone)]
-struct CachedMap {
-    data: Vec<u8>,
-    etag: String,
-    stored_at: std::time::SystemTime,
-}
-#[cfg(not(target_arch = "wasm32"))]
-static MAP_CACHE: OnceLock<Mutex<HashMap<String, CachedMap>>> = OnceLock::new();
 
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn fetch_derp_map(url: Option<&str>, is_server: bool) -> Result<DerpMap> {
     let url = url.unwrap_or(DEFAULT_DERP_MAP_URL);
-    let cache = MAP_CACHE.get_or_init(Mutex::default);
-    let cached = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(url)
-        .cloned();
-    if let Some(c) = &cached
-        && c.stored_at.elapsed().unwrap_or(Duration::MAX) < Duration::from_secs(3600)
-        && let Ok(map) = serde_json::from_slice(&c.data)
+    let url = reqwest::Url::parse(url)?;
+    if url.scheme() != "https"
+        && !(url.scheme() == "http"
+            && url
+                .host_str()
+                .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+                .is_some_and(|ip| ip.is_loopback()))
     {
-        return Ok(map);
+        bail!("relay maps require HTTPS outside loopback");
     }
-    let store = |entry: CachedMap| {
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(url.into(), entry);
-    };
-    let fetch = async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()?;
-        let mut request = client
-            .get(url)
-            .header("Tailcat-Mode", if is_server { "server" } else { "client" });
-        if let Some(c) = &cached
-            && !c.etag.is_empty()
-        {
-            request = request.header("If-None-Match", &c.etag);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let mut res = client
+        .get(url)
+        .header("Tailcat-Mode", if is_server { "server" } else { "client" })
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut data = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        if data.len() + chunk.len() > 8 << 20 {
+            bail!("DERP map exceeds 8 MiB");
         }
-        let mut res = request.send().await?;
-        if res.status() == reqwest::StatusCode::NOT_MODIFIED {
-            if let Some(mut c) = cached.clone() {
-                let map: DerpMap = serde_json::from_slice(&c.data)?;
-                c.stored_at = std::time::SystemTime::now();
-                store(c);
-                return Ok(map);
-            }
-            bail!("DERP map returned 304 without a cached representation");
-        }
-        res.error_for_status_ref()?;
-        let etag = res
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or("")
-            .to_owned();
-        let mut data = Vec::new();
-        while let Some(chunk) = res.chunk().await? {
-            if data.len() + chunk.len() > 8 << 20 {
-                bail!("DERP map exceeds 8 MiB");
-            }
-            data.extend_from_slice(&chunk);
-        }
-        let map: DerpMap = serde_json::from_slice(&data).context("invalid DERP map JSON")?;
-        store(CachedMap {
-            data,
-            etag,
-            stored_at: std::time::SystemTime::now(),
-        });
-        Ok::<_, anyhow::Error>(map)
+        data.extend_from_slice(&chunk);
     }
-    .await;
-    match fetch {
-        Ok(map) => Ok(map),
-        Err(error) => match cached {
-            Some(c) => serde_json::from_slice(&c.data).context(error),
-            None => Err(error),
-        },
-    }
+    Ok(serde_json::from_slice(&data)?)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -732,6 +816,8 @@ pub async fn expand(ci: &mut ConnInfo, url: Option<&str>, is_server: bool) -> Re
     }
     let mut dm = fetch_derp_map(url, is_server).await?;
     if ci.region_id == -1 {
+        dm.regions
+            .retain(|id, region| *id > 0 && region.validate().is_ok());
         if dm.regions.is_empty() {
             bail!("failed to auto-detect any regions");
         }
@@ -747,7 +833,7 @@ pub async fn expand(ci: &mut ConnInfo, url: Option<&str>, is_server: bool) -> Re
                 .expect("nonempty regions")
         });
         ci.region = vec![dm.regions.remove(&id).expect("known region")];
-        ci.region_id = 0;
+        ci.region_id = id;
     } else {
         ci.region
             .push(dm.regions.remove(&ci.region_id).ok_or_else(|| {
@@ -825,20 +911,6 @@ pub async fn pick_best_region(dm: &DerpMap) -> Option<i64> {
     best.map(|(id, _)| id)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn resolve_addr(addr: &str, url: Option<&str>) -> Result<String> {
-    let mut ci = parse_addr(addr)?;
-    if !ci.region.is_empty() {
-        return Ok(addr.into());
-    }
-    expand(&mut ci, url, false).await?;
-    for region in &mut ci.region {
-        region.nodes.truncate(2);
-    }
-    ci.region_id = 0;
-    encode_addr(&ci)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,7 +919,7 @@ mod tests {
     fn preshared_key_roundtrips_and_rejects_bad_lengths() {
         let ci = ConnInfo {
             preshared_key: Some([42; 32]),
-            ..ConnInfo::for_key(&PrivateKey::new())
+            ..ConnInfo::for_key(&Identity::generate())
         };
         assert_eq!(parse_addr(&ci.addr().unwrap()).unwrap(), ci);
         let json = serde_json::to_string(&ci).unwrap();
@@ -888,7 +960,7 @@ mod tests {
 
     #[test]
     fn embeds_only_required_fields() {
-        let key = PrivateKey([7; 32]);
+        let key = Identity([7; 32]);
         let mut ci = ConnInfo::for_key(&key);
         ci.region.push(Region {
             region_id: 123,
@@ -963,15 +1035,15 @@ mod tests {
 
     #[test]
     fn keys_and_disco_authenticate() {
-        let a = PrivateKey([7; 32]);
-        let b = PrivateKey([8; 32]);
-        assert_ne!(a.public(), a.disco_public());
-        assert_eq!(a.disco_public(), a.clone().disco_public());
-        assert_eq!(a.to_string().parse::<PrivateKey>().unwrap(), a);
-        let packet = seal_disco(&a, &b.disco_public(), b"test").unwrap();
+        let a = Identity([7; 32]);
+        let b = Identity([8; 32]);
+        assert_ne!(a.public(), a.discovery_key());
+        assert_eq!(a.discovery_key(), a.clone().discovery_key());
+        assert_eq!(Identity::from_secret(a.export_secret()).unwrap(), a);
+        let packet = seal_disco(&a, &b.discovery_key(), b"test").unwrap();
         assert_eq!(
             open_disco(&b, &packet).unwrap(),
-            (a.disco_public(), b"test".to_vec())
+            (a.discovery_key(), b"test".to_vec())
         );
         let mut corrupted = packet;
         *corrupted.last_mut().unwrap() ^= 1;
@@ -985,7 +1057,7 @@ mod tests {
             "[2001:db8::1]:2345".parse().unwrap(),
         ];
         assert_eq!(
-            parse_call_me_maybe(&encode_call_me_maybe(&endpoints)),
+            parse_call_me_maybe(&encode_call_me_maybe(&endpoints)).collect::<Vec<_>>(),
             endpoints
         );
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
@@ -996,7 +1068,7 @@ mod tests {
 
     #[test]
     fn json_uses_go_key_and_field_names() {
-        let ci = ConnInfo::for_key(&PrivateKey([7; 32]));
+        let ci = ConnInfo::for_key(&Identity([7; 32]));
         let json = serde_json::to_value(&ci).unwrap();
         assert!(
             json["ServerPublic"]
