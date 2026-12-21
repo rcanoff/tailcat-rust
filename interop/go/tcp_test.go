@@ -192,8 +192,9 @@ func goPeer(ctx context.Context, role string) error {
 
 func payload(seed byte) []byte {
 	b := make([]byte, size)
-	for i := range b {
-		b[i] = byte(i*37+i/256) ^ seed
+	// Absolute offsets make duplicated or reordered windows observable.
+	for i := 0; i < len(b); i += 4 {
+		b[i], b[i+1], b[i+2], b[i+3] = byte(i), byte(i>>8), byte(i>>16), seed
 	}
 	return b
 }

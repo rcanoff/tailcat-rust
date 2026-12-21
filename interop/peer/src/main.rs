@@ -93,7 +93,12 @@ fn usage() -> io::Result<(f64, i64)> {
 }
 
 fn payload(seed: u8) -> Vec<u8> {
-    (0..SIZE).map(|i| (i * 37 + i / 256) as u8 ^ seed).collect()
+    let mut data = vec![0; SIZE];
+    for (word, bytes) in data.chunks_exact_mut(4).enumerate() {
+        let [a, b, c, _] = ((word * 4) as u32).to_le_bytes();
+        bytes.copy_from_slice(&[a, b, c, seed]);
+    }
+    data
 }
 
 async fn send(stream: &mut DuplexStream, seed: u8) -> Result<()> {
