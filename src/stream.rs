@@ -1,3 +1,4 @@
+pub(crate) mod limits;
 use crate::PeerKey;
 use std::{
     io,
@@ -9,6 +10,16 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
     sync::OwnedSemaphorePermit,
 };
+
+// Pipe operations register the actor like any other Tokio consumer. Notify
+// retains a permit even if a writer wakes us between polling and selecting.
+#[derive(Default)]
+pub(crate) struct PipeReady(pub(crate) tokio::sync::Notify);
+impl futures_util::task::ArcWake for PipeReady {
+    fn wake_by_ref(this: &Arc<Self>) {
+        this.0.notify_one();
+    }
+}
 
 struct Live {
     pipe: DuplexStream,

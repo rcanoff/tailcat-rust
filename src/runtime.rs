@@ -11,7 +11,10 @@ use crate::{
     discovery::{Candidates, MAX_CANDIDATES, Network, PROBE_TTL, Paths, Route, usable_endpoint},
     listener::Queue,
     protocol::{self, ConnInfo, DISCO_MAGIC, Identity, Region, open_disco, seal_disco},
-    stream::StreamControl,
+    stream::{
+        PipeReady, StreamControl,
+        limits::{BUFFER_SIZE, MAX_CONNECTIONS, TCP_RX, TCP_TX},
+    },
 };
 use anyhow::{Context as _, Result, anyhow};
 use boringtun::noise::{Tunn, TunnResult};
@@ -39,14 +42,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const BUFFER_SIZE: usize = 64 * 1024;
-// Reserve one extra receive window for unread bytes at TIME-WAIT.
-// Two application pipes + two RX windows + one TX window = 256 KiB.
-const TCP_RX: usize = 48 * 1024;
-const TCP_TX: usize = 32 * 1024;
+const TUNNEL_TICK: Duration = Duration::from_millis(250);
+const IDLE_PROBE: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(25);
 const MAX_PEERS: usize = 1024;
-// Reserve capacity before creating a socket, including half-open connections.
-const MAX_CONNECTIONS: usize = 32;
 const ACCEPT_BACKLOG: usize = 16;
 const MAX_PENDING_PINGS: usize = 128;
 
@@ -226,6 +224,8 @@ pub(crate) struct Actor {
     iface: Interface,
     sockets: SocketSet<'static>,
     links: Vec<Link>,
+    ready: Arc<PipeReady>,
+    scratch: Vec<u8>,
     slots: Arc<Semaphore>,
     streams: Vec<StreamControl>,
     paths: Paths,
@@ -237,6 +237,7 @@ pub(crate) struct Actor {
     next_port: u16,
     start: Instant,
     last_timers: Instant,
+    next_idle_probe: SmolInstant,
     last_advertise: Instant,
     pings: Vec<PendingPing>,
     // Transactions bind a direct-path candidate to an authenticated pong.
@@ -306,6 +307,8 @@ impl Actor {
             iface,
             sockets: SocketSet::new(vec![]),
             links: vec![],
+            ready: Arc::default(),
+            scratch: vec![0; 65536 + 128],
             commands,
             listeners: HashMap::new(),
             cancel: cancel.clone(),
@@ -315,6 +318,7 @@ impl Actor {
             bind_retry: None,
             start: Instant::now(),
             last_timers: Instant::now(),
+            next_idle_probe: SmolInstant::from_millis(0) + IDLE_PROBE,
             last_advertise: Instant::now() - Duration::from_secs(60),
             pings: vec![],
             probes: HashMap::new(),
@@ -383,9 +387,36 @@ impl Actor {
         self.network.lookups.shutdown().await;
         result
     }
+    fn tcp_now(&self) -> SmolInstant {
+        SmolInstant::from_millis(self.start.elapsed().as_millis() as i64)
+    }
+
+    fn next_deadline(&mut self) -> Option<Instant> {
+        let mut next = self.bind_retry.map(|(at, _)| at);
+        let mut schedule = |at| next = Some(next.map_or(at, |n| n.min(at)));
+        if !self.peers.is_empty() || !self.pings.is_empty() {
+            // BoringTun requires periodic maintenance; share its cadence with
+            // peer registration, liveness probes, and discovery expiry.
+            schedule(self.last_timers + TUNNEL_TICK);
+        }
+        if self.network.v4.is_some() {
+            schedule(self.last_stun + Duration::from_secs(25));
+        }
+        if !self.links.is_empty() {
+            let now = self.tcp_now();
+            if let Some(at) = self.iface.poll_at(now, &self.sockets) {
+                schedule(self.start + Duration::from_millis(at.total_millis().max(0) as u64));
+            }
+            for link in &self.links {
+                if let Some(at) = link.recover_by {
+                    schedule(at);
+                }
+            }
+        }
+        next
+    }
     async fn drive(&mut self) -> crate::Result<()> {
-        let mut interval = tokio::time::interval(Duration::from_millis(2));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let ready = self.ready.clone();
         let size = if self.network.mode == UdpMode::Disabled {
             0
         } else {
@@ -393,11 +424,13 @@ impl Actor {
         };
         let mut udp_buf = vec![0; size];
         let mut udp6_buf = vec![0; size];
+        self.tick().await;
         loop {
+            let deadline = self.next_deadline();
             tokio::select! {
                 Some(command) = self.commands.recv() => self.command(command).await,
                 packet = self.relay.incoming.recv() => {
-                    match packet {Some((key,data))=>self.incoming(key,data,None).await,None=>return Err(Error::RelayUnavailable)}
+                    match packet {Some((key,data))=>self.incoming(key,&data,None).await,None=>return Err(Error::RelayUnavailable)}
                 }
                 Some(Ok(Some(target))) = self.network.lookups.join_next(), if !self.network.lookups.is_empty() => self.network.request(target),
                 packet = Network::recv(&self.network.v4,&mut udp_buf) => {
@@ -406,7 +439,13 @@ impl Actor {
                 packet=Network::recv(&self.network.v6,&mut udp6_buf)=>{
                     if let Ok((n,source)) = packet { self.udp_packet(&udp6_buf[..n],source).await; }
                 }
-                _ = interval.tick() => {}
+                _ = ready.0.notified() => {}
+                _ = async {
+                    match deadline {
+                        Some(at)=>tokio::time::sleep_until(at.into()).await,
+                        None=>std::future::pending().await,
+                    }
+                }=>{}
             }
             self.tick().await;
         }
@@ -698,20 +737,20 @@ impl Actor {
             if let Some(peer) = self.peers.get(&key)
                 && let Ok(frame) = seal_disco(&self.key, &peer.disco_key, &data)
             {
-                self.send_packet(key, frame).await;
+                self.send_packet(key, frame);
             }
         } else {
             let data = protocol::encode_meow_ping(&self.key.public(), &self.key.discovery_key());
             self.send_relay(key, data);
         }
     }
-    async fn incoming(&mut self, key: [u8; 32], data: Vec<u8>, source: Option<SocketAddr>) {
-        if protocol::is_meow_packet(&data) {
+    async fn incoming(&mut self, key: [u8; 32], data: &[u8], source: Option<SocketAddr>) {
+        if protocol::is_meow_packet(data) {
             if source.is_some() {
                 return;
             }
             if let Some(policy) = &self.policy {
-                if let Some((sender, disco)) = protocol::parse_meow_ping(&data)
+                if let Some((sender, disco)) = protocol::parse_meow_ping(data)
                     && sender == key
                     && policy.permits(PeerKey(key))
                 {
@@ -721,7 +760,7 @@ impl Actor {
                         self.advertise().await;
                     }
                 }
-            } else if Some(key) == self.server && protocol::is_meowed_packet(&data) {
+            } else if Some(key) == self.server && protocol::is_meowed_packet(data) {
                 let mut i = 0;
                 while i < self.pings.len() {
                     if !self.pings[i].disco {
@@ -742,14 +781,14 @@ impl Actor {
             if self.network.mode == UdpMode::Disabled {
                 return;
             }
-            self.disco_packet(key, &data, source).await;
+            self.disco_packet(key, data, source).await;
             return;
         }
         if !self.peers.contains_key(&key) {
             return;
         }
-        let mut buf = vec![0; 65536 + 128];
-        let mut packet = data.as_slice();
+        let mut buf = std::mem::take(&mut self.scratch);
+        let mut packet = data;
         loop {
             let result = self.peers.get_mut(&key).unwrap().tunnel.decapsulate(
                 source.map(|s| s.ip()),
@@ -758,8 +797,7 @@ impl Actor {
             );
             match result {
                 TunnResult::WriteToNetwork(b) => {
-                    let out = b.to_vec();
-                    self.send_packet(key, out).await;
+                    self.send_packet(key, &*b);
                 }
                 TunnResult::WriteToTunnelV6(b, _) => {
                     self.receive_ip(PeerKey(key), b);
@@ -772,6 +810,7 @@ impl Actor {
             }
             packet = &[];
         }
+        self.scratch = buf;
     }
     fn insert_link(
         &mut self,
@@ -866,16 +905,16 @@ impl Actor {
         let packet = bytes.to_vec();
         self.device.incoming.push_back(packet);
     }
-    async fn send_packet(&self, key: [u8; 32], packet: Vec<u8>) {
+    fn send_packet(&self, key: [u8; 32], packet: impl AsRef<[u8]> + Into<Vec<u8>>) {
         if let Some(endpoint) = self.paths.direct(PeerKey(key)) {
-            if self.network.send(&packet, endpoint) {
+            if self.network.send(packet.as_ref(), endpoint) {
                 return;
             }
             self.paths.set(PeerKey(key), None);
         }
         // DERP is best effort. Never block the actor on a congested relay queue;
         // TCP/WireGuard retransmit dropped packets.
-        self.send_relay(key, packet);
+        self.send_relay(key, packet.into());
     }
     fn send_relay(&self, key: [u8; 32], packet: Vec<u8>) {
         let grant = self.peers[&key].grant.clone();
@@ -886,6 +925,24 @@ impl Actor {
         // (or abort) after processing the SYN-ACK and before sending that ACK.
         self.poll_ingress(now);
         self.poll_links();
+        // smoltcp 0.14 expires even quiet, established sockets at timeout.
+        // Arm one idle probe at a time: leaving a long periodic timer armed
+        // would prevent network_changed() from requesting an immediate probe.
+        if now >= self.next_idle_probe {
+            self.next_idle_probe = now + IDLE_PROBE;
+            for link in &self.links {
+                let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
+                if link.recover_by.is_none()
+                    && socket.state() == State::Established
+                    && socket.send_queue() == 0
+                {
+                    // Enabling arms the first probe now; clearing the interval
+                    // prevents dispatch from automatically rearming it.
+                    socket.set_keep_alive(Some(IDLE_PROBE));
+                    socket.set_keep_alive(None);
+                }
+            }
+        }
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         if !self.device.outgoing.is_empty() && self.links.iter().any(|l| l.recover_by.is_some()) {
             for bytes in &self.device.outgoing {
@@ -929,12 +986,13 @@ impl Actor {
             let _ = self.bind_network(attempt).await;
         }
         self.listeners.retain(|_, q| !q.tx.is_closed());
-        let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
+        let now = self.tcp_now();
         self.poll_tcp(now);
-        let timers_due = self.last_timers.elapsed() >= Duration::from_millis(250);
+        let timers_due = self.last_timers.elapsed() >= TUNNEL_TICK;
         if timers_due && self.server.is_some() {
             self.retry_stalled_syns(now);
         }
+        let mut buf = std::mem::take(&mut self.scratch);
         while let Some(packet) = self.device.outgoing.pop_front() {
             if packet.len() < 40 {
                 continue;
@@ -946,33 +1004,31 @@ impl Actor {
                     .find(|k| protocol::tc_addr_for_key(k) == target)
                     .copied()
             });
-            if let Some(key) = key {
-                let mut buf = vec![0; 65536 + 128];
-                if let TunnResult::WriteToNetwork(b) = self
+            if let Some(key) = key
+                && let TunnResult::WriteToNetwork(b) = self
                     .peers
                     .get_mut(&key)
                     .unwrap()
                     .tunnel
                     .encapsulate(&packet, &mut buf)
-                {
-                    self.send_packet(key, b.to_vec()).await;
-                }
+            {
+                self.send_packet(key, &*b);
             }
         }
+        self.scratch = buf;
         if timers_due {
             self.last_timers = Instant::now();
             self.retry_registration();
-            for key in self.peers.keys().copied().collect::<Vec<_>>() {
-                let mut buf = vec![0; 65536 + 128];
-                if let TunnResult::WriteToNetwork(b) = self
-                    .peers
-                    .get_mut(&key)
-                    .unwrap()
-                    .tunnel
-                    .update_timers(&mut buf)
+            let mut updates = Vec::new();
+            for (&key, peer) in &mut self.peers {
+                if let TunnResult::WriteToNetwork(frame) =
+                    peer.tunnel.update_timers(&mut self.scratch)
                 {
-                    self.send_packet(key, b.to_vec()).await;
+                    updates.push((key, frame.to_vec()));
                 }
+            }
+            for (key, frame) in updates {
+                self.send_packet(key, frame);
             }
             let mut pending = std::mem::take(&mut self.pings);
             for mut p in pending.drain(..) {
@@ -1012,7 +1068,8 @@ impl Actor {
         }
     }
     fn poll_links(&mut self) {
-        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        let waker = futures_util::task::waker_ref(&self.ready);
+        let mut cx = Context::from_waker(&waker);
         let mut remove = Vec::new();
         let mut discard_invalid = false;
         for (index, link) in self.links.iter_mut().enumerate() {
@@ -1090,36 +1147,47 @@ impl Actor {
                     continue;
                 }
             }
-            if socket.can_send() && !link.write_closed && link.pending.is_none() {
-                let available = (socket.send_capacity() - socket.send_queue()).min(16384);
-                let mut data = vec![0; available];
-                let mut buf = ReadBuf::new(&mut data);
-                match Pin::new(&mut link.pipe).poll_read(&mut cx, &mut buf) {
-                    Poll::Ready(Ok(())) if buf.filled().is_empty() => {
+            while socket.can_send() && !link.write_closed && link.pending.is_none() {
+                // Move bytes directly from the application pipe into the TCP
+                // transmit ring. Drain both halves of a wrapped ring and arm
+                // the pipe waker before going back to sleep.
+                let result = socket
+                    .send(|data| {
+                        let mut buf = ReadBuf::new(data);
+                        let read = Pin::new(&mut link.pipe).poll_read(&mut cx, &mut buf);
+                        let n = buf.filled().len();
+                        (n, read.map_ok(|_| n))
+                    })
+                    .expect("writable TCP ring");
+                match result {
+                    Poll::Ready(Ok(0)) => {
                         link.write_closed = true;
                         socket.close();
                     }
-                    Poll::Ready(Ok(())) => {
-                        let _ = socket.send_slice(buf.filled());
-                    }
+                    Poll::Ready(Ok(_)) => {}
                     Poll::Ready(Err(_)) => {
                         socket.abort();
+                        break;
                     }
-                    Poll::Pending => {}
+                    Poll::Pending => break,
                 }
             }
-            if socket.can_recv() && link.pending.is_none() {
-                let _ =
-                    socket.recv(
+            while socket.can_recv() && link.pending.is_none() {
+                let progress = socket
+                    .recv(
                         |data| match Pin::new(&mut link.pipe).poll_write(&mut cx, data) {
-                            Poll::Ready(Ok(n)) => (n, ()),
+                            Poll::Ready(Ok(n)) => (n, n > 0),
                             Poll::Ready(Err(_)) => {
                                 link.read_closed = true;
-                                (data.len(), ())
+                                (data.len(), true)
                             }
-                            Poll::Pending => (0, ()),
+                            Poll::Pending => (0, false),
                         },
-                    );
+                    )
+                    .expect("readable TCP ring");
+                if !progress {
+                    break;
+                }
             }
             // smoltcp clears the receive ring when TIME-WAIT expires, even
             // when the application is backpressured. Keep only the unread tail.
@@ -1128,7 +1196,7 @@ impl Actor {
                 socket.recv_slice(&mut tail).expect("readable TCP ring");
                 link.tail = tail.into();
             }
-            if !link.tail.is_empty() {
+            while !link.tail.is_empty() {
                 match Pin::new(&mut link.pipe).poll_write(&mut cx, link.tail.as_slices().0) {
                     Poll::Ready(Ok(n)) => {
                         link.tail.drain(..n);
@@ -1137,7 +1205,7 @@ impl Actor {
                         link.read_closed = true;
                         link.tail.clear();
                     }
-                    Poll::Pending => {}
+                    Poll::Pending => break,
                 }
             }
             if !socket.may_recv()
@@ -1307,7 +1375,7 @@ impl Actor {
                 .find(|p| p.disco_key == data[6..38])
                 .map(|p| p.key)
             {
-                self.incoming(key, data.to_vec(), Some(source)).await;
+                self.incoming(key, data, Some(source)).await;
             }
         } else {
             let keys = self
@@ -1322,7 +1390,7 @@ impl Actor {
             // DERP-authenticated registration bounds this trial set. BoringTun
             // verifies the WireGuard MAC and peer identity before yielding IP.
             for key in keys {
-                self.incoming(key, data.to_vec(), Some(source)).await;
+                self.incoming(key, data, Some(source)).await;
             }
         }
     }
@@ -1467,6 +1535,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_tcp_remains_usable_past_the_silent_peer_timeout() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let mut remote = listener.try_accept().unwrap();
+        // Like the Go benchmark peer, answer probes but do not initiate them
+        // or impose a separate local TCP idle timeout.
+        server.next_idle_probe = SmolInstant::from_secs(120);
+        server
+            .sockets
+            .get_mut::<tcp::Socket>(server.links[0].socket)
+            .set_timeout(None);
+        for ms in (250..=70000).step_by(250) {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        app.write_u8(42).await.unwrap();
+        forward(&mut client, &mut server, 70002);
+        forward(&mut server, &mut client, 70003);
+        assert_eq!(remote.read_u8().await.unwrap(), 42);
+    }
+
+    #[tokio::test]
     async fn reset_after_local_fin_is_not_end_of_response() {
         let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
         forward(&mut client, &mut server, 3);
@@ -1528,7 +1620,7 @@ mod tests {
                 tcp.fill_checksum(&server.local.into(), &client.local.into());
             }
             let encrypted = encrypted_ack(&mut client, &mut server, &ack);
-            client.incoming(server.key.public(), encrypted, None).await;
+            client.incoming(server.key.public(), &encrypted, None).await;
             client.poll_tcp(SmolInstant::from_millis(7));
             if let Some(deadline) = &mut client.links[0].recover_by {
                 *deadline = Instant::now();
@@ -1639,7 +1731,7 @@ mod tests {
         let delayed = encrypted_ack(&mut client, &mut server, &ack);
         client.recovery_timeout = Duration::ZERO;
         client.rebind().await.unwrap();
-        client.incoming(server.key.public(), delayed, None).await;
+        client.incoming(server.key.public(), &delayed, None).await;
         client.poll_tcp(SmolInstant::from_millis(7));
         let result = tokio::time::timeout(Duration::from_secs(1), app.read_u8())
             .await
@@ -1885,7 +1977,7 @@ mod tests {
         meow.extend_from_slice(&peer.discovery_key());
         tokio::time::timeout(
             Duration::from_millis(200),
-            actor.incoming(peer.public(), meow, None),
+            actor.incoming(peer.public(), &meow, None),
         )
         .await
         .expect("full relay queue stalled peer registration");

@@ -1,3 +1,4 @@
+mod workload;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::{
@@ -9,10 +10,10 @@ use tailcat::{
     Address, Admission, Client, ClientConfig, Error, Identity, Server, ServerConfig, Stream,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use workload::{receive, send, usage};
 
 static PARKS: AtomicUsize = AtomicUsize::new(0);
 static BLOCKING_THREADS: AtomicUsize = AtomicUsize::new(0);
-const SIZE: usize = 2 << 20;
 
 fn main() -> Result<()> {
     let mut input = String::new();
@@ -280,39 +281,5 @@ async fn client(config: ClientConfig) -> Result<()> {
         "{}",
         json!({"ok":true, "direct":direct, "parks":parks, "CPUms":cpu, "PeakKiB":usage()?.1})
     );
-    Ok(())
-}
-
-fn usage() -> io::Result<(f64, i64)> {
-    let mut ru = std::mem::MaybeUninit::uninit();
-    // SAFETY: getrusage initializes the complete output on success.
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let ru = unsafe { ru.assume_init() };
-    let ms = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
-    let unit = if cfg!(target_os = "macos") { 1024 } else { 1 };
-    Ok((ms(ru.ru_utime) + ms(ru.ru_stime), ru.ru_maxrss / unit))
-}
-
-fn payload(seed: u8) -> Vec<u8> {
-    let mut data = vec![0; SIZE];
-    for (word, bytes) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let [a, b, c, _] = ((word * 4) as u32).to_le_bytes();
-        *bytes = [a, b, c, seed];
-    }
-    data
-}
-
-async fn send(stream: &mut Stream, seed: u8) -> Result<()> {
-    stream.write_all(&payload(seed)).await?;
-    stream.shutdown().await?;
-    Ok(())
-}
-
-async fn receive(stream: &mut Stream, seed: u8) -> Result<()> {
-    let mut data = Vec::with_capacity(SIZE + 1);
-    stream.take(SIZE as u64 + 1).read_to_end(&mut data).await?;
-    ensure!(data == payload(seed), "corrupt or truncated stream");
     Ok(())
 }
