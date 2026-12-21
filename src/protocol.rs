@@ -367,8 +367,13 @@ impl ConnInfo {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn expand(&mut self, url: Option<&str>, is_server: bool) -> Result<()> {
-        expand(self, url, is_server).await
+    pub async fn expand(
+        &mut self,
+        url: Option<&str>,
+        is_server: bool,
+        udp: crate::UdpMode,
+    ) -> Result<()> {
+        expand(self, url, is_server, udp).await
     }
 }
 
@@ -774,7 +779,12 @@ pub async fn fetch_derp_map(url: Option<&str>, is_server: bool) -> Result<DerpMa
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn expand(ci: &mut ConnInfo, url: Option<&str>, is_server: bool) -> Result<()> {
+pub async fn expand(
+    ci: &mut ConnInfo,
+    url: Option<&str>,
+    is_server: bool,
+    udp: crate::UdpMode,
+) -> Result<()> {
     for r in &mut ci.region {
         if r.region_id == 0 {
             r.region_id = 1;
@@ -798,7 +808,11 @@ pub async fn expand(ci: &mut ConnInfo, url: Option<&str>, is_server: bool) -> Re
         for r in dm.regions.values_mut() {
             r.nodes.shuffle(&mut rand::thread_rng());
         }
-        let best = pick_best_region(&dm).await;
+        let best = if udp == crate::UdpMode::Disabled {
+            None
+        } else {
+            pick_best_region(&dm).await
+        };
         let id = best.unwrap_or_else(|| {
             **dm.regions
                 .keys()

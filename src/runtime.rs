@@ -942,8 +942,22 @@ impl Actor {
                 for addr in announced.take(MAX_CANDIDATES) {
                     candidates.learn(addr);
                 }
-                self.probes.retain(|_, (id, _, _)| *id != key);
-                for endpoint in candidates.addresses() {
+                // Unchanged candidates can still have a valid pong in flight.
+                let mut needed = candidates.addresses().collect::<Vec<_>>();
+                self.probes.retain(|_, (id, addr, sent)| {
+                    if *id != key {
+                        return true;
+                    }
+                    if sent.elapsed() >= PROBE_TTL {
+                        return false;
+                    }
+                    if !candidates.addresses().any(|a| a == *addr) {
+                        return false;
+                    }
+                    needed.retain(|a| a != addr);
+                    true
+                });
+                for endpoint in needed {
                     self.probe(key, endpoint).await;
                 }
                 self.peers.get_mut(&key).unwrap().candidates = candidates;
@@ -1419,7 +1433,8 @@ mod tests {
         .unwrap();
         let peer = Identity::generate();
         actor.add_peer(peer.public(), peer.discovery_key());
-        let endpoint: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = sink.local_addr().unwrap();
         let txid = [42; 12];
         actor
             .probes
@@ -1437,6 +1452,13 @@ mod tests {
             .await;
         assert_eq!(handle.path(peer.public_key()), Some(Path::Relay));
         assert!(actor.probes.contains_key(&txid));
+        let frame = seal_disco(
+            &peer,
+            &actor.key.discovery_key(),
+            &protocol::encode_call_me_maybe(&[endpoint]),
+        )
+        .unwrap();
+        actor.disco_packet(peer.public(), &frame, None).await;
         actor
             .disco_packet(peer.public(), &encrypted, Some(endpoint))
             .await;

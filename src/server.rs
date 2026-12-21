@@ -73,7 +73,7 @@ impl Server {
         if !info.region.is_empty() {
             info.region_id = 0;
         }
-        info.expand(config.derp_map_url.as_deref(), true)
+        info.expand(config.derp_map_url.as_deref(), true, config.udp)
             .await
             .map_err(|_| Error::MapUnavailable)?;
         let region = if info.region_id > 0 {

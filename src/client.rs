@@ -46,7 +46,7 @@ impl Client {
             return Err(Error::UnapprovedRelay);
         }
         let mut info = config.address.0;
-        info.expand(config.derp_map_url.as_deref(), false)
+        info.expand(config.derp_map_url.as_deref(), false, config.udp)
             .await
             .map_err(|_| Error::MapUnavailable)?;
         let region = info.region.pop().ok_or(Error::InvalidRegion)?;
