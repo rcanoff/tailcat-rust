@@ -1,20 +1,64 @@
 // Copyright (c) 2020 Tailscale Inc & contributors.
 // SPDX-License-Identifier: BSD-3-Clause
 // Adapted from spullara/tailcat-rs b24e19b; see THIRD_PARTY_NOTICES.md.
-use crate::{Error, Result, Stream};
+use crate::{Error, PeerKey, Result, Stream};
+use std::{
+    future::poll_fn,
+    sync::{Arc, Mutex, Weak},
+};
 use tokio::sync::mpsc;
+
+type Incoming = Mutex<mpsc::Receiver<Stream>>;
+
+pub(crate) struct Queue {
+    pub(crate) tx: mpsc::Sender<Stream>,
+    incoming: Weak<Incoming>,
+}
+impl Queue {
+    pub(crate) fn listen(port: u16, capacity: usize) -> (Self, Listener) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let incoming = Arc::new(Mutex::new(rx));
+        (
+            Self {
+                tx,
+                incoming: Arc::downgrade(&incoming),
+            },
+            Listener { port, incoming },
+        )
+    }
+    pub(crate) fn revoke(&self, peer: PeerKey) {
+        let Some(incoming) = self.incoming.upgrade() else {
+            return;
+        };
+        let mut rx = incoming.lock().unwrap();
+        // This actor is the only sender. Rotate the bounded queue once,
+        // retaining FIFO order and leaving half-open reservations untouched.
+        for _ in 0..rx.len() {
+            let stream = rx.try_recv().expect("queued connection");
+            if stream.peer_key() != peer {
+                self.tx.try_send(stream).expect("just released a slot");
+            }
+        }
+    }
+}
 
 /// A runtime port claim. Dropping it releases the claim; existing flows stay open.
 pub struct Listener {
-    pub(crate) port: u16,
-    pub(crate) incoming: mpsc::Receiver<Stream>,
+    port: u16,
+    incoming: Arc<Incoming>,
 }
 impl Listener {
     pub fn port(&self) -> u16 {
         self.port
     }
     pub async fn accept(&mut self) -> Result<Stream> {
-        self.incoming.recv().await.ok_or(Error::Closed)
+        poll_fn(|cx| self.incoming.lock().unwrap().poll_recv(cx))
+            .await
+            .ok_or(Error::Closed)
+    }
+    #[cfg(test)]
+    pub(crate) fn try_accept(&mut self) -> Option<Stream> {
+        self.incoming.lock().unwrap().try_recv().ok()
     }
 }
 
