@@ -23,7 +23,8 @@
   "scripts": {
     "build": "tsc && node scripts/build.mjs",
     "test": "node test/identity.mjs && bun test/identity.mjs",
-    "typecheck": "tsc --ignoreConfig --noEmit --strict --module nodenext test/types.ts"
+    "typecheck": "tsc --ignoreConfig --noEmit --strict --module nodenext test/types.ts",
+    "interop": "go -C ../interop/go test -tags node -count=1 -timeout 3m -v -run TestNode ."
   },
   "devDependencies": {
     "@types/node": "22.20.8",
