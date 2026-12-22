@@ -14,16 +14,33 @@ import (
 )
 
 const (
-	pingCount = 9
-	echoCount = 3
-	echoBytes = 128 << 10
-	bulkBytes = 512 << 10
+	pingCount      = 9
+	echoCount      = 3
+	echoBytes      = 128 << 10
+	sustainedBytes = 8 << 20
 )
+
+func rustBufferKiB(b *testing.B) int {
+	b.Helper()
+	switch os.Getenv("TAILCAT_TCP_BUFFER_KIB") {
+	case "", "1024":
+		return 1024
+	case "256":
+		return 256
+	case "128":
+		return 128
+	default:
+		b.Fatal("TAILCAT_TCP_BUFFER_KIB must be 128, 256 or 1024")
+		return 0
+	}
+}
 
 // Each pair is {request bytes, response bytes}. Both implementations run
 // the same sequence on one warm stream. The first round trip is untimed.
-func relayWorkload() [][2]int {
-	var steps [][2]int
+type relaySteps [][2]int
+
+func relayWorkload(bulkBytes int) relaySteps {
+	var steps relaySteps
 	for range 1 + pingCount {
 		steps = append(steps, [2]int{32, 32})
 	}
@@ -33,13 +50,22 @@ func relayWorkload() [][2]int {
 	return append(steps, [2]int{bulkBytes, 1}, [2]int{1, bulkBytes})
 }
 
-func timedExchange(ctx context.Context, conn net.Conn, client bool) error {
+func (steps relaySteps) timedExchange(ctx context.Context, conn net.Conn, client bool) error {
 	defer conn.Close()
 	deadline, _ := ctx.Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
 		return err
 	}
-	steps := relayWorkload()
+	var bulkBytes int
+	for _, step := range steps {
+		if min(step[0], step[1]) <= 0 {
+			return fmt.Errorf("invalid transfer length")
+		}
+		bulkBytes = max(bulkBytes, step[0], step[1])
+	}
+	if bulkBytes == 0 || bulkBytes > sustainedBytes || bulkBytes%4 != 0 {
+		return fmt.Errorf("invalid benchmark workload")
+	}
 	var elapsed []time.Duration
 	if client {
 		elapsed = make([]time.Duration, len(steps))
@@ -90,8 +116,17 @@ func timedExchange(ctx context.Context, conn net.Conn, client bool) error {
 }
 
 func BenchmarkRelayThroughput(b *testing.B) {
+	benchmarkRelay(b, 512<<10)
+}
+
+func BenchmarkRelaySustained(b *testing.B) {
+	benchmarkRelay(b, sustainedBytes)
+}
+
+func benchmarkRelay(b *testing.B, bulkBytes int) {
+	kib := rustBufferKiB(b)
 	bin := buildRustPeer(b, true)
-	steps := relayWorkload()
+	steps := relayWorkload(bulkBytes)
 	encoded, err := json.Marshal(steps)
 	if err != nil {
 		b.Fatal(err)
@@ -107,7 +142,7 @@ func BenchmarkRelayThroughput(b *testing.B) {
 					b.Fatal("use -benchtime=1x; repeat with -count")
 				}
 				b.StopTimer()
-				ctx, cancel := context.WithTimeout(b.Context(), 90*time.Second)
+				ctx, cancel := context.WithTimeout(b.Context(), 3*time.Minute)
 				defer cancel()
 				f := relayWithDelay(b, rtt/2)
 				f.region.Nodes[0].STUNPort = -1
@@ -116,8 +151,9 @@ func BenchmarkRelayThroughput(b *testing.B) {
 					b.Fatal(err)
 				}
 				start := func(lang, role, input string) *peer {
+					input = string(encoded) + " " + input
 					if lang == "Rust" {
-						input = string(encoded) + " " + input
+						input = fmt.Sprintf("%d %s", kib, input)
 					}
 					return startPeer(b, ctx, bin, lang, "throughput-"+role, input)
 				}
@@ -143,6 +179,10 @@ func BenchmarkRelayThroughput(b *testing.B) {
 				}
 				mbps := func(n int, d time.Duration) float64 { return float64(n*8) / d.Seconds() / 1e6 }
 				b.ReportMetric(0, "ns/op")
+				b.ReportMetric(float64(bulkBytes>>10), "bulk-KiB")
+				if pair[0] == "Rust" || pair[1] == "Rust" {
+					b.ReportMetric(float64(kib), "rust-buffer-KiB")
+				}
 				b.ReportMetric(pings[pingCount/2].Seconds()*1000, "rtt-ms")
 				b.ReportMetric(mbps(2*echoBytes*echoCount, echoes), "echo-Mbps")
 				b.ReportMetric(mbps(bulkBytes, samples[len(samples)-2]), "upload-Mbps")

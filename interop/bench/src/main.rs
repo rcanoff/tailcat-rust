@@ -23,12 +23,12 @@ struct Sample {
 // The unmodified reference closes a quiet TCP socket after 60s. Measure the
 // same connected, registered peer before dialing on both builds, then run a
 // second candidate trial with the stream open for the entire idle period.
-async fn sample() -> Result<Sample> {
-    tokio::time::sleep(Duration::from_secs(2)).await;
+async fn sample(idle: Duration) -> Result<Sample> {
+    tokio::time::sleep(idle.min(Duration::from_secs(2))).await;
     let start = Instant::now();
     let before = workload::usage()?.0;
     WAKES.store(0, Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    tokio::time::sleep(idle).await;
     let wakes = WAKES.load(Ordering::Relaxed);
     let cpu = workload::usage()?.0 - before;
     let elapsed = start.elapsed().as_secs_f64();
@@ -59,10 +59,14 @@ fn main() -> Result<()> {
 
 async fn run(addr: &str) -> Result<()> {
     let role = std::env::var("TAILCAT_TEST_ROLE")?;
+    let (addr, idle) = match addr.strip_prefix("short ") {
+        Some(addr) => (addr, Duration::from_secs(1)),
+        None => (addr, Duration::from_secs(60)),
+    };
     let (s, reserved, close) = match role.as_str() {
         "reference" => {
             let client = tailcat::Client::connect(addr, None, None).await?;
-            let s = sample().await?;
+            let s = sample(idle).await?;
             exchange(client.dial_tcp_port(1234).await?).await?;
             client.drain_tcp(Duration::from_secs(5)).await?;
             ensure!(
@@ -85,9 +89,9 @@ async fn run(addr: &str) -> Result<()> {
                     .await?;
             let (s, stream) = if role == "candidate-open-tcp" {
                 let stream = client.dial(1234).await?;
-                (sample().await?, stream)
+                (sample(idle).await?, stream)
             } else {
-                let s = sample().await?;
+                let s = sample(idle).await?;
                 (s, client.dial(1234).await?)
             };
             exchange(stream).await?;

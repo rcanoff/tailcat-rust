@@ -32,6 +32,15 @@ Each `ClientToServer` pair runs with zero and 175 ms added round-trip delay. Use
 
 After one warm-up, the client reports median RTT for nine 32-byte echoes. Echo Mbps counts both directions of three sequential 128 KiB echoes. Upload and download Mbps count 512 KiB in one direction, including a one-byte acknowledgment or request in elapsed time. Each peer verifies every payload. Connection setup and teardown are excluded.
 
+For sustained transfers use `BenchmarkRelaySustained`: the same sequence with 8 MiB each way for upload and download. Set `TAILCAT_TCP_BUFFER_KIB` to `128`, `256` or `1024` (default) for either benchmark or the memory probe. It configures both Rust endpoints at runtime; Go settings never change.
+
+```sh
+TAILCAT_TCP_BUFFER_KIB=256 go test -run '^$' -bench '^BenchmarkRelaySustained$' -benchtime=1x -timeout 15m .
+TAILCAT_TCP_BUFFER_KIB=1024 go test -run '^$' -bench '^BenchmarkStreamMemory$' -benchtime=1x -timeout 3m .
+```
+
+The memory probe starts two fresh release Rust processes over the private relay. It holds 32 streams open and queues twice the selected buffer size per stream in each direction without reading. Each process reports its peak RSS in KiB before opening streams and again with every slot occupied. Only after both samples does it read, verify the bytes and check EOF. These are process high-water marks, not a per-stream allocation or an upper bound. The idle probe's configured payload cap is calculated separately; it is not a memory measurement.
+
 ## Pull requests
 
 Start from `main` and submit one issue per branch (`feat/<issue>-<topic>`). Link the issue, explain the behavior, include focused regression coverage and report checks and untested platforms. Get an independent review before merging. Discuss protocol, dependency or compiler-floor changes before implementing them.

@@ -1,3 +1,4 @@
+mod memory;
 mod throughput;
 mod workload;
 use anyhow::{Context, Result, bail, ensure};

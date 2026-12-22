@@ -18,11 +18,15 @@ pub(crate) fn usage() -> io::Result<(f64, i64)> {
 
 pub(crate) fn payload(seed: u8, size: usize) -> Vec<u8> {
     let mut data = vec![0; size];
+    fill_payload(&mut data, seed, 0);
+    data
+}
+
+pub(crate) fn fill_payload(data: &mut [u8], seed: u8, offset: usize) {
     for (word, bytes) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let [a, b, c, _] = ((word * 4) as u32).to_le_bytes();
+        let [a, b, c, _] = ((offset + word * 4) as u32).to_le_bytes();
         *bytes = [a, b, c, seed];
     }
-    data
 }
 
 pub(crate) async fn send(stream: &mut (impl AsyncWrite + Unpin), seed: u8) -> Result<()> {

@@ -154,7 +154,7 @@ func TestMain(m *testing.M) {
 	})
 	deadline := 40 * time.Second
 	if role == "throughput-client" || role == "throughput-server" {
-		deadline = 90 * time.Second
+		deadline = 3 * time.Minute
 	} else if role == "benchmark-server" {
 		deadline = 90 * time.Second
 		role = "server"
@@ -178,14 +178,21 @@ func goPeer(ctx context.Context, role string) error {
 	if path {
 		role = role[len("path-"):]
 	}
+	input := scan.Bytes()
 	transfer := exchange
 	if role == "throughput-client" || role == "throughput-server" {
 		role = role[len("throughput-"):]
-		transfer = timedExchange
+		plan, rest, ok := bytes.Cut(input, []byte(" "))
+		var steps relaySteps
+		if !ok || json.Unmarshal(plan, &steps) != nil {
+			return errors.New("missing benchmark workload")
+		}
+		input = rest
+		transfer = steps.timedExchange
 	}
 	if role == "server" || role == "identity" {
 		var region tailcfg.DERPRegion
-		if err := json.Unmarshal(scan.Bytes(), &region); err != nil {
+		if err := json.Unmarshal(input, &region); err != nil {
 			return err
 		}
 		s := &tailcat.Server{Region: &region, Logf: logger.Discard}
@@ -227,7 +234,7 @@ func goPeer(ctx context.Context, role string) error {
 		ln.Close()
 		return s.DrainTCP(ctx)
 	}
-	c := &tailcat.Client{Server: tailcat.Addr(scan.Text()), Logf: logger.Discard}
+	c := &tailcat.Client{Server: tailcat.Addr(input), Logf: logger.Discard}
 	defer c.Close()
 	conn, err := c.DialTCPPort(ctx, 1234)
 	if err != nil {
