@@ -43,6 +43,7 @@ async fn listen(authorized: PeerKey) -> tailcat_rust::Result<()> {
 ```
 
 - Parse invitations with `Address::parse` offline. Set `ClientConfig::new(address).identity` to the identity whose public key you registered. After `Client::connect`, use `client.dial(4433).await`. Both sides get a Tokio `AsyncRead + AsyncWrite` stream, not a message protocol. The examples show framing and bounded reads.
+- A successful connection confirms a discovery reply, **not** a matching PSK or an open service. Wait for a successful dial before sending application data. Status and path snapshots can include private network addresses; keep them out of public logs.
 - Embedded relays are denied before DNS or dialing. Check **every** destination in `Address::embedded_region()` against independent policy before calling `ClientConfig::approve_embedded`. Do not approve a host, IP override or certificate pin just because an invitation contains it.
 - Endpoints generate fresh identities by default. For persistent pairing, store the bytes from `Identity::export_secret` in a secret store and restore them with `Identity::from_secret`. Keep the server identity, PSK and region selection stable or issue a new invitation. Do not log secrets or encoded addresses. No-PSK compatibility requires explicit `disable_preshared_key` and `Address::parse_allowing_no_psk`; prefer the default PSK.
 - Hybrid invitations return `Error::UnsupportedHybrid`, even when no PSK is required. Neither parser downgrades a hybrid invitation to classic mode.
@@ -100,4 +101,4 @@ Not included: an application-level datagram API, subnet routing, port-forwarding
 
 ## License
 
-BSD-3-Clause. For redistribution, include [LICENSE](LICENSE), [third-party notices](THIRD_PARTY_NOTICES.md) and [dependency licenses](DEPENDENCY_LICENSES.txt). This project is not endorsed by Tailscale or by the authors of tailcat-rs.
+BSD-3-Clause. For redistribution, include [LICENSE](https://github.com/rcanoff/tailcat-rust/blob/main/LICENSE), [third-party notices](https://github.com/rcanoff/tailcat-rust/blob/main/THIRD_PARTY_NOTICES.md) and [dependency licenses](https://github.com/rcanoff/tailcat-rust/blob/main/DEPENDENCY_LICENSES.txt). This project is not endorsed by Tailscale or by the authors of tailcat-rs.

@@ -3,7 +3,7 @@
 // Adapted from spullara/tailcat-rs b24e19b; see THIRD_PARTY_NOTICES.md.
 use crate::{
     Address, Error, Identity, PeerKey, PingResult, Result, RuntimeStatus, Stream,
-    runtime::{Actor, Command, Handle, connection_error},
+    runtime::{Actor, Command, Handle},
 };
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 pub struct ClientConfig {
     address: Address,
     approved: bool,
+    /// Candidate discovery and direct UDP policy. Defaults to automatic discovery.
     pub udp: crate::UdpMode,
     /// Local TCP buffer capacity per direction for each dialed stream (default: 1 MiB).
     pub tcp_buffer_size: crate::TcpBufferSize,
@@ -21,11 +22,14 @@ pub struct ClientConfig {
     /// Maximum time for interrupted streams to recover after a network change.
     /// Defaults to 60 seconds. Larger values are capped at 60 seconds.
     pub recovery_timeout: Option<Duration>,
+    /// The client identity to register. Replace the fresh default for persistent pairing.
     pub identity: Identity,
+    /// Trusted HTTPS map URL for region IDs. Defaults to the Tailcat public map.
     pub derp_map_url: Option<String>,
 }
 
 impl ClientConfig {
+    /// Prepare a fresh client identity. Embedded relay destinations start unapproved.
     pub fn new(address: Address) -> Self {
         Self {
             address,
@@ -47,11 +51,16 @@ impl ClientConfig {
     }
 }
 
+/// A running client for one server. Drop requests cancellation; await close to join it.
 pub struct Client {
     handle: Handle,
     public_key: PeerKey,
 }
 impl Client {
+    /// Start the endpoint and wait for a discovery reply via the relay.
+    /// This does not prove that the PSK matches or a service is listening.
+    /// Use [Self::dial] for an authenticated TCP stream. Check embedded relay
+    /// destinations independently before [ClientConfig::approve_embedded].
     pub async fn connect(config: ClientConfig) -> crate::Result<Self> {
         if config.address.embedded_region().is_some() && !config.approved {
             return Err(Error::UnapprovedRelay);
@@ -74,12 +83,12 @@ impl Client {
             config.recovery_timeout,
             config.tcp_buffer_size,
         )
-        .await
-        .map_err(connection_error)?;
+        .await?;
         let client = Self { handle, public_key };
         client.ping().await?;
         Ok(client)
     }
+    /// Public node identity to register with the server, not a discovery key.
     pub fn public_key(&self) -> PeerKey {
         self.public_key
     }
@@ -87,12 +96,15 @@ impl Client {
     pub fn path(&self, peer: PeerKey) -> Option<crate::Path> {
         self.handle.path(peer)
     }
+    /// Snapshot of local capacity, peer counters and potentially private addresses.
     pub async fn status(&self) -> Result<RuntimeStatus> {
         self.handle.status().await
     }
+    /// Time a discovery reply through the relay without opening a service.
     pub async fn ping(&self) -> Result<Duration> {
         Ok(self.do_ping(false).await?.latency)
     }
+    /// Probe peer discovery over the selected path. Requires UDP discovery on both peers.
     pub async fn disco_ping(&self) -> Result<PingResult> {
         self.do_ping(true).await
     }
@@ -107,7 +119,6 @@ impl Client {
             .await
             .map_err(|_| Error::DiscoveryFailed)?
             .map_err(|_| Error::Closed)?
-            .map_err(|_| Error::DiscoveryFailed)
     }
     /// Open a TCP stream to this server. Dropping the pending future cancels it.
     pub async fn dial(&self, port: u16) -> Result<Stream> {

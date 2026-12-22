@@ -29,6 +29,7 @@ const MAX_ADDRESS_BYTES: usize = 64 << 10;
 pub struct Identity(pub(crate) [u8; 32]);
 
 impl Identity {
+    /// Generate a fresh identity using the operating system's random source.
     pub fn generate() -> Self {
         let mut raw = [0; 32];
         OsRng.fill_bytes(&mut raw);
@@ -49,6 +50,7 @@ impl Identity {
         self.0
     }
 
+    /// Public node key for registration and admission checks.
     pub fn public_key(&self) -> PeerKey {
         PeerKey(self.public())
     }
@@ -65,6 +67,7 @@ impl Identity {
         raw
     }
 
+    /// Public discovery key derived from this identity, distinct from its node key.
     pub fn discovery_key(&self) -> [u8; 32] {
         x25519_dalek::x25519(self.disco_private(), x25519_dalek::X25519_BASEPOINT_BYTES)
     }
@@ -86,6 +89,7 @@ impl fmt::Debug for Identity {
 pub struct PeerKey(pub(crate) [u8; 32]);
 
 impl PeerKey {
+    /// Import a nonzero node key. Verify its origin independently before admitting it.
     pub fn from_bytes(bytes: [u8; 32]) -> crate::Result<Self> {
         if bytes == [0; 32] {
             return Err(Error::InvalidKey);
@@ -93,6 +97,7 @@ impl PeerKey {
         Ok(Self(bytes))
     }
 
+    /// Raw public node key bytes, suitable for out-of-band pairing.
     pub fn to_bytes(self) -> [u8; 32] {
         self.0
     }
@@ -207,6 +212,8 @@ impl fmt::Debug for Address {
 }
 
 impl Address {
+    /// Parse a classic invitation offline, requiring a pre-shared key.
+    /// Structural validation does not establish trust in embedded relay destinations.
     pub fn parse(addr: &str) -> crate::Result<Self> {
         let address = Self::parse_allowing_no_psk(addr)?;
         if !address.has_psk() {
@@ -239,30 +246,40 @@ impl Address {
     pub fn encode(&self) -> String {
         self.0.addr().expect("encoding into a Vec cannot fail")
     }
+    /// Public identity of the invited server.
     pub fn peer_key(&self) -> PeerKey {
         PeerKey(self.0.server_public)
     }
+    /// Public key used for discovery with the server, not its admission identity.
     pub fn discovery_key(&self) -> [u8; 32] {
         self.0.server_disco_public.expect("validated discovery key")
     }
+    /// Whether a pre-shared key was supplied in the invitation.
     pub fn has_psk(&self) -> bool {
         self.0.preshared_key.is_some()
     }
+    /// Region to look up in the relay map, or None for an embedded region.
     pub fn region_id(&self) -> Option<i64> {
         (self.0.region_id > 0).then_some(self.0.region_id)
     }
+    /// Destinations to verify before approving the invitation, or None for a map region.
     pub fn embedded_region(&self) -> Option<&Region> {
         self.0.region.first()
     }
 }
 
+/// A group of relay and STUN nodes. Only trusted sources should supply network destinations.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Region {
+    /// Positive map identifier, or zero for an unnumbered embedded region.
     #[serde(rename = "RegionID")]
     pub region_id: i64,
+    /// Short region label from the map, for display only.
     pub region_code: String,
+    /// Human-readable region name from the map.
     pub region_name: String,
+    /// Candidate nodes. At least one must support relay traffic.
     #[serde(deserialize_with = "region_nodes")]
     pub nodes: Vec<Node>,
 }
@@ -273,23 +290,35 @@ fn region_nodes<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Node
     Ok(Option::<Vec<Node>>::deserialize(d)?.unwrap_or_default())
 }
 
+/// Network targets and certificate policy for a relay-map entry.
+/// Check all overrides against trusted configuration, not just the hostname.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Node {
+    /// Node label from the map.
     pub name: String,
+    /// Owning region's map identifier.
     #[serde(rename = "RegionID")]
     pub region_id: i64,
+    /// Host for relay requests and, by default, DNS and TLS verification.
     pub host_name: String,
+    /// Override TLS name or a sha256-raw: certificate pin. Empty uses the hostname.
     pub cert_name: String,
+    /// IPv4 override. Empty allows DNS; the string "none" disables this family.
     #[serde(rename = "IPv4")]
     pub ipv4: String,
+    /// IPv6 override. Empty allows DNS; the string "none" disables this family.
     #[serde(rename = "IPv6")]
     pub ipv6: String,
+    /// STUN port. Zero uses 3478; -1 disables STUN on this node.
     #[serde(rename = "STUNPort")]
     pub stun_port: i32,
+    /// TLS relay port. Zero uses 443.
     #[serde(rename = "DERPPort")]
     pub derp_port: i32,
+    /// Wire-format compatibility field. Insecure nodes are rejected by validation.
     pub insecure_for_tests: bool,
+    /// Use for STUN only, never for relay connections.
     #[serde(rename = "STUNOnly")]
     pub stun_only: bool,
 }

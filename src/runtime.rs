@@ -13,7 +13,6 @@ use crate::{
     protocol::{self, ConnInfo, DISCO_MAGIC, Identity, Region, open_disco, seal_disco},
     stream::{PipeReady, StreamControl, limits::MAX_CONNECTIONS},
 };
-use anyhow::{Context as _, Result, anyhow};
 use boringtun::noise::{Tunn, TunnResult};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
@@ -50,22 +49,25 @@ const CLOSE_DELAY: Duration = Duration::from_secs(10);
 const MAX_TIME_WAIT: usize = 1024;
 const MAX_PENDING_PINGS: usize = 128;
 
-pub(crate) fn connection_error(error: anyhow::Error) -> Error {
-    error.downcast::<Error>().unwrap_or(Error::RelayUnavailable)
-}
-
+/// A discovery round trip. This does not establish a TCP connection.
 #[derive(Debug, Clone)]
 pub struct PingResult {
+    /// Elapsed time, including any discovery retries.
     pub latency: Duration,
+    /// Source of a direct UDP reply, or None for a relayed reply.
     pub endpoint: Option<SocketAddr>,
+    /// Selected relay region, even if the reply took a direct path.
     pub derp_region_id: i64,
 }
 
 /// A consistent snapshot taken by the task that owns the network stack.
 #[derive(Debug, Clone)]
 pub struct RuntimeStatus {
+    /// This endpoint's virtual IPv6 address, not a local interface address.
     pub address: Ipv6Addr,
+    /// Public identity of this endpoint.
     pub public_key: PeerKey,
+    /// Region used for relay traffic and discovery.
     pub derp_region_id: i64,
     /// Local UDP port, or None when using only the relay.
     pub udp_port: Option<u16>,
@@ -73,16 +75,25 @@ pub struct RuntimeStatus {
     pub active_tcp_connections: usize,
     /// Slots free for a new stream. Unread data and retained handles can hold slots.
     pub available_tcp_slots: usize,
+    /// Registered peers, ordered by public key. Registration is not a service health check.
     pub peers: Vec<PeerStatus>,
 }
 
+/// Recently observed routes and counters for one registered identity.
+/// This includes network addresses; treat diagnostic output as private.
 #[derive(Debug, Clone)]
 pub struct PeerStatus {
+    /// Identity associated with this registration.
     pub public_key: PeerKey,
+    /// Virtual IPv6 address derived from the peer's public key.
     pub address: Ipv6Addr,
+    /// Recently verified UDP destination, or None when using the relay.
     pub direct_endpoint: Option<SocketAddr>,
+    /// Time since the current tunnel's last handshake, if established.
     pub handshake_age: Option<Duration>,
+    /// Sent byte count reported by the current tunnel, not application acknowledgements.
     pub tx_bytes: u64,
+    /// Received byte count reported by the current tunnel.
     pub rx_bytes: u64,
 }
 
@@ -162,7 +173,7 @@ pub(crate) enum Command {
     },
     Ping {
         disco: bool,
-        result: oneshot::Sender<Result<PingResult>>,
+        result: oneshot::Sender<crate::Result<PingResult>>,
     },
     Drain(oneshot::Sender<watch::Receiver<crate::Result<()>>>),
 }
@@ -224,7 +235,7 @@ struct PendingPing {
     sent: Instant,
     disco: bool,
     txid: [u8; 12],
-    result: oneshot::Sender<Result<PingResult>>,
+    result: oneshot::Sender<crate::Result<PingResult>>,
 }
 
 pub(crate) struct Actor {
@@ -274,7 +285,7 @@ impl Actor {
         route: Route,
         recovery_timeout: Option<Duration>,
         tcp_buffer_size: TcpBufferSize,
-    ) -> Result<Handle> {
+    ) -> crate::Result<Handle> {
         let (mut actor, mut handle) =
             Self::new(key, region, config, server, route, tcp_buffer_size).await?;
         if let Some(timeout) = recovery_timeout {
@@ -291,9 +302,9 @@ impl Actor {
         server: Option<ConnInfo>,
         route: Route,
         tcp_buffer_size: TcpBufferSize,
-    ) -> Result<(Self, Handle)> {
+    ) -> crate::Result<(Self, Handle)> {
         let relay = derp::connect(&key, &region, config.is_some(), route.proxy).await?;
-        let network = Network::bind(route.udp).await.context("bind UDP")?;
+        let network = Network::bind(route.udp).await?;
         let paths = Paths::default();
         let local = protocol::tc_addr_for_key(&key.public());
         let mut device = PacketDevice::default();
@@ -306,7 +317,7 @@ impl Actor {
         iface
             .routes_mut()
             .add_default_ipv6_route(local)
-            .map_err(|e| anyhow!("route: {e:?}"))?;
+            .map_err(|_| Error::NetworkUnavailable)?;
         let (tx, commands) = mpsc::channel(128);
         let cancel = CancellationToken::new();
         let mut actor = Self {
@@ -581,7 +592,7 @@ impl Actor {
                 self.last_advertise = self.last_stun;
                 Ok(())
             }
-            Err(_) => {
+            Err(error) => {
                 // A wake can precede usable local interfaces. Keep the relay
                 // usable and retry locally without extending any flow deadline.
                 self.network = Network::empty(mode);
@@ -591,7 +602,7 @@ impl Actor {
                         attempt + 1,
                     )
                 });
-                Err(Error::NetworkUnavailable)
+                Err(error)
             }
         }
     }
@@ -737,7 +748,7 @@ impl Actor {
                 }
                 self.pings.retain(|ping| !ping.result.is_closed());
                 if self.pings.len() >= MAX_PENDING_PINGS {
-                    let _ = result.send(Err(anyhow!("too many pending pings")));
+                    let _ = result.send(Err(Error::Capacity));
                     return;
                 }
                 let mut p = PendingPing {
@@ -1202,7 +1213,7 @@ impl Actor {
                     continue;
                 }
                 if p.started.elapsed() > Duration::from_secs(10) {
-                    let _ = p.result.send(Err(anyhow!("ping timed out")));
+                    let _ = p.result.send(Err(Error::DiscoveryFailed));
                     continue;
                 }
                 if p.sent.elapsed() >= Duration::from_secs(1) {
@@ -2546,14 +2557,7 @@ mod tests {
                 result,
             })
             .await;
-        assert!(
-            received
-                .await
-                .unwrap()
-                .unwrap_err()
-                .to_string()
-                .contains("too many")
-        );
+        assert_eq!(received.await.unwrap().unwrap_err(), Error::Capacity);
         receivers.clear();
         let (result, received) = oneshot::channel();
         actor
