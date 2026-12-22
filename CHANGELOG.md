@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- Add the `Tailcat` Swift package for iPhone, iOS Simulator and macOS. Xcode downloads the signed client from the same release as the Rust crate. Apps no longer need a Rust toolchain to use the client.
+- Connect with a persistent identity, forward a service to a loopback port and signal network changes from Swift. Keep application authentication on the forwarded connection.
+
 ## 0.1.1
 
 - Fix relay connections on iOS when no filesystem CA bundle is available. Relay TLS uses the Mozilla roots from `webpki-roots` on iOS. Other platforms still use native roots.

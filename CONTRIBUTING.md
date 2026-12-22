@@ -15,6 +15,17 @@ just check
 
 `just check` runs the same native, dependency, package and reference checks as CI. It inspects local edits; `just package` requires a clean checkout. Only CI runs the release dry run. On Windows `just check` runs the native checks; the private process probes need Unix. Run a single group with `just native`, `just policy`, `just package` or `just reference`. The library forbids unsafe code, requires public documentation and rejects leftover debugging macros, `todo!` and `unimplemented!`. Clippy and rustdoc warnings fail CI.
 
+### Apple client
+
+For app integration, follow the [iOS and macOS guide](docs/ios.md). To change the SDK, use macOS with Xcode, Swift 6, CMake and Go 1.27.4 or newer. Run `rustup target add` **inside this checkout** so the targets install for the pinned compiler, not your default toolchain. On macOS, `just check` includes `just apple-check`.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+just apple-check
+```
+
+The check builds all five slices from `ffi/` and the Rust library in this checkout. The `smoke` profile skips release optimization. A temporary package substitutes that local XCFramework for the release asset, compiles the guide examples, runs the Swift tests, builds for iOS and the simulator and transfers data in both directions with two private Go peers. No signing key or public relay is needed. `swift test` at a published tag exercises the uploaded binary instead.
+
 On an Apple Silicon Mac with a booted iOS Simulator and the `aarch64-apple-ios-sim` Rust target, check relay trust without a filesystem CA bundle:
 
 ```sh
@@ -23,11 +34,13 @@ SIMCTL_CHILD_SSL_CERT_FILE=/dev/null SIMCTL_CHILD_SSL_CERT_DIR=/nonexistent \
   cargo test --locked --target aarch64-apple-ios-sim --lib ios_relay_verifier
 ```
 
+### Reference and dependency checks
+
 The reference checks and transport benchmarks require Go 1.27.4 or newer. `just reference` verifies Tailcat v0.8.0, checks both private Rust programs and runs the loopback matrix. Rust and Go run in separate processes; the harness filters endpoint advertisements and counts relayed data frames. Never use public relays for CI or put live addresses or credentials in fixtures.
 
-Use stable Rust for builds. The locked `curve25519-dalek` 4.1.3 is outside the affected configuration of [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) on stable. The exception in `deny.toml` is limited to the existing upstream dependents and expires on 2027-02-27. Recheck upstream fixes before that date.
+`just policy` checks the locked library, private tools and Apple bindings against `deny.toml`. It compares library dependency names, versions and license expressions on all three supported targets with `DEPENDENCY_LICENSES.txt`. The five Apple slices must also account for each extra dependency in `ffi/BINDING_LICENSES.txt`. Update inventories and license texts together. Review new sources, license exceptions and advisory changes explicitly; do not suppress a finding to make CI pass.
 
-`just policy` checks all three locked Rust graphs against the same `deny.toml` and compares names, versions and license expressions in `DEPENDENCY_LICENSES.txt` with library dependencies on all three supported targets. Update the inventory and actual license texts together. Review new sources, license exceptions and advisory changes explicitly; do not suppress a finding to make CI pass.
+Use stable Rust for builds. The locked `curve25519-dalek` 4.1.3 is outside the affected configuration of [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) on stable. The exception in `deny.toml` is limited to the existing upstream dependents and expires on 2027-02-27. Recheck upstream fixes before that date.
 
 ## Idle cost and shutdown
 
@@ -64,8 +77,9 @@ For adapted code, record its source revision, original paths, changes and licens
 
 ## Publishing
 
-The first release is manual. After CI passes on `main`, use a clean checkout of that exact commit. Run `cargo login` with a short-lived token that can publish new crates, then `cargo publish --locked`. Verify the upload before creating the `v0.1.0` GitHub release. The workflow skips this tag. Revoke the bootstrap token after use.
+The crate and Swift package share a stable `vX.Y.Z` tag. Keep the `crates-io` GitHub environment restricted to release tags. The Trusted Publisher is `rcanoff/tailcat-rust`, workflow `release.yml`, environment `crates-io`. Neither a registry token nor an Apple private key belongs in the repository.
 
-Before the next release, protect the `crates-io` GitHub environment with a required reviewer and restrict deployments to `v*` tags. In the crate's [Trusted Publishing settings](https://crates.io/docs/trusted-publishing), select GitHub, owner `rcanoff`, repository `tailcat-rust`, workflow `release.yml` and environment `crates-io`. No registry token belongs in GitHub secrets.
-
-For later versions, update the manifest, lockfiles and changelog in a PR. Wait for CI on the merged `main` commit, then publish a stable GitHub release tagged `vX.Y.Z` at that commit. The workflow checks the exact commit and crate version before requesting approval to publish. A tag push alone does not publish the crate.
+1. In the release PR, update `Cargo.toml`, `ffi/Cargo.toml` and `CHANGELOG.md`. Run `cargo update -w --manifest-path <manifest>` for the root, `ffi`, `interop/peer`, `interop/bench` and `node` workspaces. In `node/Cargo.lock` only the `tailcat-rust` entry changes for a version bump. Leave the private Node package version alone. Check each graph with `cargo tree --locked --manifest-path <manifest>`.
+2. On the signing Mac, run `TAILCAT_SIGNING_IDENTITY="<Apple Distribution certificate fingerprint>" just apple-prepare`. It builds the optimized XCFramework, signs and timestamps it, updates `Package.swift` with the tag and ZIP checksum and tests the extracted archive. Commit the manifest, not the binary. Keep `CTailcat.xcframework.zip` and `CTailcat.xcframework.zip.sha256` in `dist/vX.Y.Z/` through publication, outside Cargo's disposable `target/`. Signing again or repacking changes the checksum. If native inputs change, prepare again and update the PR before tagging.
+3. After review, merge and wait for CI on `main`. On the signing Mac, check out clean, up-to-date `main` and run `just release`. It checks the exact signed archive against the merged sources and manifest before publishing it and its checksum together on GitHub. Never replace an asset or move a published tag.
+4. Watch the publish workflow. It verifies the public archive and runs Swift tests against the download before publishing the Rust crate through Trusted Publishing. A tag push alone does not publish the crate.
