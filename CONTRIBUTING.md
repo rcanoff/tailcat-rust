@@ -53,3 +53,11 @@ The memory probe starts two fresh release Rust processes over the private relay.
 Start from `main` and submit one issue per branch (`feat/<issue>-<topic>`). Link the issue, explain the behavior, include focused regression coverage and report checks and untested platforms. Get an independent review before merging. Discuss protocol, dependency or compiler-floor changes before implementing them.
 
 For adapted code, record its source revision, original paths, changes and license in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Preserve upstream notices and include redistribution requirements for new dependencies.
+
+## Publishing
+
+The first release is manual. After CI passes on `main`, use a clean checkout of that exact commit. Run `cargo login` with a short-lived token that can publish new crates, then `cargo publish --locked`. Verify the upload before creating the `v0.1.0` GitHub release. The workflow skips this tag. Revoke the bootstrap token after use.
+
+Before the next release, protect the `crates-io` GitHub environment with a required reviewer and restrict deployments to `v*` tags. In the crate's [Trusted Publishing settings](https://crates.io/docs/trusted-publishing), select GitHub, owner `rcanoff`, repository `tailcat-rust`, workflow `release.yml` and environment `crates-io`. No registry token belongs in GitHub secrets.
+
+For later versions, update the manifest, lockfiles and changelog in a PR. Wait for CI on the merged `main` commit, then publish a stable GitHub release tagged `vX.Y.Z` at that commit. The workflow checks the exact commit and crate version before requesting approval to publish. A tag push alone does not publish the crate.
