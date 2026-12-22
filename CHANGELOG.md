@@ -18,4 +18,5 @@ First library-only release candidate, tested against Tailcat Go v0.8.0. No crate
 ### Migrating from earlier source revisions
 
 - Exhaustive `ServerConfig` literals must supply `tcp_buffer_size`. Use `..Default::default()` to keep the 1 MiB default. Existing `ClientConfig::new` calls need no changes.
-- `RuntimeStatus` now includes `available_tcp_slots`. Include it or use `..` in exhaustive patterns. Use this field rather than subtracting the active count from 32.
+- `RuntimeStatus` literals must include `available_tcp_slots`. Include it or use `..` in patterns. Read this field rather than subtracting the active count from 32.
+- Review retry policies: local socket and route setup failures now return `NetworkUnavailable` and relay setup deadlines return `TimedOut` instead of `RelayUnavailable`. A full ping queue now returns `Capacity` instead of `DiscoveryFailed`.

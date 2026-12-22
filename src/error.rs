@@ -31,11 +31,11 @@ pub enum Error {
     Tls,
     /// A discovery probe went unanswered. This does not establish why a peer was silent.
     DiscoveryFailed,
-    /// A listener already holds the requested virtual TCP port.
+    /// The requested virtual TCP port is in use, or no automatic listener port is free.
     PortInUse,
     /// A dial requested port zero, which is only valid for listener allocation.
     InvalidPort,
-    /// No slot for another stream, listener port or concurrent ping was available.
+    /// No slot for another stream or concurrent ping was available.
     Capacity,
     /// The TCP connection could not be opened.
     ConnectionRefused,
