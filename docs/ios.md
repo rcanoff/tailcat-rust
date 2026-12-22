@@ -10,7 +10,7 @@ Alternatively, use these `Package.swift` fragments once the matching release is 
 
 ```text
 // Package dependencies
-.package(url: "https://github.com/rcanoff/tailcat-rust.git", exact: "0.2.0")
+.package(url: "https://github.com/rcanoff/tailcat-rust.git", exact: "0.2.1")
 
 // App target dependencies
 .product(name: "Tailcat", package: "tailcat-rust", condition: .when(platforms: [.iOS, .macOS]))
@@ -63,7 +63,9 @@ func requestService(
 
 `4433` is the remote service port. `tunnel.port` is assigned locally. Each accepted connection triggers a remote dial, so `forward` succeeding proves only that the listener started. Dial or stream failures can surface as EOF or socket errors in your client.
 
-For multiple requests, retain and reuse the tunnel until all work finishes. It retains the client. Releasing the last tunnel reference stops that listener and its active streams. Release any separately held clients when done.
+Keep one `TailcatClient` per active pairing. Releasing the last client and tunnel between requests repeats relay setup and peer discovery on the next `connect`. For repeated requests to one service, reuse the tunnel and your `URLSession` so HTTP can reuse its connection too.
+
+The tunnel retains its client. Releasing the last tunnel reference stops that listener and its active streams. Finish requests before releasing it. On disconnection, release any separately held clients as well.
 
 ## Handle failures and network changes
 

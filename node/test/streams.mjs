@@ -543,28 +543,38 @@ async function closeUnder(name, endpoint, { blocked, unread, awaited, idle }, by
   assert(idle.errored === null, `${name}: an idle stream failed`);
 }
 
+async function shutdownStreams(client, listener, bytes) {
+  const [near, far] = [{}, {}];
+  for (const use of ['blocked', 'unread', 'awaited']) [near[use], far[use]] = await pair(client, listener);
+  // Nothing listens to these two, so an error event would end the process.
+  [near.idle, far.idle] = await within('idle pair', Promise.all([client.dial(listener.port), listener.accept()]));
+  for (const { unread } of [near, far]) unread.write(bytes.subarray(0, unreadSize));
+  for (const { unread } of [near, far]) await prefetched(unread);
+  return [near, far];
+}
+
 async function checkShutdown({ server, listener, client, bystander }) {
   const { port } = listener;
   const closed = 'ERR_TAILCAT_CLOSED';
   const bytes = pattern(211);
-  const [near, far] = [{}, {}];
-  for (const use of ['blocked', 'unread', 'awaited']) [near[use], far[use]] = await pair(client, listener);
-  // Nothing listens to these two, so an error event would end the process.
-  [near.idle, far.idle] = await within('idle pair', Promise.all([client.dial(port), listener.accept()]));
-  for (const { unread } of [near, far]) unread.write(bytes.subarray(0, unreadSize));
-  for (const { unread } of [near, far]) await prefetched(unread);
-
-  const waiting = rejects('accept while the server closes', closed, () => listener.accept());
-  await closeUnder('server close', server, far, bytes);
-  await waiting;
-  await rejects('accept after the server closed', closed, () => listener.accept());
-
-  // Nothing tells the client that its server has gone, so its calls stay blocked too.
+  // Closing either endpoint can now reset its peer. Test local cancellation
+  // on independent pairs, with the opposite endpoint still running each time.
+  const [near, serverPeers] = await shutdownStreams(client, listener, bytes);
+  const [clientPeers, far] = await shutdownStreams(bystander, listener, bytes);
   const dialing = rejects('dial while the client closes', closed, () => client.dial(port));
   await closeUnder('client close', client, near, bytes);
   await dialing;
   await rejects('dial after the client closed', closed, () => client.dial(port));
-  await within('remaining handles', Promise.all([listener.close(), bystander.close()]));
+  for (const stream of Object.values(serverPeers)) stream.destroy();
+
+  // The racing dial above cannot satisfy an accept on a different port.
+  const pending = await server.listen(0);
+  const waiting = rejects('accept while the server closes', closed, () => pending.accept());
+  await closeUnder('server close', server, far, bytes);
+  await waiting;
+  await rejects('accept after the server closed', closed, () => pending.accept());
+  for (const stream of Object.values(clientPeers)) stream.destroy();
+  await within('remaining handles', Promise.all([listener.close(), pending.close(), bystander.close()]));
 }
 
 function fail(error) {

@@ -117,13 +117,17 @@ async fn wake_rebinds_both_endpoints_preserves_identity_and_does_not_replay() {
         );
         client.close().await.unwrap();
         reuse(c).await;
+        assert_eq!(
+            a.read_u8().await.unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            b.read_u8().await.unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
         server.close().await.unwrap();
         reuse(s).await;
         assert!(listener.accept().await.is_err());
-        assert_eq!(
-            b.read_u8().await.unwrap_err().kind(),
-            ErrorKind::ConnectionAborted
-        );
     })
     .await
     .unwrap();
@@ -155,6 +159,45 @@ async fn a_fresh_dial_renegotiates_after_same_key_server_restart() {
         );
         client.close().await.unwrap();
         restarted.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retiring_an_endpoint_releases_the_peers_only_slot() {
+    timeout(Duration::from_secs(10), async {
+        let (region, _relay) = support::start_local_relay().await.unwrap();
+        let server = Server::start(ServerConfig {
+            udp: UdpMode::Disabled,
+            max_streams_per_peer: std::num::NonZeroUsize::new(1),
+            ..server_config(region)
+        })
+        .await
+        .unwrap();
+        let mut listener = server.listen(1234).await.unwrap();
+        let identity = Identity::generate();
+        for join in [false, true, false] {
+            let mut config = client_config(&server);
+            config.udp = UdpMode::Disabled;
+            config.identity = identity.clone();
+            let client = Client::connect(config).await.unwrap();
+            let mut request = client.dial(1234).await.unwrap();
+            let mut service = listener.accept().await.unwrap();
+            service.write_u8(42).await.unwrap();
+            assert_eq!(request.read_u8().await.unwrap(), 42);
+            // A keep-alive service is waiting for the next request. There
+            // is no writer left to close the stream after the endpoint exits.
+            if join {
+                client.close().await.unwrap();
+            } else {
+                drop(client);
+            }
+            let result = timeout(Duration::from_secs(2), service.read(&mut [0]))
+                .await
+                .expect("service was left waiting for a dead client");
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::ConnectionReset);
+        }
     })
     .await
     .unwrap();
