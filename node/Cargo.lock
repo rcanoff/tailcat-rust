@@ -975,6 +975,7 @@ dependencies = [
  "napi-sys",
  "nohash-hasher",
  "rustc-hash",
+ "tokio",
 ]
 
 [[package]]
@@ -1628,7 +1629,10 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "serde_json",
  "tailcat-rust",
+ "tokio",
+ "tokio-util",
  "zeroize",
 ]
 

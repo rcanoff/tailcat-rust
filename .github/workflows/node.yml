@@ -26,9 +26,22 @@ jobs:
         with:
           bun-version: 1.4.2
           no-cache: true
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
       - run: npm ci --ignore-scripts
       - run: npm run build
       - run: npm test
       - run: npm run typecheck
+      - name: Require both runtimes over private loopback relays
+        # Go exits successfully when a filter or build tag matches no tests. Bash adds pipefail.
+        shell: bash
+        run: |
+          npm run interop | tee "$RUNNER_TEMP/interop.log"
+          for name in TestNodeEndpoints/{Node,Bun}; do
+            grep -Fq -- "--- PASS: $name (" "$RUNNER_TEMP/interop.log"
+          done
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

@@ -2,6 +2,8 @@
 //! and maps each error, named after its [`tailcat_rust::Error`] variant, to a public code.
 #![deny(unsafe_code)]
 
+pub mod endpoint;
+
 use napi::{Env, bindgen_prelude::BufferSlice};
 use napi_derive::napi;
 use tailcat_rust::{Address, Error, Identity};
