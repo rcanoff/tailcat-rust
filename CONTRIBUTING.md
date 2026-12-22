@@ -13,11 +13,17 @@ just check
 
 `just check` runs the same native, dependency, package and reference checks as CI. It inspects local edits; `just package` requires a clean checkout. Only CI runs the release dry run. On Windows `just check` runs the native checks; the private process probes need Unix. Run a single group with `just native`, `just policy`, `just package` or `just reference`. The library forbids unsafe code, requires public documentation and rejects leftover debugging macros, `todo!` and `unimplemented!`. Clippy and rustdoc warnings fail CI.
 
-Only the reference group requires Go (1.27.4 or newer). It verifies Tailcat v0.8.0, checks both private Rust programs and runs the loopback matrix. Rust and Go run in separate processes; the harness filters endpoint advertisements and counts relayed data frames. The short idle sample reports runtime parks, not OS timer interrupts. Never use public relays for CI or put live addresses or credentials in fixtures.
+The reference checks and transport benchmarks require Go 1.27.4 or newer. `just reference` verifies Tailcat v0.8.0, checks both private Rust programs and runs the loopback matrix. Rust and Go run in separate processes; the harness filters endpoint advertisements and counts relayed data frames. Never use public relays for CI or put live addresses or credentials in fixtures.
 
-Use stable Rust for builds. The locked `curve25519-dalek` 4.1.3 is outside the affected configuration of [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) on stable. The private historical probe also pulls in unused DNS and SSH services; do not extend it to run those services. The policy files restrict exceptions to existing upstream dependents and expire them on 2027-02-27. Recheck upstream fixes before that date.
+Use stable Rust for builds. The locked `curve25519-dalek` 4.1.3 is outside the affected configuration of [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) on stable. The exception in `deny.toml` is limited to the existing upstream dependents and expires on 2027-02-27. Recheck upstream fixes before that date.
 
-`just policy` checks all three locked Rust graphs with cargo-deny and compares names, versions and license expressions in `DEPENDENCY_LICENSES.txt` with library dependencies on all three supported targets. Update the inventory and actual license texts together. Only the unpublished comparison probe may use the pinned Git reference. Review new sources, license exceptions and advisory changes explicitly; do not suppress a finding to make CI pass.
+`just policy` checks all three locked Rust graphs against the same `deny.toml` and compares names, versions and license expressions in `DEPENDENCY_LICENSES.txt` with library dependencies on all three supported targets. Update the inventory and actual license texts together. Review new sources, license exceptions and advisory changes explicitly; do not suppress a finding to make CI pass.
+
+## Idle cost and shutdown
+
+Run `cargo bench --locked --bench transport` on a quiet macOS or Linux host. The benchmark measures a fresh Rust client against a local Go server twice: once before dialing and once with a TCP stream open. Each run samples 60 seconds of idle time, verifies a transfer in both directions, and waits for shutdown to finish.
+
+Compare revisions on the same host with the same settings. Each run must stay at or below 1% of one CPU core, 10 Tokio worker wake-ups per second and 2 seconds for shutdown. Wake-ups count runtime unparks, not OS timer interrupts.
 
 ## Relay throughput
 

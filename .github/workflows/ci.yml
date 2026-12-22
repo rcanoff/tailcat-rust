@@ -51,7 +51,6 @@ jobs:
         with:
           path: |
             ~/.cargo/registry
-            ~/.cargo/git
             target/interop
           key: peer-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'interop/*/Cargo.lock') }}
       - name: Check both private Rust tools and prove all four loopback pairings

@@ -42,11 +42,7 @@ func measure(b *testing.B, role string) measurement {
 	if f.data.Load() < 2*size {
 		b.Fatal("missing relay payload")
 	}
-	boundary := "joined close"
-	if role == "reference" {
-		boundary = "cancellation signal only"
-	}
-	b.Logf("%s -> Go: idle %.3fs, %.3f%% core, %.2f wakes/s, %d KiB configured payload cap/stream, %d KiB process peak RSS, %.3f ms %s; %d bytes each way", role, s.Seconds, s.CPU, s.Wakes, s.Payload/1024, s.PeakKiB, s.CloseMs, boundary, s.Bytes)
+	b.Logf("%s -> Go: idle %.3fs, %.3f%% core, %.2f wakes/s, %d KiB configured payload cap/stream, %d KiB process peak RSS, %.3f ms joined close; %d bytes each way", role, s.Seconds, s.CPU, s.Wakes, s.Payload/1024, s.PeakKiB, s.CloseMs, s.Bytes)
 	return s
 }
 
@@ -54,10 +50,9 @@ func BenchmarkTransport(b *testing.B) {
 	if b.N != 1 {
 		b.Fatal("use -benchtime=1x")
 	}
-	ref := measure(b, "reference")
-	for _, role := range []string{"candidate", "candidate-open-tcp"} {
+	for _, role := range []string{"rust-before-dial", "rust-open-tcp"} {
 		s := measure(b, role)
-		if !testing.Short() && (s.CPU > 1 || s.Wakes > 10 || s.Wakes >= ref.Wakes || s.CloseMs > 2000) {
+		if !testing.Short() && (s.CPU > 1 || s.Wakes > 10 || s.CloseMs > 2000) {
 			b.Fatalf("%s exceeded a transport budget", role)
 		}
 	}

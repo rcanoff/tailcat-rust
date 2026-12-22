@@ -6,7 +6,7 @@ This independent project is not maintained or endorsed by Tailscale or the autho
 | --- | --- | --- |
 | [Tailscale Tailcat v0.8.0](https://github.com/tailscale/tailcat/tree/b9491c13c63925af4119aca70bd21b1691ff3d5b) | `b9491c13c63925af4119aca70bd21b1691ff3d5b` | Go compatibility reference, test-only |
 | [Tailscale net/stun](https://github.com/tailscale/tailscale/blob/6a92f86aceb2/net/stun/stun.go) | `v1.105.0-pre.0.20261118173401-6a92f86aceb2` | Wire reference for Rust binding requests and the Go interoperability tests |
-| [spullara/tailcat-rs](https://github.com/spullara/tailcat-rs/tree/b24e19b9624049c269e689edeacee4e871884d81) | `b24e19b9624049c269e689edeacee4e871884d81` | Source of the native TCP transport and comparison baseline |
+| [spullara/tailcat-rs](https://github.com/spullara/tailcat-rs/tree/b24e19b9624049c269e689edeacee4e871884d81) | `b24e19b9624049c269e689edeacee4e871884d81` | Source of the native TCP transport and historical comparison baseline |
 
 Adapted the native protocol, DERP framing, TCP runtime and listener from that Rust revision into `src/{protocol,derp,wire,discovery,runtime,client,server,listener}.rs`. Removed CLI disk caching, forwarding services, application datagrams and implicit secret serialization. The test-only local relay in `tests/support/relay.rs` uses a pinned certificate. Added strict classic-address validation, destination approval, bounded relay recovery, authenticated route expiry, dual-stack STUN, peer-key admission, network recovery, HTTP CONNECT and WebSocket fallback, and readiness-driven TCP with bounded application buffers. No application services, browser code or vendored WireGuard implementation are included.
 
