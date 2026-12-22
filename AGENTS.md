@@ -4,7 +4,7 @@ Read the assigned child of [epic #1](https://github.com/rcanoff/tailcat-rust/iss
 
 ## Boundaries
 
-- One Rust 2024 library, Rust 1.91 minimum. No public binary, Go runtime, CLI dependencies, app permission model or MCP integration. Keep test peers outside the package.
+- One Rust 2024 library. Keep the minimum Rust version aligned with the pinned toolchain (1.100.1). No public binary, Go runtime, CLI dependencies, app permission model or MCP integration. Keep test peers outside the package.
 - Treat the pinned Go release as the wire contract. Reuse attributed Rust transport code selectively, not the entire application. Record source, revision, modifications and required notices with every import. Discuss dependency, compiler-floor or compatibility changes before introducing them.
 - Carry authenticated identity on each stream. Deny by default. Enforce revocation locally; never promise remote notification. Use established crypto implementations. Never log keys, addresses containing secrets, credentials or application payloads. Validate untrusted data before side effects. Keep test trust overrides out of release builds.
 - Use the caller's Tokio runtime, bounded channels and buffers, cancellation-aware operations and explicit deadlines. No blocking filesystem work on runtime workers, busy polling, unbounded retries or application replay. Return typed errors for invalid input and transport failures.

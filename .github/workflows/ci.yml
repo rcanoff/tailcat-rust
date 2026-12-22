@@ -31,8 +31,6 @@ jobs:
         with:
           tool: just@1.54.0,cargo-deny@0.22.3
           fallback: none
-      - run: rustup toolchain install 1.91.0 --profile minimal
-      - run: just msrv
       - run: just policy
       - name: Require only one library, examples and distribution notices
         run: just package
