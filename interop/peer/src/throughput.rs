@@ -1,6 +1,7 @@
 use crate::memory;
 use crate::workload::{payload, usage};
 use anyhow::{Context, Result, bail, ensure};
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 use tailcat::{
     Address, Admission, Client, ClientConfig, Server, ServerConfig, Stream, TcpBufferSize, UdpMode,
@@ -45,6 +46,11 @@ pub(crate) async fn run(input: &str, client: bool) -> Result<()> {
             admission: Admission::Any,
             udp: UdpMode::Disabled,
             tcp_buffer_size,
+            max_streams_per_peer: if work == "memory" {
+                NonZeroUsize::new(memory::STREAMS)
+            } else {
+                None
+            },
             ..Default::default()
         })
         .await?;

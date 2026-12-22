@@ -1,0 +1,13 @@
+# Security policy
+
+## Report a vulnerability
+
+[Open a private vulnerability report](https://github.com/rcanoff/tailcat-rust/security/advisories/new) for the maintainers. Do not post a public issue or pull request with details of an unpatched vulnerability.
+
+Include the affected revision, platform, configuration, expected behavior, observed impact and a minimal example using disposable local identities. Remove invitations, secret keys, private network addresses, relay credentials and application data. Coordinate disclosure through the private report.
+
+## Scope
+
+This library is pre-release. Reports against the current `main` branch are welcome. There are no maintained release branches yet. Report problems specific to the upstream Go implementation through [its own security policy](https://github.com/tailscale/tailcat/blob/v0.8.0/SECURITY.md).
+
+Use trusted relays, treat invitations as secrets and verify public keys out of band. A relay registration is not proof of tunnel authentication. Keep the default preshared key and allowlist unless you understand the consequences: disabling the key with `Admission::Any` allows any new identity to connect. The library authenticates streams, not application requests. Enforce permissions and application limits separately.

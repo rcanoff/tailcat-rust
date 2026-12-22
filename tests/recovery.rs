@@ -12,7 +12,7 @@ use tokio::{
 fn server_config(region: tailcat_rust::Region) -> ServerConfig {
     ServerConfig {
         key: Some(Identity::generate()),
-        preshared_key: Some([7; 32]),
+        preshared_key: Some([7; 32].into()),
         region: Some(region),
         udp: UdpMode::StunOnly,
         admission: Admission::Any,

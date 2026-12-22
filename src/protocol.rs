@@ -11,30 +11,31 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ciborium::Value;
 use hmac::{Hmac, Mac};
 use rand::{RngCore, rngs::OsRng, seq::SliceRandom};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeSeq};
 use sha2::Sha256;
 use std::{
     collections::BTreeMap,
-    fmt,
+    fmt, io,
     net::{IpAddr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const DEFAULT_DERP_MAP_URL: &str = "https://tailcat.dev/derpmap.json";
 pub const DISCO_MAGIC: &[u8] = b"TS\xf0\x9f\x92\xac";
 const MAX_ADDRESS_BYTES: usize = 64 << 10;
 
 /// A Curve25519 node identity. Debug output deliberately excludes secret bytes.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct Identity(pub(crate) [u8; 32]);
 
 impl Identity {
     /// Generate a fresh identity using the operating system's random source.
     pub fn generate() -> Self {
-        let mut raw = [0; 32];
-        OsRng.fill_bytes(&mut raw);
-        clamp(&mut raw);
-        Self(raw)
+        let mut key = Self([0; 32]);
+        OsRng.fill_bytes(&mut key.0);
+        clamp(&mut key.0);
+        key
     }
 
     /// Restore the exact secret previously returned by `export_secret`.
@@ -59,17 +60,17 @@ impl Identity {
         x25519_dalek::x25519(self.0, x25519_dalek::X25519_BASEPOINT_BYTES)
     }
 
-    fn disco_private(&self) -> [u8; 32] {
+    fn disco_private(&self) -> Zeroizing<[u8; 32]> {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC accepts any key");
         mac.update(b"github.com/tailscale/tailcat disco key v1");
-        let mut raw: [u8; 32] = mac.finalize().into_bytes().into();
+        let mut raw = Zeroizing::<[u8; 32]>::new(mac.finalize().into_bytes().into());
         clamp(&mut raw);
         raw
     }
 
     /// Public discovery key derived from this identity, distinct from its node key.
     pub fn discovery_key(&self) -> [u8; 32] {
-        x25519_dalek::x25519(self.disco_private(), x25519_dalek::X25519_BASEPOINT_BYTES)
+        x25519_dalek::x25519(*self.disco_private(), x25519_dalek::X25519_BASEPOINT_BYTES)
     }
 }
 
@@ -81,6 +82,23 @@ impl Default for Identity {
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Identity([REDACTED])")
+    }
+}
+
+/// An owned pre-shared key. Each clone wipes its bytes on drop.
+/// The caller remains responsible for any copies of the input bytes.
+#[derive(Clone, PartialEq, Eq, ZeroizeOnDrop)]
+pub struct PresharedKey(pub(crate) [u8; 32]);
+
+impl From<[u8; 32]> for PresharedKey {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl fmt::Debug for PresharedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PresharedKey([REDACTED])")
     }
 }
 
@@ -119,9 +137,10 @@ pub fn parse_hex_key(s: &str, prefix: &str) -> Result<[u8; 32]> {
     let hex = s
         .strip_prefix(prefix)
         .ok_or_else(|| anyhow!("key must start with {prefix}"))?;
-    let mut raw = [0; 32];
-    hex::decode_to_slice(hex, &mut raw).context("key must contain exactly 32 hex-encoded bytes")?;
-    Ok(raw)
+    let mut raw = Zeroizing::new([0; 32]);
+    hex::decode_to_slice(hex, &mut *raw)
+        .context("key must contain exactly 32 hex-encoded bytes")?;
+    Ok(*raw)
 }
 
 fn serialize_node_key<S: Serializer>(key: &[u8; 32], s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -149,21 +168,30 @@ fn deserialize_disco_key<'de, D: Deserializer<'de>>(
         .transpose()
 }
 fn serialize_psk<S: Serializer>(
-    key: &Option<[u8; 32]>,
+    key: &Option<PresharedKey>,
     s: S,
 ) -> std::result::Result<S::Ok, S::Error> {
     match key {
-        Some(key) => s.serialize_str(&format!("psk:{}", hex::encode(key))),
+        Some(key) => {
+            let mut text = Zeroizing::new([0; 68]);
+            text[..4].copy_from_slice(b"psk:");
+            hex::encode_to_slice(&key.0[..], &mut text[4..]).expect("64 hex digits");
+            s.serialize_str(str::from_utf8(&text[..]).expect("ASCII key"))
+        }
         None => s.serialize_none(),
     }
 }
 fn deserialize_psk<'de, D: Deserializer<'de>>(
     d: D,
-) -> std::result::Result<Option<[u8; 32]>, D::Error> {
+) -> std::result::Result<Option<PresharedKey>, D::Error> {
     Option::<String>::deserialize(d)?
-        .map(|s| parse_hex_key(&s, "psk:").map_err(serde::de::Error::custom))
+        .map(|s| {
+            parse_hex_key(&Zeroizing::new(s), "psk:")
+                .map(PresharedKey::from)
+                .map_err(serde::de::Error::custom)
+        })
         .transpose()
-        .map(|key| key.filter(|k| *k != [0; 32]))
+        .map(|key| key.filter(|k| k.0 != [0; 32]))
 }
 fn is_zero(v: &i64) -> bool {
     *v == 0
@@ -188,7 +216,7 @@ pub struct ConnInfo {
         serialize_with = "serialize_psk",
         deserialize_with = "deserialize_psk"
     )]
-    pub preshared_key: Option<[u8; 32]>,
+    pub preshared_key: Option<PresharedKey>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub region: Vec<Region>,
     #[serde(rename = "RegionID", skip_serializing_if = "is_zero")]
@@ -230,13 +258,18 @@ impl Address {
         if info.server_public == [0; 32]
             || disco == [0; 32]
             || disco == info.server_public
-            || info.preshared_key == Some([0; 32])
+            || info.preshared_key.as_ref().is_some_and(|k| k.0 == [0; 32])
         {
             return Err(Error::InvalidKey);
         }
         match info.region.as_slice() {
             [] if info.region_id > 0 => (),
-            [region] if info.region_id == 0 => region.validate()?,
+            [region] if info.region_id == 0 => {
+                region.validate()?;
+                // A definite-length node array can be larger than its streaming input.
+                info.validate_encoding()
+                    .map_err(|_| Error::InvalidAddress)?;
+            }
             _ => return Err(Error::InvalidRegion),
         }
         Ok(Self(info))
@@ -244,7 +277,7 @@ impl Address {
 
     /// Includes the pre-shared key. Never log the returned string.
     pub fn encode(&self) -> String {
-        self.0.addr().expect("encoding into a Vec cannot fail")
+        self.0.addr().expect("validated invitation fits the limit")
     }
     /// Public identity of the invited server.
     pub fn peer_key(&self) -> PeerKey {
@@ -387,6 +420,9 @@ impl ConnInfo {
     pub fn addr(&self) -> Result<String> {
         encode_addr(self)
     }
+    pub(crate) fn validate_encoding(&self) -> Result<()> {
+        write_addr(self, None).map(|_| ())
+    }
     #[cfg(test)]
     pub fn for_key(key: &Identity) -> Self {
         Self {
@@ -406,83 +442,185 @@ impl ConnInfo {
     }
 }
 
+#[cfg(test)]
 fn field(name: &str, value: Value) -> (Value, Value) {
     (Value::Text(name.into()), value)
 }
-fn push_string(fields: &mut Vec<(Value, Value)>, name: &str, text: &str) {
-    if !text.is_empty() {
-        fields.push(field(name, Value::Text(text.into())));
+
+struct KeyBytes<'a>(&'a [u8; 32]);
+
+impl Serialize for KeyBytes<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_bytes(self.0)
     }
 }
-fn push_int(fields: &mut Vec<(Value, Value)>, name: &str, number: i64) {
-    if number != 0 {
-        fields.push(field(name, Value::Integer(number.into())));
+
+// Borrow the compact wire fields so validation doesn't build another
+// region tree or copy the PSK into a CBOR Value.
+#[derive(Serialize)]
+struct CompactAddress<'a> {
+    p: KeyBytes<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    k: Option<KeyBytes<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    q: Option<KeyBytes<'a>>,
+    #[serde(
+        skip_serializing_if = "<[Region]>::is_empty",
+        serialize_with = "compact_regions"
+    )]
+    r: &'a [Region],
+    #[serde(skip_serializing_if = "is_zero")]
+    i: i64,
+}
+
+fn compact_regions<S: Serializer>(
+    regions: &[Region],
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct CompactRegion<'a> {
+        #[serde(rename = "N", skip_serializing_if = "Option::is_none")]
+        nodes: Option<CompactNodes<'a>>,
     }
+
+    s.collect_seq(regions.iter().map(|r| {
+        let count = r.nodes.iter().filter(|n| !n.stun_only).count();
+        CompactRegion {
+            nodes: (count != 0).then_some(CompactNodes(&r.nodes, count)),
+        }
+    }))
+}
+
+struct CompactNodes<'a>(&'a [Node], usize);
+
+impl Serialize for CompactNodes<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct CompactNode<'a> {
+            #[serde(skip_serializing_if = "str::is_empty")]
+            n: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            h: &'a str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            t: &'a str,
+            #[serde(rename = "4", skip_serializing_if = "str::is_empty")]
+            ipv4: &'a str,
+            #[serde(rename = "6", skip_serializing_if = "str::is_empty")]
+            ipv6: &'a str,
+            #[serde(skip_serializing_if = "is_zero")]
+            s: i64,
+            #[serde(skip_serializing_if = "is_zero")]
+            d: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            x: Option<bool>,
+        }
+
+        let mut nodes = s.serialize_seq(Some(self.1))?;
+        for node in self.0.iter().filter(|n| !n.stun_only) {
+            nodes.serialize_element(&CompactNode {
+                n: if node.host_name.is_empty() {
+                    &node.name
+                } else {
+                    ""
+                },
+                h: &node.host_name,
+                t: &node.cert_name,
+                ipv4: &node.ipv4,
+                ipv6: &node.ipv6,
+                s: i64::from(node.stun_port),
+                d: i64::from(node.derp_port),
+                x: node.insecure_for_tests.then_some(true),
+            })?;
+        }
+        nodes.end()
+    }
+}
+
+struct AddressWriter<'a> {
+    remaining: usize,
+    output: Option<&'a mut Vec<u8>>,
+}
+
+impl io::Write for AddressWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(buf.len())
+            .ok_or_else(|| io::Error::other("tailcat address is too large"))?;
+        if let Some(output) = &mut self.output {
+            output.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_addr(ci: &ConnInfo, output: Option<&mut Vec<u8>>) -> Result<usize> {
+    fn nonzero(key: &[u8; 32]) -> Option<KeyBytes<'_>> {
+        (*key != [0; 32]).then_some(KeyBytes(key))
+    }
+
+    let address = CompactAddress {
+        p: KeyBytes(&ci.server_public),
+        k: ci.server_disco_public.as_ref().and_then(nonzero),
+        q: ci.preshared_key.as_ref().and_then(|key| nonzero(&key.0)),
+        r: &ci.region,
+        i: ci.region_id,
+    };
+    let mut writer = AddressWriter {
+        remaining: MAX_ADDRESS_BYTES,
+        output,
+    };
+    ciborium::ser::into_writer(&address, &mut writer)?;
+    Ok(MAX_ADDRESS_BYTES - writer.remaining)
 }
 
 pub fn encode_addr(ci: &ConnInfo) -> Result<String> {
-    let mut fields = vec![field("p", Value::Bytes(ci.server_public.to_vec()))];
-    if let Some(key) = ci.server_disco_public.filter(|k| *k != [0; 32]) {
-        fields.push(field("k", Value::Bytes(key.to_vec())));
-    }
-    if let Some(key) = ci.preshared_key.filter(|k| *k != [0; 32]) {
-        fields.push(field("q", Value::Bytes(key.to_vec())));
-    }
-    if !ci.region.is_empty() {
-        let regions = ci
-            .region
-            .iter()
-            .map(|r| {
-                let nodes: Vec<Value> = r
-                    .nodes
-                    .iter()
-                    .filter(|n| !n.stun_only)
-                    .map(|n| {
-                        let mut fields = Vec::new();
-                        if n.host_name.is_empty() {
-                            push_string(&mut fields, "n", &n.name);
-                        }
-                        push_string(&mut fields, "h", &n.host_name);
-                        push_string(&mut fields, "t", &n.cert_name);
-                        push_string(&mut fields, "4", &n.ipv4);
-                        push_string(&mut fields, "6", &n.ipv6);
-                        push_int(&mut fields, "s", i64::from(n.stun_port));
-                        push_int(&mut fields, "d", i64::from(n.derp_port));
-                        if n.insecure_for_tests {
-                            fields.push(field("x", Value::Bool(true)));
-                        }
-                        Value::Map(fields)
-                    })
-                    .collect();
-                Value::Map(if nodes.is_empty() {
-                    vec![]
-                } else {
-                    vec![field("N", Value::Array(nodes))]
-                })
-            })
-            .collect();
-        fields.push(field("r", Value::Array(regions)));
-    }
-    push_int(&mut fields, "i", ci.region_id);
-    let mut bytes = Vec::new();
-    ciborium::ser::into_writer(&Value::Map(fields), &mut bytes)?;
-    if bytes.len() > MAX_ADDRESS_BYTES {
-        bail!("tailcat address is too large");
-    }
-    Ok(format!("tc{}", URL_SAFE_NO_PAD.encode(bytes)))
+    // Allocate once: growing the buffer could free unwiped key bytes.
+    let size = write_addr(ci, None)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(size));
+    write_addr(ci, Some(&mut bytes))?;
+    let mut addr = String::with_capacity(2 + (bytes.len() * 4).div_ceil(3));
+    addr.push_str("tc");
+    URL_SAFE_NO_PAD.encode_string(&*bytes, &mut addr);
+    Ok(addr)
 }
 
-fn decode_addr(addr: &str) -> Result<Value> {
+struct DecodedAddress(Value);
+
+impl Drop for DecodedAddress {
+    fn drop(&mut self) {
+        if let Value::Map(fields) = &mut self.0 {
+            for (name, value) in fields {
+                if name.as_text() == Some("q")
+                    && let Value::Bytes(bytes) = value
+                {
+                    bytes.zeroize();
+                }
+            }
+        }
+    }
+}
+
+fn decode_addr(addr: &str) -> Result<DecodedAddress> {
     let rest = addr
         .strip_prefix("tc")
         .ok_or_else(|| anyhow!("tailcat address doesn't start with \"tc\""))?;
     if rest.len() > (MAX_ADDRESS_BYTES * 4).div_ceil(3) {
         bail!("tailcat address is too large");
     }
-    let bytes = URL_SAFE_NO_PAD.decode(rest).context("base64 decode")?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    URL_SAFE_NO_PAD
+        .decode_vec(rest, &mut bytes)
+        .context("base64 decode")?;
     let mut reader = bytes.as_slice();
-    let value = ciborium::de::from_reader_with_recursion_limit(&mut reader, 12)
-        .context("CBOR unmarshal")?;
+    let value = DecodedAddress(
+        ciborium::de::from_reader_with_recursion_limit(&mut reader, 12)
+            .context("CBOR unmarshal")?,
+    );
     if !reader.is_empty() {
         bail!("trailing data after CBOR address");
     }
@@ -556,7 +694,7 @@ fn read_key(fields: &[(Value, Value)], name: &str) -> Result<Option<[u8; 32]>> {
 
 pub fn parse_addr(addr: &str) -> Result<ConnInfo> {
     let value = decode_addr(addr)?;
-    let fields = as_map(&value, "pkqyri")?;
+    let fields = as_map(&value.0, "pkqyri")?;
     // Test the Go mode bit before reading q: hybrid PSKs are only 16 bytes.
     if read_bool(fields, "y")? {
         return Err(Error::UnsupportedHybrid.into());
@@ -564,7 +702,7 @@ pub fn parse_addr(addr: &str) -> Result<ConnInfo> {
     let mut ci = ConnInfo {
         server_public: read_key(fields, "p")?.unwrap_or_default(),
         server_disco_public: read_key(fields, "k")?,
-        preshared_key: read_key(fields, "q")?,
+        preshared_key: read_key(fields, "q")?.map(PresharedKey::from),
         region_id: read_int(fields, "i")?,
         region: Vec::new(),
     };
@@ -689,7 +827,7 @@ pub fn parse_addr_raw(addr: &str) -> Result<serde_json::Value> {
         }
         Ok(out.into())
     }
-    convert(&decode_addr(addr)?, 0)
+    convert(&decode_addr(addr)?.0, 0)
 }
 
 pub fn tc_addr_for_key(key: &[u8; 32]) -> Ipv6Addr {
@@ -728,8 +866,12 @@ pub fn parse_meow_ping(b: &[u8]) -> Option<([u8; 32], [u8; 32])> {
 
 pub fn seal_disco(key: &Identity, peer_disco: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>> {
     let mut b = DISCO_MAGIC.to_vec();
-    b.extend_from_slice(&key.discovery_key());
-    b.extend(seal_box(&key.disco_private(), peer_disco, payload)?);
+    let private = key.disco_private();
+    b.extend_from_slice(&x25519_dalek::x25519(
+        *private,
+        x25519_dalek::X25519_BASEPOINT_BYTES,
+    ));
+    b.extend(seal_box(&private, peer_disco, payload)?);
     Ok(b)
 }
 
@@ -965,9 +1107,21 @@ mod tests {
     }
 
     #[test]
+    fn secret_owners_zeroize_on_drop_and_redact_debug() {
+        fn require_wipe<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+        let identity = Identity::from_secret([42; 32]).unwrap();
+        let psk = PresharedKey::from([42; 32]);
+        require_wipe(&identity);
+        require_wipe(&psk);
+        assert!(format!("{identity:?}") == "Identity([REDACTED])");
+        assert!(format!("{psk:?}") == "PresharedKey([REDACTED])");
+    }
+
+    #[test]
     fn preshared_key_roundtrips_and_rejects_bad_lengths() {
         let ci = ConnInfo {
-            preshared_key: Some([42; 32]),
+            preshared_key: Some([42; 32].into()),
             ..ConnInfo::for_key(&Identity::generate())
         };
         assert_eq!(parse_addr(&ci.addr().unwrap()).unwrap(), ci);

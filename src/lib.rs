@@ -20,7 +20,7 @@ pub use client::{Client, ClientConfig};
 pub use discovery::{Path, UdpMode};
 pub use error::{Error, Result};
 pub use listener::Listener;
-pub use protocol::{Address, Identity, Node, PeerKey, Region};
+pub use protocol::{Address, Identity, Node, PeerKey, PresharedKey, Region};
 pub use runtime::{PeerStatus, PingResult, RuntimeStatus};
 pub use server::{Server, ServerConfig};
 pub use stream::{Stream, TcpBufferSize};

@@ -36,6 +36,7 @@ tokio-util = { version = "0.7", features = ["io", "rt"] }
 tokio-websockets = { version = "0.13.4", features = ["client", "aws_lc_rs", "getrandom"] }
 tracing = "0.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 rcgen = "0.14"

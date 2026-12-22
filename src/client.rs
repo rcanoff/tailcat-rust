@@ -14,6 +14,9 @@ pub struct ClientConfig {
     approved: bool,
     /// Candidate discovery and direct UDP policy. Defaults to automatic discovery.
     pub udp: crate::UdpMode,
+    /// Refuse loopback and link-local UDP candidates, including IPv4-mapped addresses.
+    /// Defaults to false. Private LAN and IPv6 unique-local addresses remain eligible.
+    pub block_local_probes: bool,
     /// Local TCP buffer capacity per direction for each dialed stream (default: 1 MiB).
     pub tcp_buffer_size: crate::TcpBufferSize,
     /// Require this HTTP CONNECT proxy for relay and map requests. This
@@ -35,6 +38,7 @@ impl ClientConfig {
             address,
             approved: false,
             udp: crate::UdpMode::Auto,
+            block_local_probes: false,
             tcp_buffer_size: crate::TcpBufferSize::default(),
             http_proxy: None,
             recovery_timeout: None,
@@ -66,7 +70,8 @@ impl Client {
             return Err(Error::UnapprovedRelay);
         }
         let mut info = config.address.0;
-        let route = crate::discovery::Route::new(config.udp, config.http_proxy);
+        let route =
+            crate::discovery::Route::new(config.udp, config.http_proxy, config.block_local_probes);
         info.expand(config.derp_map_url.as_deref(), false, route)
             .await
             .map_err(|_| Error::MapUnavailable)?;
@@ -105,6 +110,7 @@ impl Client {
         Ok(self.do_ping(false).await?.latency)
     }
     /// Probe peer discovery over the selected path. Requires UDP discovery on both peers.
+    /// Establishes tunnel authentication first if necessary, without opening a service.
     pub async fn disco_ping(&self) -> Result<PingResult> {
         self.do_ping(true).await
     }

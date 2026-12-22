@@ -1,6 +1,6 @@
 mod support;
 
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 use support::start_local_relay;
 use tailcat_rust::{
     Admission, Client, ClientConfig, Error, Server, ServerConfig, TcpBufferSize, UdpMode,
@@ -35,6 +35,7 @@ async fn check_backpressure(sizes: Option<(TcpBufferSize, TcpBufferSize)>, bytes
             region: Some(region),
             udp: UdpMode::Disabled,
             admission: Admission::Any,
+            max_streams_per_peer: NonZeroUsize::new(32),
             ..Default::default()
         };
         if let Some((_, size)) = sizes {

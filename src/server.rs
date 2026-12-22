@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Adapted from spullara/tailcat-rs b24e19b; see THIRD_PARTY_NOTICES.md.
 use crate::{
-    Address, Admission, Error, Identity, Listener, PeerKey, Region, Result, RuntimeStatus,
+    Address, Admission, Error, Identity, Listener, PeerKey, PresharedKey, Region, Result,
+    RuntimeStatus,
     protocol::{self, ConnInfo},
     runtime::{Actor, Command, Handle},
 };
@@ -15,8 +16,9 @@ pub struct ServerConfig {
     /// Restore a persistent identity, or generate a new one at startup if absent.
     pub key: Option<Identity>,
     /// Secret shared through the invitation. Generated per start unless disabled or supplied.
-    pub preshared_key: Option<[u8; 32]>,
+    pub preshared_key: Option<PresharedKey>,
     /// Explicit no-PSK compatibility mode. Cannot be combined with a supplied key.
+    /// With [`Admission::Any`], this removes admission control for new identities.
     pub disable_preshared_key: bool,
     /// A trusted embedded relay region, mutually exclusive with a nonzero region ID.
     pub region: Option<Region>,
@@ -28,6 +30,12 @@ pub struct ServerConfig {
     pub admission: Admission,
     /// Candidate discovery and direct UDP policy. Defaults to automatic discovery.
     pub udp: crate::UdpMode,
+    /// Refuse loopback and link-local UDP candidates, including IPv4-mapped addresses.
+    /// Defaults to false. Private LAN and IPv6 unique-local addresses remain eligible.
+    pub block_local_probes: bool,
+    /// Maximum pending and retained stream slots per peer, across all listeners.
+    /// Defaults to 8. The endpoint still has 32 slots and each listener queues 16.
+    pub max_streams_per_peer: Option<std::num::NonZeroUsize>,
     /// Local TCP buffer capacity per direction for each incoming stream (default: 1 MiB).
     pub tcp_buffer_size: crate::TcpBufferSize,
     /// Require this HTTP CONNECT proxy for relay and map requests. This
@@ -48,7 +56,10 @@ impl Server {
     /// Share [Self::address] confidentially. Use [Self::listen] to expose a virtual port.
     pub async fn start(mut config: ServerConfig) -> crate::Result<Self> {
         let key = config.key.take().unwrap_or_default();
-        if config.preshared_key == Some([0; 32])
+        if config
+            .preshared_key
+            .as_ref()
+            .is_some_and(|key| key.0 == [0; 32])
             || (config.disable_preshared_key && config.preshared_key.is_some())
         {
             return Err(Error::InvalidKey);
@@ -56,11 +67,11 @@ impl Server {
         if config.region_id < 0 || (config.region_id != 0 && config.region.is_some()) {
             return Err(Error::InvalidRegion);
         }
-        let psk = (!config.disable_preshared_key)
-            .then(|| config.preshared_key.unwrap_or_else(rand::random));
-        config.preshared_key = psk;
+        if !config.disable_preshared_key && config.preshared_key.is_none() {
+            config.preshared_key = Some(PresharedKey(rand::random()));
+        }
         let mut info = ConnInfo {
-            preshared_key: psk,
+            preshared_key: config.preshared_key.clone(),
             server_public: key.public(),
             server_disco_public: Some(key.discovery_key()),
             region: config.region.take().into_iter().collect(),
@@ -73,7 +84,8 @@ impl Server {
         if !info.region.is_empty() {
             info.region_id = 0;
         }
-        let route = crate::discovery::Route::new(config.udp, config.http_proxy);
+        let route =
+            crate::discovery::Route::new(config.udp, config.http_proxy, config.block_local_probes);
         info.expand(config.derp_map_url.as_deref(), true, route)
             .await
             .map_err(|_| Error::MapUnavailable)?;
@@ -84,7 +96,8 @@ impl Server {
         };
         region.validate()?;
         if !info.region.is_empty() {
-            info.addr().map_err(|_| Error::InvalidAddress)?;
+            info.validate_encoding()
+                .map_err(|_| Error::InvalidAddress)?;
         }
         let recovery_timeout = config.recovery_timeout;
         let tcp_buffer_size = config.tcp_buffer_size;

@@ -5,15 +5,17 @@
 //! Application streams are bounded duplex pipes; TCP FIN is propagated independently
 //! in each direction, and drain waits for outstanding packets before shutdown.
 use crate::{
-    Error, Listener, Path, PeerKey, ServerConfig, Stream, TcpBufferSize, UdpMode,
+    Error, Listener, Path, PeerKey, PresharedKey, ServerConfig, Stream, TcpBufferSize, UdpMode,
     admission::Policy,
     derp,
-    discovery::{Candidates, MAX_CANDIDATES, Network, PROBE_TTL, Paths, Route, usable_endpoint},
+    discovery::{
+        Candidates, MAX_CANDIDATES, Network, PROBE_TTL, Paths, ProbeBudget, Route, allowed_endpoint,
+    },
     listener::Queue,
     protocol::{self, ConnInfo, DISCO_MAGIC, Identity, Region, open_disco, seal_disco},
     stream::{PipeReady, StreamControl, limits::MAX_CONNECTIONS},
 };
-use boringtun::noise::{Tunn, TunnResult};
+use boringtun::noise::{Packet, Tunn, TunnResult};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken},
@@ -43,6 +45,8 @@ const IDLE_PROBE: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(2
 const MAX_PEERS: usize = 1024;
 const REGISTRATION_TTL: Duration = Duration::from_secs(180);
 const ACCEPT_BACKLOG: usize = 16;
+const DEFAULT_PEER_STREAMS: usize = ACCEPT_BACKLOG / 2;
+const PASSIVE_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(60);
 // Match smoltcp's TIME-WAIT. Fall back to the full socket when the cache is full.
 const CLOSE_DELAY: Duration = Duration::from_secs(10);
@@ -91,6 +95,8 @@ pub struct PeerStatus {
     pub direct_endpoint: Option<SocketAddr>,
     /// Time since the current tunnel's last handshake, if established.
     pub handshake_age: Option<Duration>,
+    /// Stream slots held by this identity, including pending and unread streams.
+    pub tcp_streams: usize,
     /// Sent byte count reported by the current tunnel, not application acknowledgements.
     pub tx_bytes: u64,
     /// Received byte count reported by the current tunnel.
@@ -185,6 +191,12 @@ enum Delivery {
     },
 }
 impl Delivery {
+    fn timeout(&self) -> Duration {
+        match self {
+            Self::Accept { .. } => PASSIVE_OPEN_TIMEOUT,
+            Self::Dial(_) => Duration::from_secs(20),
+        }
+    }
     fn cancelled(&mut self, cx: &mut Context<'_>) -> bool {
         match self {
             // poll_closed may yield on Tokio's cooperative budget before it
@@ -230,14 +242,37 @@ struct Peer {
     disco_key: [u8; 32],
     grant: Arc<derp::RelayPermit>,
     tunnel: Tunn,
+    verified: bool,
+    probe_budget: ProbeBudget,
+    // Keep the latest relay announcement dormant until the tunnel is proven.
     candidates: Candidates,
     last_seen: tokio::time::Instant,
 }
+impl Peer {
+    fn confirm_tunnel(&mut self) -> bool {
+        self.last_seen = tokio::time::Instant::now();
+        !std::mem::replace(&mut self.verified, true)
+    }
+}
+
+struct Probe {
+    txid: [u8; 12],
+    sent: Instant,
+    // Evidence from a ping naming this node, only for this transaction.
+    node_bound: bool,
+}
+
+enum DiscoSource {
+    Relay([u8; 32]),
+    Udp(SocketAddr),
+}
+
 struct PendingPing {
     started: Instant,
     sent: Instant,
     disco: bool,
-    txid: [u8; 12],
+    // Only an actual discovery request, not its initial handshake, can go unanswered.
+    txid: Option<[u8; 12]>,
     result: oneshot::Sender<crate::Result<PingResult>>,
 }
 
@@ -247,7 +282,9 @@ pub(crate) struct Actor {
     region: Region,
     policy: Option<Policy>,
     server: Option<[u8; 32]>,
-    preshared_key: Option<[u8; 32]>,
+    preshared_key: Option<PresharedKey>,
+    max_streams_per_peer: usize,
+    block_local_probes: bool,
     peers: HashMap<[u8; 32], Peer>,
     device: PacketDevice,
     iface: Interface,
@@ -271,8 +308,8 @@ pub(crate) struct Actor {
     next_idle_probe: SmolInstant,
     last_advertise: Instant,
     pings: Vec<PendingPing>,
-    // Transactions bind a direct-path candidate to an authenticated pong.
-    probes: HashMap<[u8; 12], ([u8; 32], SocketAddr, Instant)>,
+    // At most one live challenge per registered node and destination.
+    probes: HashMap<([u8; 32], SocketAddr), Probe>,
     drain: Option<watch::Sender<crate::Result<()>>>,
     last_stun: Instant,
     last_registration: Instant,
@@ -302,7 +339,7 @@ impl Actor {
         key: Identity,
         region: Region,
         config: Option<ServerConfig>,
-        server: Option<ConnInfo>,
+        mut server: Option<ConnInfo>,
         route: Route,
         tcp_buffer_size: TcpBufferSize,
     ) -> crate::Result<(Self, Handle)> {
@@ -323,6 +360,16 @@ impl Actor {
             .map_err(|_| Error::NetworkUnavailable)?;
         let (tx, commands) = mpsc::channel(128);
         let cancel = CancellationToken::new();
+        let max_streams_per_peer = config
+            .as_ref()
+            .and_then(|c| c.max_streams_per_peer)
+            .map_or(DEFAULT_PEER_STREAMS, |limit| {
+                limit.get().min(MAX_CONNECTIONS)
+            });
+        let (policy, preshared_key) = match config {
+            Some(c) => (Some(Policy::from(c.admission)), c.preshared_key),
+            None => (None, server.as_mut().and_then(|s| s.preshared_key.take())),
+        };
         let mut actor = Self {
             key,
             local,
@@ -330,11 +377,10 @@ impl Actor {
             paths: paths.clone(),
             slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             server: server.as_ref().map(|s| s.server_public),
-            preshared_key: config
-                .as_ref()
-                .and_then(|c| c.preshared_key)
-                .or_else(|| server.as_ref().and_then(|s| s.preshared_key)),
-            policy: config.map(|c| Policy::from(c.admission)),
+            preshared_key,
+            policy,
+            max_streams_per_peer,
+            block_local_probes: route.block_local_probes,
             streams: Vec::new(),
             peers: HashMap::new(),
             device,
@@ -381,7 +427,9 @@ impl Actor {
     async fn add_peer(&mut self, key: [u8; 32], disco_key: [u8; 32]) {
         let now = tokio::time::Instant::now();
         if let Some(peer) = self.peers.get_mut(&key) {
-            peer.last_seen = now;
+            if peer.verified && peer.disco_key == disco_key {
+                peer.last_seen = now;
+            }
             return;
         }
         if key == [0; 32]
@@ -392,30 +440,27 @@ impl Actor {
             return;
         }
         if self.peers.len() == MAX_PEERS {
-            // Only registration pressure can displace an idle identity. Keep
-            // both TCP links and application handles that outlive their link.
+            // A relay registration alone cannot reserve a position. Even on
+            // rebind, do not displace streams waiting for a fresh handshake.
             let oldest = self
                 .peers
                 .values()
                 .filter(|peer| {
                     let id = PeerKey(peer.key);
-                    now.duration_since(peer.last_seen) >= REGISTRATION_TTL
-                        && !self.links.iter().any(|link| link.peer == id)
-                        && !self
-                            .streams
-                            .iter()
-                            .any(|stream| stream.peer == id && stream.live())
-                        && peer
-                            .tunnel
-                            .time_since_last_handshake()
-                            .is_none_or(|age| age >= REGISTRATION_TTL)
+                    (!peer.verified
+                        || now.duration_since(peer.last_seen) >= REGISTRATION_TTL
+                            && peer
+                                .tunnel
+                                .time_since_last_handshake()
+                                .is_none_or(|age| age >= REGISTRATION_TTL))
+                        && self.held_streams(id) == 0
                 })
-                .min_by_key(|peer| peer.last_seen);
+                .min_by_key(|peer| (peer.verified, peer.last_seen));
             let Some(peer) = oldest else { return };
             self.retire_peer(PeerKey(peer.key)).await;
         }
         let index = (self.peers.len() + 1) as u32;
-        let tunnel = fresh_tunnel(&self.key, key, self.preshared_key, index);
+        let tunnel = fresh_tunnel(&self.key, key, self.preshared_key.as_ref(), index);
         self.paths.set(PeerKey(key), None);
         self.peers.insert(
             key,
@@ -424,6 +469,8 @@ impl Actor {
                 disco_key,
                 grant: Arc::default(),
                 tunnel,
+                verified: false,
+                probe_budget: ProbeBudget::default(),
                 candidates: Candidates::default(),
                 last_seen: now,
             },
@@ -473,6 +520,9 @@ impl Actor {
                 schedule(self.start + Duration::from_millis(at.total_millis().max(0) as u64));
             }
             for link in &self.links {
+                if let Some((_, delivery)) = &link.pending {
+                    schedule(link.started + delivery.timeout());
+                }
                 if let Some(at) = link.recover_by {
                     schedule(at);
                 }
@@ -528,7 +578,7 @@ impl Actor {
     async fn retire_peer(&mut self, peer: PeerKey) {
         let retired = self.peers.remove(&peer.0);
         self.paths.remove(peer);
-        self.probes.retain(|_, (id, _, _)| *id != peer.0);
+        self.probes.retain(|(id, _), _| *id != peer.0);
         let address = protocol::tc_addr_for_key(&peer.0);
         self.time_wait
             .retain(|(_, remote), _| remote.addr != address.into());
@@ -561,13 +611,15 @@ impl Actor {
         for (index, peer) in self.peers.values_mut().enumerate() {
             self.paths.set(PeerKey(peer.key), None);
             peer.candidates = Candidates::default();
-            // A packet queued on the previous network must never prove
-            // recovery. Keep identity and TCP state but require a new, mutual
-            // WireGuard handshake before an interrupted flow can make progress.
-            if self.links.iter().any(|link| link.peer == PeerKey(peer.key)) {
-                peer.tunnel =
-                    fresh_tunnel(&self.key, peer.key, self.preshared_key, (index + 1) as u32);
-            }
+            peer.verified = false;
+            // Delayed packets from an old network must not prove recovery,
+            // even for an idle tunnel with no TCP links.
+            peer.tunnel = fresh_tunnel(
+                &self.key,
+                peer.key,
+                self.preshared_key.as_ref(),
+                (index + 1) as u32,
+            );
         }
         // A second wake must not extend an existing recovery deadline. Active
         // TCP keepalives test each flow; no application payload is resubmitted.
@@ -609,18 +661,10 @@ impl Actor {
             }
         }
     }
-    // A restarted server has the same identity but has forgotten our discovery
-    // registration and tunnel. Retry those handshakes, never the application.
-    fn retry_registration(&mut self) {
-        let Some(key) = self.server else {
-            return;
-        };
-        if self.last_registration.elapsed() < Duration::from_secs(2)
-            || !self.links.iter().any(|link| {
-                link.recover_by.is_some()
-                    || (link.pending.is_some() && link.started.elapsed() >= Duration::from_secs(1))
-            })
-        {
+    // A restarted or rebound server can forget our registration and tunnel.
+    // Retry those handshakes, never the application.
+    fn retry_registration(&mut self, key: [u8; 32]) {
+        if self.last_registration.elapsed() < Duration::from_secs(2) {
             return;
         }
         self.last_registration = Instant::now();
@@ -745,7 +789,7 @@ impl Actor {
                     slot,
                     Delivery::Dial(result),
                 );
-                self.advertise().await;
+                self.advertise();
             }
             Command::Ping { disco, result } => {
                 if result.is_closed() {
@@ -760,13 +804,13 @@ impl Actor {
                     started: Instant::now(),
                     sent: Instant::now(),
                     disco,
-                    txid: rand::random(),
+                    txid: None,
                     result,
                 };
                 self.send_ping(&mut p).await;
                 self.pings.push(p);
                 if disco {
-                    self.advertise().await;
+                    self.advertise();
                 }
             }
             Command::Drain(tx) => {
@@ -776,6 +820,13 @@ impl Actor {
                 let _ = tx.send(drain.subscribe());
             }
         }
+    }
+    fn held_streams(&self, peer: PeerKey) -> usize {
+        // The global slot follows the stream even after TCP has retired.
+        self.streams
+            .iter()
+            .filter(|s| s.peer == peer && s.live())
+            .count()
     }
     fn status(&self) -> RuntimeStatus {
         let mut peers = self
@@ -788,6 +839,7 @@ impl Actor {
                     address: protocol::tc_addr_for_key(&peer.key),
                     direct_endpoint: self.paths.direct(PeerKey(peer.key)),
                     handshake_age,
+                    tcp_streams: self.held_streams(PeerKey(peer.key)),
                     tx_bytes: tx_bytes as u64,
                     rx_bytes: rx_bytes as u64,
                 }
@@ -824,12 +876,27 @@ impl Actor {
         };
         ping.sent = Instant::now();
         if ping.disco {
+            let Some(peer) = self.peers.get_mut(&key) else {
+                return;
+            };
+            if !peer.verified {
+                ping.txid = None;
+                let mut buf = [0; 256];
+                if let TunnResult::WriteToNetwork(frame) =
+                    peer.tunnel.format_handshake_initiation(&mut buf, false)
+                {
+                    self.send_relay(key, frame.to_vec());
+                }
+                return;
+            }
             let mut data = vec![1, 0];
-            data.extend_from_slice(&ping.txid);
+            let retry = ping.txid.is_some();
+            data.extend_from_slice(ping.txid.get_or_insert_with(rand::random));
             data.extend_from_slice(&self.key.public());
-            if let Some(peer) = self.peers.get(&key)
-                && let Ok(frame) = seal_disco(&self.key, &peer.disco_key, &data)
-            {
+            if let Ok(frame) = seal_disco(&self.key, &peer.disco_key, &data) {
+                if retry && self.links.is_empty() {
+                    self.retry_registration(key);
+                }
                 self.send_packet(key, frame);
             }
         } else {
@@ -850,10 +917,6 @@ impl Actor {
                     self.add_peer(key, disco).await;
                     if self.peers.contains_key(&key) {
                         self.send_relay(key, protocol::encode_meowed());
-                        if self.network.mode != UdpMode::Disabled {
-                            let payload = protocol::encode_call_me_maybe(&self.network.endpoints());
-                            self.advertise_to(key, &payload).await;
-                        }
                     }
                 }
             } else if Some(key) == self.server && protocol::is_meowed_packet(data) {
@@ -877,30 +940,60 @@ impl Actor {
             if self.network.mode == UdpMode::Disabled {
                 return;
             }
-            self.disco_packet(key, data, source).await;
+            self.disco_packet(DiscoSource::Relay(key), data);
             return;
         }
-        if !self.peers.contains_key(&key) {
-            return;
-        }
+        // A server registration needs authenticated inbound transport. The
+        // initiating client can authenticate its pinned server from BoringTun's
+        // successful handshake response, without waiting for application data.
         let mut buf = std::mem::take(&mut self.scratch);
         let mut packet = data;
-        loop {
-            let peer = self.peers.get_mut(&key).unwrap();
+        let mut first_proof = false;
+        while let Some(peer) = self.peers.get_mut(&key) {
             let result = peer
                 .tunnel
                 .decapsulate(source.map(|s| s.ip()), packet, &mut buf);
             match result {
                 TunnResult::WriteToNetwork(b) => {
+                    if !packet.is_empty() {
+                        match Tunn::parse_incoming_packet(b) {
+                            Ok(Packet::PacketData(_))
+                                if self.server == Some(key)
+                                    && matches!(
+                                        Tunn::parse_incoming_packet(packet),
+                                        Ok(Packet::HandshakeResponse(_))
+                                    ) =>
+                            {
+                                first_proof = peer.confirm_tunnel();
+                            }
+                            Ok(Packet::HandshakeResponse(_))
+                                if source.is_none() && peer.verified =>
+                            {
+                                // A returning peer can have the same identity but a
+                                // different socket. Answer on the relay, not its old path.
+                                self.paths.set(PeerKey(key), None);
+                                peer.verified = false;
+                                peer.candidates = Candidates::default();
+                                self.probes.retain(|(id, _), _| *id != key);
+                            }
+                            _ => {}
+                        }
+                    }
                     self.send_packet(key, &*b);
                 }
                 TunnResult::WriteToTunnelV6(b, _) => {
-                    peer.last_seen = tokio::time::Instant::now();
+                    first_proof = peer.confirm_tunnel();
                     self.receive_ip(PeerKey(key), b);
+                    break;
                 }
-                TunnResult::Done if !packet.is_empty() => {
-                    // A valid keepalive, not the empty call flushing queued data.
-                    peer.last_seen = tokio::time::Instant::now();
+                // Done also covers a cookie reply and an empty queue flush.
+                TunnResult::Done
+                    if matches!(
+                        Tunn::parse_incoming_packet(packet),
+                        Ok(Packet::PacketData(_))
+                    ) =>
+                {
+                    first_proof = peer.confirm_tunnel();
                     break;
                 }
                 TunnResult::Err(e) => {
@@ -912,6 +1005,10 @@ impl Actor {
             packet = &[];
         }
         self.scratch = buf;
+        if first_proof && self.network.mode != UdpMode::Disabled {
+            let payload = protocol::encode_call_me_maybe(&self.network.endpoints());
+            self.advertise_to(key, &payload);
+        }
     }
     fn insert_link(
         &mut self,
@@ -1023,6 +1120,7 @@ impl Actor {
         }
         if opening
             && !self.links.iter().any(|l| l.flow == flow)
+            && self.held_streams(peer) < self.max_streams_per_peer
             && let Some(queue) = self.listeners.get(&tcp.dst_port).map(|q| q.tx.clone())
             && let Ok(permit) = queue.clone().try_reserve_owned()
             && let Ok(slot) = self.slots.clone().try_acquire_owned()
@@ -1217,7 +1315,15 @@ impl Actor {
             self.last_timers = Instant::now();
             self.time_wait
                 .retain(|_, entry| entry.expires > self.last_timers);
-            self.retry_registration();
+            if let Some(key) = self.server
+                && self.links.iter().any(|link| {
+                    link.recover_by.is_some()
+                        || (link.pending.is_some()
+                            && link.started.elapsed() >= Duration::from_secs(1))
+                })
+            {
+                self.retry_registration(key);
+            }
             let mut updates = Vec::new();
             for (&key, peer) in &mut self.peers {
                 if let TunnResult::WriteToNetwork(frame) =
@@ -1234,7 +1340,7 @@ impl Actor {
                 if p.result.is_closed() {
                     continue;
                 }
-                if p.started.elapsed() > Duration::from_secs(10) {
+                if p.started.elapsed() >= Duration::from_secs(10) {
                     let _ = p.result.send(Err(Error::DiscoveryFailed));
                     continue;
                 }
@@ -1243,10 +1349,11 @@ impl Actor {
                 }
                 self.pings.push(p);
             }
-            self.probes.retain(|_, (_, _, t)| t.elapsed() < PROBE_TTL);
+            self.probes
+                .retain(|_, probe| probe.sent.elapsed() < PROBE_TTL);
         }
         if self.last_advertise.elapsed() > Duration::from_secs(5) {
-            self.advertise().await;
+            self.advertise();
         }
         if self.network.v4.is_some() && self.last_stun.elapsed() >= Duration::from_secs(25) {
             self.last_stun = Instant::now();
@@ -1310,7 +1417,11 @@ impl Actor {
             }
             let timed_out = link
                 .recover_by
-                .is_some_and(|deadline| Instant::now() >= deadline);
+                .is_some_and(|deadline| Instant::now() >= deadline)
+                || link
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(_, delivery)| link.started.elapsed() >= delivery.timeout());
             let reset = socket.state() == State::Closed
                 && link.pending.is_none()
                 && !link.received_fin
@@ -1342,7 +1453,7 @@ impl Actor {
             }
             if let Some((_, delivery)) = &mut link.pending
                 && socket.state() != State::Closed
-                && (delivery.cancelled(&mut cx) || link.started.elapsed() > Duration::from_secs(20))
+                && delivery.cancelled(&mut cx)
             {
                 socket.abort();
                 remove.push(index);
@@ -1463,58 +1574,132 @@ impl Actor {
         }
         remove
     }
-    async fn advertise(&mut self) {
+    fn advertise(&mut self) {
         self.last_advertise = Instant::now();
         if self.network.mode == UdpMode::Disabled {
             return;
         }
+        let keys = self
+            .peers
+            .values()
+            .filter(|peer| peer.verified)
+            .map(|p| p.key)
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            return;
+        }
         let payload = protocol::encode_call_me_maybe(&self.network.endpoints());
-        let keys = self.peers.keys().copied().collect::<Vec<_>>();
         for key in keys {
-            self.advertise_to(key, &payload).await;
+            self.advertise_to(key, &payload);
         }
     }
-    async fn advertise_to(&mut self, key: [u8; 32], payload: &[u8]) {
+    fn advertise_to(&mut self, key: [u8; 32], payload: &[u8]) {
         let peer = &self.peers[&key];
         if let Ok(packet) = seal_disco(&self.key, &peer.disco_key, payload) {
             self.send_relay(key, packet);
         }
         let candidates = peer.candidates.addresses().collect::<Vec<_>>();
         for endpoint in candidates {
-            self.probe(key, endpoint).await;
+            self.probe(key, endpoint, false);
         }
     }
-    async fn probe(&mut self, key: [u8; 32], endpoint: SocketAddr) {
-        if !usable_endpoint(endpoint) {
+    fn probe(&mut self, key: [u8; 32], endpoint: SocketAddr, node_bound: bool) {
+        if let Some(probe) = self.probes.get_mut(&(key, endpoint))
+            && probe.sent.elapsed() < PROBE_TTL
+        {
+            probe.node_bound |= node_bound;
+            return;
+        }
+        let peer = self.peers.get_mut(&key).expect("registered peer");
+        if !peer.verified
+            || self.probes.len() >= 4096
+            || !allowed_endpoint(endpoint, self.block_local_probes)
+            || !peer.probe_budget.try_take(tokio::time::Instant::now())
+        {
             return;
         }
         let txid: [u8; 12] = rand::random();
         let mut data = vec![1, 0];
         data.extend_from_slice(&txid);
         data.extend_from_slice(&self.key.public());
-        if let Some(peer) = self.peers.get(&key)
-            && let Ok(packet) = seal_disco(&self.key, &peer.disco_key, &data)
-            && self.probes.len() < 4096
+        if let Ok(packet) = seal_disco(&self.key, &peer.disco_key, &data)
             && self.network.send(&packet, endpoint)
         {
-            self.probes.insert(txid, (key, endpoint, Instant::now()));
+            self.probes.insert(
+                (key, endpoint),
+                Probe {
+                    txid,
+                    sent: Instant::now(),
+                    node_bound,
+                },
+            );
         }
     }
-    async fn disco_packet(&mut self, key: [u8; 32], packet: &[u8], source: Option<SocketAddr>) {
+    fn disco_packet(&mut self, via: DiscoSource, packet: &[u8]) {
+        let Some(sender) = packet.get(6..38) else {
+            return;
+        };
+        let source = match via {
+            DiscoSource::Relay(key) => {
+                if self.peers.get(&key).is_none_or(|p| p.disco_key != sender) {
+                    return;
+                }
+                None
+            }
+            DiscoSource::Udp(addr) => {
+                if !allowed_endpoint(addr, self.block_local_probes)
+                    || !self
+                        .peers
+                        .values()
+                        .any(|p| p.verified && p.disco_key == sender)
+                {
+                    return;
+                }
+                Some(addr)
+            }
+        };
+        let Ok((disco_key, data)) = open_disco(&self.key, packet) else {
+            return;
+        };
+        if data.get(1) != Some(&0) {
+            return;
+        }
+        // A discovery key need not be unique. Decrypt once, then look up
+        // the ping's node or the owner of the outstanding pong transaction.
+        let key = match via {
+            DiscoSource::Relay(key) => key,
+            DiscoSource::Udp(addr) => match data[0] {
+                1 if data.len() >= 46 => data[14..46].try_into().unwrap(),
+                2 if data.len() >= 32 => {
+                    let txid: &[u8; 12] = data[2..14].try_into().unwrap();
+                    let Some(owner) = self.server.or_else(|| {
+                        self.peers
+                            .values()
+                            .find(|peer| {
+                                peer.verified
+                                    && peer.disco_key == disco_key
+                                    && self
+                                        .probes
+                                        .get(&(peer.key, addr))
+                                        .is_some_and(|probe| probe.txid == *txid)
+                            })
+                            .map(|peer| peer.key)
+                    }) else {
+                        return;
+                    };
+                    owner
+                }
+                _ => return,
+            },
+        };
         let Some(peer) = self.peers.get(&key) else {
             return;
         };
-        if packet.len() < 78 || packet[6..38] != peer.disco_key {
-            return;
-        }
-        let Ok((_, data)) = open_disco(&self.key, packet) else {
-            return;
-        };
-        if data.len() < 2 || data[1] != 0 || source.is_some_and(|s| !usable_endpoint(s)) {
+        if peer.disco_key != disco_key || (!peer.verified && data[0] != 3) {
             return;
         }
         match data[0] {
-            1 if data.len() >= 14 => {
+            1 if data.get(14..46) == Some(key.as_slice()) => {
                 let mut pong = vec![2, 0];
                 pong.extend_from_slice(&data[2..14]);
                 let endpoint =
@@ -1530,27 +1715,60 @@ impl Actor {
                 }
                 // Responding to a ping is not enough to trust its source. Probe it
                 // ourselves to establish bidirectional reachability.
-                if let Some(src) = source
-                    && self.peers.get_mut(&key).unwrap().candidates.learn(src)
-                {
-                    self.probe(key, src).await;
+                if let Some(src) = source {
+                    let mut shared = false;
+                    for other in self
+                        .peers
+                        .values()
+                        .filter(|p| p.key != key && p.verified && p.disco_key == disco_key)
+                    {
+                        shared = true;
+                        if let Some(probe) = self.probes.get_mut(&(other.key, src)) {
+                            probe.node_bound = false;
+                        }
+                        if self.paths.direct(PeerKey(other.key)) == Some(src) {
+                            self.paths.set(PeerKey(other.key), None);
+                        }
+                    }
+                    let (fresh, evicted) = self.peers.get_mut(&key).unwrap().candidates.learn(src);
+                    if let Some(addr) = evicted {
+                        self.probes.remove(&(key, addr));
+                    }
+                    if fresh
+                        || self.probes.contains_key(&(key, src))
+                        || shared && self.paths.direct(PeerKey(key)) != Some(src)
+                    {
+                        self.probe(key, src, true);
+                    }
                 }
             }
             2 if data.len() >= 32 => {
                 let txid: [u8; 12] = data[2..14].try_into().unwrap();
-                if let Some((expected, endpoint, sent)) = self.probes.get(&txid)
-                    && *expected == key
-                    && source == Some(*endpoint)
-                    && sent.elapsed() < PROBE_TTL
+                if let Some(endpoint) = source
+                    && let Some(probe) = self.probes.get(&(key, endpoint))
+                    && probe.txid == txid
+                    && probe.sent.elapsed() < PROBE_TTL
                 {
-                    let endpoint = *endpoint;
-                    self.probes.remove(&txid);
+                    let node_bound = probe.node_bound;
+                    self.probes.remove(&(key, endpoint));
+                    // A shared discovery key authenticates a pong but does not
+                    // identify the node. Require a matching ping in this exchange.
+                    if !node_bound
+                        && self
+                            .peers
+                            .values()
+                            .any(|p| p.verified && p.key != key && p.disco_key == disco_key)
+                    {
+                        return;
+                    }
                     let peer = self.peers.get_mut(&key).unwrap();
                     peer.last_seen = tokio::time::Instant::now();
                     peer.candidates.learn(endpoint);
                     self.paths.set(PeerKey(key), Some(endpoint));
                 }
-                if let Some(index) = self.pings.iter().position(|p| p.disco && p.txid == txid) {
+                if self.server == Some(key)
+                    && let Some(index) = self.pings.iter().position(|p| p.txid == Some(txid))
+                {
                     let p = self.pings.remove(index);
                     let _ = p.result.send(Ok(PingResult {
                         latency: p.started.elapsed(),
@@ -1563,25 +1781,23 @@ impl Actor {
                 let announced = protocol::parse_call_me_maybe(&data);
                 let mut candidates = Candidates::default();
                 for addr in announced.take(MAX_CANDIDATES) {
-                    candidates.learn(addr);
+                    if allowed_endpoint(addr, self.block_local_probes) {
+                        candidates.learn(addr);
+                    }
                 }
-                // Unchanged candidates can still have a valid pong in flight.
-                let mut needed = candidates.addresses().collect::<Vec<_>>();
-                self.probes.retain(|_, (id, addr, sent)| {
-                    if *id != key {
-                        return true;
+                if !peer.verified {
+                    self.peers.get_mut(&key).unwrap().candidates = candidates;
+                    return;
+                }
+                // Only reconcile this peer's candidates. An unchanged address
+                // keeps its original transaction and deadline.
+                for addr in peer.candidates.retained_addresses() {
+                    if !candidates.retained_addresses().any(|a| a == addr) {
+                        self.probes.remove(&(key, addr));
                     }
-                    if sent.elapsed() >= PROBE_TTL {
-                        return false;
-                    }
-                    if !candidates.addresses().any(|a| a == *addr) {
-                        return false;
-                    }
-                    needed.retain(|a| a != addr);
-                    true
-                });
-                for endpoint in needed {
-                    self.probe(key, endpoint).await;
+                }
+                for endpoint in candidates.addresses() {
+                    self.probe(key, endpoint, false);
                 }
                 let peer = self.peers.get_mut(&key).unwrap();
                 peer.last_seen = tokio::time::Instant::now();
@@ -1598,22 +1814,16 @@ impl Actor {
             self.last_advertise = Instant::now() - Duration::from_secs(60);
             return;
         }
-        if data.starts_with(DISCO_MAGIC) && data.len() >= 38 {
-            if let Some(key) = self
-                .peers
-                .values()
-                .find(|p| p.disco_key == data[6..38])
-                .map(|p| p.key)
-            {
-                self.incoming(key, data, Some(source)).await;
-            }
+        if data.starts_with(DISCO_MAGIC) {
+            self.disco_packet(DiscoSource::Udp(source), data);
         } else {
             let keys = self
                 .peers
                 .iter()
                 .filter(|(_, p)| {
-                    self.paths.direct(PeerKey(p.key)) == Some(source)
-                        || p.candidates.addresses().any(|addr| addr == source)
+                    p.verified
+                        && (self.paths.direct(PeerKey(p.key)) == Some(source)
+                            || p.candidates.addresses().any(|addr| addr == source))
                 })
                 .map(|(k, _)| *k)
                 .collect::<Vec<_>>();
@@ -1626,8 +1836,15 @@ impl Actor {
     }
 }
 
-fn fresh_tunnel(key: &Identity, remote: [u8; 32], psk: Option<[u8; 32]>, index: u32) -> Tunn {
-    Tunn::new(key.0.into(), remote.into(), psk, Some(25), index, None)
+fn fresh_tunnel(key: &Identity, remote: [u8; 32], psk: Option<&PresharedKey>, index: u32) -> Tunn {
+    Tunn::new(
+        key.0.into(),
+        remote.into(),
+        psk.map(|key| key.0),
+        Some(25),
+        index,
+        None,
+    )
 }
 
 fn new_socket(size: TcpBufferSize) -> tcp::Socket<'static> {
@@ -1691,6 +1908,7 @@ mod tests {
     use crate::stream::limits::BUFFER_SIZE;
     use crate::{Address, Admission, Client, ClientConfig, Server};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    mod hardening;
 
     #[test]
     fn tcp_socket_reserves_the_selected_capacity_in_both_directions() {
@@ -1765,7 +1983,7 @@ mod tests {
             region.clone(),
             None,
             None,
-            Route::new(UdpMode::Disabled, None),
+            Route::new(UdpMode::Disabled, None, false),
             outbound,
         )
         .await
@@ -1775,7 +1993,7 @@ mod tests {
             region,
             Some(ServerConfig::default()),
             None,
-            Route::new(UdpMode::Disabled, None),
+            Route::new(UdpMode::Disabled, None, false),
             inbound,
         )
         .await
@@ -2278,6 +2496,7 @@ mod tests {
     async fn half_open_last_slot_is_reclaimed_before_a_racing_replacement_dial() {
         use futures_util::FutureExt;
         let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        server.max_streams_per_peer = MAX_CONNECTIONS;
         let mut held = Vec::new();
         for i in 1..32 {
             let now = 4 * i;
@@ -2462,7 +2681,9 @@ mod tests {
         client.poll_tcp(SmolInstant::from_millis(if expire { 13_000 } else { 121 }));
         app.read_to_end(&mut reply).await.unwrap();
         assert!(reply == payload, "truncated reply: {} bytes", reply.len());
+        assert_eq!(client.held_streams(server.key.public_key()), 1);
         drop(app);
+        assert_eq!(client.held_streams(server.key.public_key()), 0);
         assert_eq!(client.status().available_tcp_slots, MAX_CONNECTIONS);
     }
 
@@ -2474,7 +2695,7 @@ mod tests {
             region,
             Some(ServerConfig::default()),
             None,
-            Route::new(UdpMode::Auto, None),
+            Route::new(UdpMode::Auto, None, false),
             TcpBufferSize::default(),
         )
         .await
@@ -2632,7 +2853,7 @@ mod tests {
                 ..Default::default()
             }),
             None,
-            Route::new(UdpMode::Auto, None),
+            Route::new(UdpMode::Auto, None, false),
             TcpBufferSize::default(),
         )
         .await
@@ -2649,7 +2870,7 @@ mod tests {
             started: Instant::now(),
             sent: Instant::now(),
             disco: false,
-            txid: [0; 12],
+            txid: None,
             result,
         };
         tokio::time::timeout(Duration::from_millis(200), actor.send_ping(&mut ping))
@@ -2691,7 +2912,7 @@ mod tests {
             region,
             None,
             None,
-            Route::new(UdpMode::Auto, None),
+            Route::new(UdpMode::Auto, None, false),
             TcpBufferSize::default(),
         )
         .await
@@ -2748,51 +2969,84 @@ mod tests {
             region,
             Some(ServerConfig::default()),
             None,
-            Route::new(UdpMode::Auto, None),
+            Route::new(UdpMode::Auto, None, false),
             TcpBufferSize::default(),
         )
         .await
         .unwrap();
         let peer = Identity::generate();
         actor.add_peer(peer.public(), peer.discovery_key()).await;
+        actor.peers.get_mut(&peer.public()).unwrap().verified = true;
         let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let endpoint = sink.local_addr().unwrap();
-        let txid = [42; 12];
-        actor
-            .probes
-            .insert(txid, (peer.public(), endpoint, Instant::now()));
-        let mut pong = vec![2, 0];
-        pong.extend_from_slice(&txid);
-        pong.extend_from_slice(&[0; 18]);
-        let encrypted = seal_disco(&peer, &actor.key.discovery_key(), &pong).unwrap();
-        actor
-            .disco_packet(
-                peer.public(),
-                &encrypted,
-                Some("127.0.0.1:12346".parse().unwrap()),
-            )
-            .await;
-        assert_eq!(handle.path(peer.public_key()), Some(Path::Relay));
-        assert!(actor.probes.contains_key(&txid));
+        let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let newcomer = other.local_addr().unwrap();
         let frame = seal_disco(
             &peer,
             &actor.key.discovery_key(),
             &protocol::encode_call_me_maybe(&[endpoint]),
         )
         .unwrap();
-        actor.disco_packet(peer.public(), &frame, None).await;
-        actor
-            .disco_packet(peer.public(), &encrypted, Some(endpoint))
-            .await;
+        actor.incoming(peer.public(), &frame, None).await;
+        let probe = &actor.probes[&(peer.public(), endpoint)];
+        let (txid, sent) = (probe.txid, probe.sent);
+        let mut pong = vec![2, 0];
+        pong.extend_from_slice(&txid);
+        pong.extend_from_slice(&[0; 18]);
+        let encrypted = seal_disco(&peer, &actor.key.discovery_key(), &pong).unwrap();
+        actor.udp_packet(&encrypted, newcomer).await;
+        assert_eq!(handle.path(peer.public_key()), Some(Path::Relay));
+        assert!(actor.probes.contains_key(&(peer.public(), endpoint)));
+        actor.incoming(peer.public(), &frame, None).await;
+        assert_eq!(actor.probes[&(peer.public(), endpoint)].sent, sent);
+        actor.udp_packet(&encrypted, endpoint).await;
         assert_eq!(handle.path(peer.public_key()), Some(Path::Direct(endpoint)));
         actor.paths.set(peer.public_key(), None);
-        actor
-            .probes
-            .insert(txid, (peer.public(), endpoint, Instant::now() - PROBE_TTL));
-        actor
-            .disco_packet(peer.public(), &encrypted, Some(endpoint))
-            .await;
+        actor.probes.insert(
+            (peer.public(), endpoint),
+            Probe {
+                txid,
+                sent: Instant::now() - PROBE_TTL,
+                node_bound: false,
+            },
+        );
+        actor.udp_packet(&encrypted, endpoint).await;
         assert_eq!(handle.path(peer.public_key()), Some(Path::Relay));
+
+        // Fill the list without sending probes to the inert filler addresses.
+        // A ping from a new socket then displaces the oldest live challenge.
+        actor.incoming(peer.public(), &frame, None).await;
+        let delayed = actor.probes[&(peer.public(), endpoint)].txid;
+        let candidates = &mut actor.peers.get_mut(&peer.public()).unwrap().candidates;
+        for addr in (1..=u16::MAX)
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .filter(|addr| *addr != endpoint && *addr != newcomer)
+            .take(MAX_CANDIDATES - 1)
+        {
+            candidates.learn(addr);
+        }
+        let mut ping = vec![1, 0];
+        ping.extend_from_slice(&[0; 12]);
+        ping.extend_from_slice(&peer.public());
+        let ping = seal_disco(&peer, &actor.key.discovery_key(), &ping).unwrap();
+        actor.udp_packet(&ping, newcomer).await;
+        assert!(!actor.probes.contains_key(&(peer.public(), endpoint)));
+        let remaining = actor.probes[&(peer.public(), newcomer)].txid;
+
+        let withdrawal = seal_disco(
+            &peer,
+            &actor.key.discovery_key(),
+            &protocol::encode_call_me_maybe(&[]),
+        )
+        .unwrap();
+        actor.incoming(peer.public(), &withdrawal, None).await;
+        assert!(actor.probes.is_empty());
+        for (addr, id) in [(endpoint, delayed), (newcomer, remaining)] {
+            pong[2..14].copy_from_slice(&id);
+            let late = seal_disco(&peer, &actor.key.discovery_key(), &pong).unwrap();
+            actor.udp_packet(&late, addr).await;
+            assert_eq!(handle.path(peer.public_key()), Some(Path::Relay));
+        }
     }
 
     #[test]
@@ -2919,13 +3173,21 @@ mod tests {
         let idle = Identity::generate();
         server.add_peer(idle.public(), idle.discovery_key()).await;
         let endpoint = "127.0.0.1:1234".parse().unwrap();
-        server
-            .probes
-            .insert([1; 12], (idle.public(), endpoint, Instant::now()));
+        server.probes.insert(
+            (idle.public(), endpoint),
+            Probe {
+                txid: [1; 12],
+                sent: Instant::now(),
+                node_bound: false,
+            },
+        );
         let renewed = Identity::generate();
         server
             .add_peer(renewed.public(), renewed.discovery_key())
             .await;
+        for peer in server.peers.values_mut() {
+            peer.verified = true;
+        }
         tokio::time::pause();
         tokio::time::advance(REGISTRATION_TTL).await;
         let ping =
@@ -2936,6 +3198,7 @@ mod tests {
         for _ in 3..MAX_PEERS {
             let peer = Identity::generate();
             server.add_peer(peer.public(), peer.discovery_key()).await;
+            server.peers.get_mut(&peer.public()).unwrap().verified = true;
         }
         assert_eq!(server.paths.get(idle.public_key()), Some(Path::Relay));
         server
@@ -2953,6 +3216,11 @@ mod tests {
         );
         assert_eq!(server.paths.get(idle.public_key()), None);
         assert!(server.probes.is_empty());
+        server
+            .peers
+            .get_mut(&replacement.public())
+            .unwrap()
+            .verified = true;
         // A second new peer cannot displace the pending stream or fresh peers.
         server.incoming(idle.public(), &ping(&idle), None).await;
         assert_eq!(server.paths.get(idle.public_key()), None);

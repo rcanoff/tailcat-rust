@@ -53,6 +53,10 @@ fn main() -> Result<()> {
                             ClientConfig::new(Address::parse(input.trim())?).approve_embedded();
                         config.udp = tailcat::UdpMode::StunOnly;
                         let client = Client::connect(config).await?;
+                        // The Go server need not send a reciprocal keepalive.
+                        // Authenticate discovery before the first TCP stream.
+                        client.disco_ping().await?;
+                        ensure!(client.status().await?.active_tcp_connections == 0);
                         path_exchange(client.dial(1234).await?, |key| client.path(key)).await?;
                         client.drain_tcp(Duration::from_secs(5)).await?;
                         client.close().await?;
