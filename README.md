@@ -87,7 +87,9 @@ The reference matrix checks Go ↔ Rust and same-language pairs with 2 MiB each 
 
 The native transport tests passed on macOS, Linux and Windows. The mixed Go suite runs on Linux CI and was also run locally on macOS. Tests use private fixtures, not the public relay network.
 
-The historical measurements below predate configurable TCP buffers.
+`cargo bench --locked --bench transport` measures the current Rust client against a local Go server, both before dialing and with an open TCP stream. It no longer builds the historical `tailcat-rs` client.
+
+The results below are a historical comparison from before configurable TCP buffers.
 
 | Client → Go v0.8.0 | Idle CPU (% of one core) | Wakes/s | Payload cap/stream | Peak RSS (KiB) | Local shutdown (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -95,7 +97,7 @@ The historical measurements below predate configurable TCP buffers.
 | tailcat-rust c70fdc0 | 0.043 | 8.67 | 256 KiB | 22,912 | 0.065 (joined) |
 | Same, TCP stream held open | 0.046 | 8.75 | 256 KiB | 22,960 | 0.062 (joined) |
 
-Measured with `cargo bench --locked --bench transport` on a Mac mini M4, arm64 macOS 27.2.1, release mode, fresh process per trial, two seconds of warmup and 60 seconds idle. The first two trials measure a connected peer before TCP dial. The unmodified reference did not keep an idle stream usable for the full minute, so the open-stream trial is candidate-only. Each reported trial then verified 2,097,152 bytes each way via local DERP. Wakes count Tokio worker unparks, including I/O. Peak resident memory is process-wide. The reference signals cancellation without joining; those shutdown times are not equivalent.
+These trials ran on a Mac mini M4, arm64 macOS 27.2.1, in release mode, with a fresh process per trial, two seconds of warmup and 60 seconds idle. The first two trials measure a connected peer before TCP dial. The unmodified reference did not keep an idle stream usable for the full minute, so the open-stream trial is candidate-only. Each reported trial then verified 2,097,152 bytes each way via local DERP. Wakes count Tokio worker unparks, including I/O. Peak resident memory is process-wide. The reference signals cancellation without joining; those shutdown times are not equivalent.
 
 Not included: an application-level datagram API, subnet routing, port-forwarding commands, SSH, browser clients, service discovery for applications, account management or operation-level permissions.
 

@@ -21,8 +21,7 @@ policy: notices
     rustc --version | grep -E '^rustc [0-9]+[.][0-9]+[.][0-9]+ '
     cargo deny --locked --config deny.toml check advisories licenses sources
     cargo deny --locked --config deny.toml --manifest-path interop/peer/Cargo.toml check advisories licenses sources
-    cargo deny --locked --config interop/bench/deny.toml --manifest-path interop/bench/Cargo.toml check advisories licenses sources
-    rev=b24e19b9624049c269e689edeacee4e871884d81; test "$(grep '^source = "git+' interop/bench/Cargo.lock | sort -u)" = "source = \"git+https://github.com/spullara/tailcat-rs?rev=$rev#$rev\""
+    cargo deny --locked --config deny.toml --manifest-path interop/bench/Cargo.toml check advisories licenses sources
 
 # Compare the shipped inventory with the normal/build graph, not test tools.
 [unix]

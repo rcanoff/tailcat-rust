@@ -1,5 +1,5 @@
-//! Run on a dedicated Unix host with Go installed. The reference dependency
-//! and its build artifacts belong to the separate, unpublished probe crate.
+//! Measure Rust client idle behavior against the official Go peer over a local relay.
+//! Run on a dedicated Unix host with Go installed.
 use std::{path::Path, process::Command};
 
 fn main() {

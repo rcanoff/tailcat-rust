@@ -1,4 +1,4 @@
-//! Compare fresh client processes against the same local peer and workload.
+//! Measure a fresh Rust client before dialing or with TCP open to the local Go peer.
 use anyhow::{Result, bail, ensure};
 use serde_json::json;
 use std::{
@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tailcat_rust::{Address, Client, ClientConfig, Stream};
 #[path = "../../../src/stream/limits.rs"]
 mod limits;
 #[path = "../../peer/src/workload.rs"]
@@ -20,9 +20,6 @@ struct Sample {
     wakes: usize,
 }
 
-// The unmodified reference closes a quiet TCP socket after 60s. Measure the
-// same connected, registered peer before dialing on both builds, then run a
-// second candidate trial with the stream open for the entire idle period.
 async fn sample(idle: Duration) -> Result<Sample> {
     tokio::time::sleep(idle.min(Duration::from_secs(2))).await;
     let start = Instant::now();
@@ -39,7 +36,7 @@ async fn sample(idle: Duration) -> Result<Sample> {
     })
 }
 
-async fn exchange(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
+async fn exchange(mut stream: Stream) -> Result<()> {
     workload::send(&mut stream, 53).await?;
     workload::receive(&mut stream, 167).await
 }
@@ -59,62 +56,42 @@ fn main() -> Result<()> {
 
 async fn run(addr: &str) -> Result<()> {
     let role = std::env::var("TAILCAT_TEST_ROLE")?;
+    let open_tcp = match role.as_str() {
+        "rust-before-dial" => false,
+        "rust-open-tcp" => true,
+        _ => bail!("unknown probe role"),
+    };
     let (addr, idle) = match addr.strip_prefix("short ") {
         Some(addr) => (addr, Duration::from_secs(1)),
         None => (addr, Duration::from_secs(60)),
     };
-    let (s, reserved, close) = match role.as_str() {
-        "reference" => {
-            let client = tailcat::Client::connect(addr, None, None).await?;
-            let s = sample(idle).await?;
-            exchange(client.dial_tcp_port(1234).await?).await?;
-            client.drain_tcp(Duration::from_secs(5)).await?;
-            ensure!(
-                client
-                    .status()
-                    .await?
-                    .peers
-                    .iter()
-                    .all(|p| p.direct_endpoint.is_none())
-            );
-            let start = Instant::now();
-            client.close().await;
-            // Pinned b24e19b: two 256 KiB pipes and two 256 KiB TCP rings.
-            (s, 4 * 256 * 1024, start.elapsed())
-        }
-        "candidate" | "candidate-open-tcp" => {
-            use tailcat_rust::{Address, Client, ClientConfig};
-            let client =
-                Client::connect(ClientConfig::new(Address::parse(addr)?).approve_embedded())
-                    .await?;
-            let (s, stream) = if role == "candidate-open-tcp" {
-                let stream = client.dial(1234).await?;
-                (sample(idle).await?, stream)
-            } else {
-                let s = sample(idle).await?;
-                (s, client.dial(1234).await?)
-            };
-            exchange(stream).await?;
-            client.drain_tcp(Duration::from_secs(5)).await?;
-            ensure!(
-                client
-                    .status()
-                    .await?
-                    .peers
-                    .iter()
-                    .all(|p| p.direct_endpoint.is_none())
-            );
-            let start = Instant::now();
-            client.close().await?;
-            (s, limits::STREAM_BYTES, start.elapsed())
-        }
-        _ => bail!("unknown probe role"),
+    let config = ClientConfig::new(Address::parse(addr)?).approve_embedded();
+    let client = Client::connect(config).await?;
+    let (s, stream) = if open_tcp {
+        let stream = client.dial(1234).await?;
+        (sample(idle).await?, stream)
+    } else {
+        let s = sample(idle).await?;
+        (s, client.dial(1234).await?)
     };
+    exchange(stream).await?;
+    client.drain_tcp(Duration::from_secs(5)).await?;
+    ensure!(
+        client
+            .status()
+            .await?
+            .peers
+            .iter()
+            .all(|p| p.direct_endpoint.is_none())
+    );
+    let start = Instant::now();
+    client.close().await?;
+    let close = start.elapsed();
     println!(
         "{}",
         json!({
             "role":role,"seconds":s.elapsed,"cpu":s.cpu/(s.elapsed*10.0),
-            "wakes":s.wakes as f64/s.elapsed,"payload":reserved,"peakKiB":workload::usage()?.1,
+            "wakes":s.wakes as f64/s.elapsed,"payload":limits::STREAM_BYTES,"peakKiB":workload::usage()?.1,
             "closeMs":close.as_secs_f64()*1000.0,"bytes":workload::SIZE
         })
     );
