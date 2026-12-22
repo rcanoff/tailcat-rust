@@ -75,17 +75,17 @@ async fn check_backpressure(sizes: Option<(TcpBufferSize, TcpBufferSize)>, bytes
         let payload = (0..bytes)
             .map(|i| (i.wrapping_mul(65537) >> 16) as u8)
             .collect::<Vec<_>>();
-        let mut write = std::pin::pin!(writer.write_all(&payload));
-        assert!(
-            timeout(Duration::from_millis(100), &mut write)
-                .await
-                .is_err(),
-            "stalled stream accepted an unbounded write"
-        );
+        // Make the transport carry both rings' worth before testing the last
+        // write. Elapsed time alone cannot establish that the rings filled.
+        let (send, receive) = sizes.unwrap_or_default();
+        let (fill, rest) = payload.split_at(send as usize + receive as usize);
+        writer.write_all(fill).await.unwrap();
+        let mut write = std::pin::pin!(writer.write_all(rest));
         // Keep polling the stalled writer while a separate authenticated peer
         // exchanges bytes in both directions. Neither the actor nor its queues
         // may wait for a slow application reader.
         tokio::select! {
+            biased;
             result=&mut write=>panic!("stalled write unexpectedly finished: {result:?}"),
             _=async{
                 healthy.write_u64(0x1020304050607080).await.unwrap();

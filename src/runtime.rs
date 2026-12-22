@@ -201,6 +201,9 @@ struct Link {
     // A listening smoltcp socket has no remote endpoint until it accepts its
     // SYN. Remember the intended flow now to deduplicate retransmissions.
     flow: (IpEndpoint, IpEndpoint),
+    // Highest sequence sent, and the peer's last bounded (RCV.NXT, zero window).
+    sent_end: Option<TcpSeqNumber>,
+    peer_window: Option<(TcpSeqNumber, bool)>,
     pipe: Stream,
     tail: VecDeque<u8>,
     pending: Option<(Stream, Delivery)>,
@@ -924,6 +927,8 @@ impl Actor {
             peer,
             socket: self.sockets.add(socket),
             flow,
+            sent_end: None,
+            peer_window: None,
             pipe,
             tail: VecDeque::new(),
             pending: Some((app, delivery)),
@@ -953,73 +958,76 @@ impl Actor {
         {
             return;
         }
-        if self.policy.is_some()
-            || !self.time_wait.is_empty()
-            || self.links.iter().any(|link| link.recover_by.is_some())
-        {
-            let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
-                return;
-            };
-            // Validate ports, flags, options and checksum before reserving any resources.
-            let Ok(tcp) = TcpRepr::parse(
-                &tcp,
-                &ip.src_addr().into(),
-                &dest.into(),
-                &ChecksumCapabilities::default(),
-            ) else {
-                return;
-            };
-            let flow = (
-                IpEndpoint::new(dest.into(), tcp.dst_port),
-                IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
-            );
-            if let Some(closed) = self.time_wait.get_mut(&flow) {
-                // Reuse only the stack's final ACK, never reply to a reset or
-                // admit a new SYN on a tuple still in TIME-WAIT.
-                if !matches!(tcp.control, TcpControl::Rst | TcpControl::Syn)
-                    && (tcp.control == TcpControl::Fin || !tcp.payload.is_empty())
-                {
-                    let ack = TcpPacket::new_unchecked(&closed.ack[40..]);
-                    if tcp.seq_number + tcp.payload.len() + tcp.control.len() <= ack.ack_number()
-                        && tcp.ack_number == Some(ack.seq_number())
-                    {
-                        closed.expires = Instant::now() + CLOSE_DELAY;
-                        self.device.outgoing.push_back(closed.ack.clone());
-                    }
-                }
-                return;
-            }
-            if tcp.control != TcpControl::Rst
-                && let Some(ack) = tcp.ack_number
-                && let Some(link) = self
-                    .links
-                    .iter_mut()
-                    .find(|l| l.flow == flow && l.recover_by.is_some())
+        let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+            return;
+        };
+        // Validate ports, flags, options and checksum before reserving any resources.
+        let Ok(tcp) = TcpRepr::parse(
+            &tcp,
+            &ip.src_addr().into(),
+            &dest.into(),
+            &ChecksumCapabilities::default(),
+        ) else {
+            return;
+        };
+        let flow = (
+            IpEndpoint::new(dest.into(), tcp.dst_port),
+            IpEndpoint::new(ip.src_addr().into(), tcp.src_port),
+        );
+        if let Some(closed) = self.time_wait.get_mut(&flow) {
+            // Reuse only the stack's final ACK, never reply to a reset or
+            // admit a new SYN on a tuple still in TIME-WAIT.
+            if !matches!(tcp.control, TcpControl::Rst | TcpControl::Syn)
+                && (tcp.control == TcpControl::Fin || !tcp.payload.is_empty())
             {
-                let socket = self.sockets.get::<tcp::Socket>(link.socket);
+                let ack = TcpPacket::new_unchecked(&closed.ack[40..]);
+                if tcp.seq_number + tcp.payload.len() + tcp.control.len() <= ack.ack_number()
+                    && tcp.ack_number == Some(ack.seq_number())
+                {
+                    closed.expires = Instant::now() + CLOSE_DELAY;
+                    self.device.outgoing.push_back(closed.ack.clone());
+                }
+            }
+            return;
+        }
+        if !matches!(tcp.control, TcpControl::Rst | TcpControl::Syn)
+            && let Some(ack) = tcp.ack_number
+            && let Some(link) = self.links.iter_mut().find(|l| l.flow == flow)
+        {
+            let socket = self.sockets.get::<tcp::Socket>(link.socket);
+            // The peer can constrain pure ACK placement only within this
+            // flow's sent range. smoltcp alone advances the send queue.
+            if let Some(end) = link.sent_end
+                && ack <= end
+                && ack >= end - socket.send_queue()
+                && link.peer_window.is_none_or(|(old, _)| ack >= old)
+            {
+                link.peer_window = Some((ack, tcp.window_len == 0));
+            }
+            if link.recover_by.is_some() {
                 let idle = tcp.control == TcpControl::None
                     && tcp.payload.is_empty()
                     && link.idle_reply == Some((tcp.seq_number, ack));
                 link.recovery_packet = Some((socket.send_queue(), socket.recv_queue(), idle));
             }
-            let opening =
-                self.policy.is_some() && tcp.control == TcpControl::Syn && tcp.ack_number.is_none();
-            if opening && !self.device.incoming.is_empty() {
-                // A preceding RST can return a half-open socket to LISTEN.
-                // Retire that reservation before admitting the next SYN;
-                // smoltcp must not handshake it on the previous peer's slot.
-                self.poll_tcp(self.tcp_now());
-            }
-            if opening
-                && !self.links.iter().any(|l| l.flow == flow)
-                && let Some(queue) = self.listeners.get(&tcp.dst_port).map(|q| q.tx.clone())
-                && let Ok(permit) = queue.clone().try_reserve_owned()
-                && let Ok(slot) = self.slots.clone().try_acquire_owned()
-            {
-                let mut socket = new_socket(self.tcp_buffer_size);
-                if socket.listen(flow.0).is_ok() {
-                    self.insert_link(socket, flow, peer, slot, Delivery::Accept { queue, permit });
-                }
+        }
+        let opening =
+            self.policy.is_some() && tcp.control == TcpControl::Syn && tcp.ack_number.is_none();
+        if opening && !self.device.incoming.is_empty() {
+            // A preceding RST can return a half-open socket to LISTEN.
+            // Retire that reservation before admitting the next SYN;
+            // smoltcp must not handshake it on the previous peer's slot.
+            self.poll_tcp(self.tcp_now());
+        }
+        if opening
+            && !self.links.iter().any(|l| l.flow == flow)
+            && let Some(queue) = self.listeners.get(&tcp.dst_port).map(|q| q.tx.clone())
+            && let Ok(permit) = queue.clone().try_reserve_owned()
+            && let Ok(slot) = self.slots.clone().try_acquire_owned()
+        {
+            let mut socket = new_socket(self.tcp_buffer_size);
+            if socket.listen(flow.0).is_ok() {
+                self.insert_link(socket, flow, peer, slot, Delivery::Accept { queue, permit });
             }
         }
         // Missing listener or full queue: smoltcp sees an unclaimed SYN and sends RST.
@@ -1119,31 +1127,43 @@ impl Actor {
             let link = self.links.swap_remove(index);
             self.sockets.remove(link.socket);
         }
-        if !self.device.outgoing.is_empty() && self.links.iter().any(|l| l.recover_by.is_some()) {
-            for bytes in &self.device.outgoing {
-                // smoltcp probes an idle socket at SND.NXT-1 with one byte.
-                // Only its exact in-window response is evidence on an idle flow.
-                let Ok(ip) = Ipv6Packet::new_checked(bytes.as_slice()) else {
-                    continue;
-                };
-                if ip.next_header() != IpProtocol::Tcp {
+        for bytes in self.device.outgoing.range_mut(first..) {
+            let mut ip = Ipv6Packet::new_unchecked(bytes.as_mut_slice());
+            if ip.next_header() != IpProtocol::Tcp {
+                continue;
+            }
+            let (src, dst) = (ip.src_addr().into(), ip.dst_addr().into());
+            let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+            let local = IpEndpoint::new(src, tcp.src_port());
+            let remote = IpEndpoint::new(dst, tcp.dst_port());
+            if let Some(link) = self.links.iter_mut().find(|l| l.flow == (local, remote)) {
+                // After crossed retransmissions smoltcp 0.14's send cursor
+                // can be behind RCV.NXT. A scaled window can also close just
+                // before that cursor. At zero only RCV.NXT is acceptable
+                // (RFC 9293 §3.10.7.4). Fix only SEQ on pure ACKs.
+                if tcp.segment_len() == 0 {
+                    if let Some((next, closed)) = link.peer_window
+                        && (closed || tcp.seq_number() < next)
+                        && tcp.ack()
+                        && !tcp.rst()
+                        && tcp.seq_number() != next
+                    {
+                        tcp.set_seq_number(next);
+                        tcp.fill_checksum(&src, &dst);
+                    }
                     continue;
                 }
-                let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
-                    continue;
-                };
-                if tcp.payload() != [0] || !tcp.ack() {
-                    continue;
-                }
-                let local = IpEndpoint::new(ip.src_addr().into(), tcp.src_port());
-                let remote = IpEndpoint::new(ip.dst_addr().into(), tcp.dst_port());
-                if let Some(link) = self
-                    .links
-                    .iter_mut()
-                    .find(|l| l.flow == (local, remote) && l.recover_by.is_some())
+                // FIN also occupies sequence space.
+                let end = tcp.seq_number() + tcp.segment_len();
+                link.sent_end = Some(link.sent_end.map_or(end, |last| last.max(end)));
+                // A keepalive uses SND.NXT-1 and one zero byte. Only its
+                // exact in-window response proves an idle flow recovered.
+                if link.recover_by.is_some()
+                    && tcp.payload_mut() == [0]
+                    && tcp.ack()
                     && self.sockets.get::<tcp::Socket>(link.socket).send_queue() == 0
                 {
-                    link.idle_reply = Some((tcp.ack_number(), tcp.seq_number() + 1));
+                    link.idle_reply = Some((tcp.ack_number(), end));
                 }
             }
         }
@@ -1683,6 +1703,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dial_and_accept_keep_their_own_tcp_capacities() {
+        use TcpBufferSize::{KiB128, KiB256};
+        for (outbound, inbound) in [(KiB256, KiB128), (KiB128, KiB256)] {
+            let (mut client, mut server, mut listener, mut dial) =
+                pending_tcp_with_sizes(outbound, inbound).await;
+            forward(&mut client, &mut server, 3);
+            forward(&mut server, &mut client, 4);
+            let _dialed = dial.try_recv().unwrap().unwrap();
+            let _accepted = listener.try_accept().unwrap();
+            for (endpoint, size) in [(&client, outbound), (&server, inbound)] {
+                let socket = endpoint
+                    .sockets
+                    .get::<tcp::Socket>(endpoint.links[0].socket);
+                assert_eq!(socket.send_capacity(), size as usize);
+                assert_eq!(socket.recv_capacity(), size as usize);
+            }
+        }
+    }
+
     fn syn_packet(source: Ipv6Addr, destination: Ipv6Addr, source_port: u16) -> Vec<u8> {
         let mut bytes = vec![0; 60];
         let mut ip = Ipv6Packet::new_unchecked(bytes.as_mut_slice());
@@ -1705,12 +1745,18 @@ mod tests {
     // Advance real smoltcp stacks without scheduling the endpoint tasks. This
     // places cancellation exactly between SYN-ACK and the final ACK, and lets
     // the TIME-WAIT clock advance without a wall-clock sleep.
-    async fn pending_tcp() -> (
+    type PendingTcp = (
         Actor,
         Actor,
         Listener,
         oneshot::Receiver<crate::Result<Stream>>,
-    ) {
+    );
+
+    async fn pending_tcp() -> PendingTcp {
+        pending_tcp_with_sizes(TcpBufferSize::default(), TcpBufferSize::default()).await
+    }
+
+    async fn pending_tcp_with_sizes(outbound: TcpBufferSize, inbound: TcpBufferSize) -> PendingTcp {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
         let (mut client, _c) = Actor::new(
             Identity::generate(),
@@ -1718,7 +1764,7 @@ mod tests {
             None,
             None,
             Route::new(UdpMode::Disabled, None),
-            TcpBufferSize::default(),
+            outbound,
         )
         .await
         .unwrap();
@@ -1728,7 +1774,7 @@ mod tests {
             Some(ServerConfig::default()),
             None,
             Route::new(UdpMode::Disabled, None),
-            TcpBufferSize::default(),
+            inbound,
         )
         .await
         .unwrap();
@@ -1754,6 +1800,105 @@ mod tests {
         while let Some(packet) = from.device.outgoing.pop_front() {
             to.receive_ip(from.key.public_key(), &packet);
         }
+    }
+
+    #[tokio::test]
+    async fn full_windows_reopen_after_crossed_retransmissions() {
+        // Lose traffic in both directions just after both windows reopen.
+        // Then exercise a staggered reply against an already-full window.
+        transfer_with_paused_readers(0, 10..450).await;
+        transfer_with_paused_readers(512, 0..0).await;
+    }
+
+    async fn transfer_with_paused_readers(reply_start: i64, loss: std::ops::Range<i64>) {
+        use futures_util::FutureExt;
+        let size = TcpBufferSize::KiB256;
+        let (mut client, mut server, mut listener, mut dial) =
+            pending_tcp_with_sizes(size, size).await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut streams = [
+            dial.try_recv().unwrap().unwrap(),
+            listener.try_accept().unwrap(),
+        ];
+        let total = 2 * size as usize;
+        let block = [vec![0x5a; BUFFER_SIZE], vec![0xa5; BUFFER_SIZE]];
+        let mut sent = [0; 2];
+        let mut received = [0; 2];
+        let mut eof = [false; 2];
+        let mut buf = vec![0; BUFFER_SIZE];
+
+        // Deliver one frame at a time as the relay does. Let both receive
+        // windows close and both retransmit timers fire before either read.
+        let resume = reply_start + 2500;
+        for tick in 0..resume + 3000 {
+            for (i, stream) in streams.iter_mut().enumerate() {
+                if (i == 0 || tick >= reply_start)
+                    && sent[i] < total
+                    && let Some(n) = stream
+                        .write(&block[i][..(total - sent[i]).min(BUFFER_SIZE)])
+                        .now_or_never()
+                {
+                    sent[i] += n.unwrap();
+                }
+                if tick == resume {
+                    assert_eq!(sent[i], total);
+                    stream.shutdown().await.unwrap();
+                }
+                if tick >= resume
+                    && !eof[i]
+                    && let Some(n) = stream.read(&mut buf).now_or_never()
+                {
+                    let n = n.unwrap();
+                    eof[i] = n == 0;
+                    assert!(buf[..n] == block[1 - i][..n]);
+                    received[i] += n;
+                }
+            }
+            if eof == [true, true] {
+                break;
+            }
+            let now = SmolInstant::from_millis(5 + tick);
+            client.poll_tcp(now);
+            server.poll_tcp(now);
+            let deliver = !loss.contains(&(tick - resume));
+            if let Some(packet) = client.device.outgoing.pop_front()
+                && deliver
+            {
+                server.receive_ip(client.key.public_key(), &packet);
+            }
+            if let Some(packet) = server.device.outgoing.pop_front()
+                && deliver
+            {
+                client.receive_ip(server.key.public_key(), &packet);
+            }
+        }
+        assert_eq!(received, [total; 2]);
+        assert_eq!(eof, [true; 2]);
+    }
+
+    #[tokio::test]
+    async fn a_zero_window_cannot_move_a_reply_past_sent_data() {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let _peer = listener.try_accept().unwrap();
+        app.write_u8(42).await.unwrap();
+        forward(&mut client, &mut server, 5);
+        server.poll_tcp(SmolInstant::from_millis(6));
+        let mut ack = server.device.outgoing.pop_front().unwrap();
+        let mut tcp = TcpPacket::new_checked(&mut ack[40..]).unwrap();
+        let sent = tcp.ack_number();
+        tcp.set_window_len(0);
+        tcp.set_ack_number(sent + 1);
+        tcp.fill_checksum(&server.local.into(), &client.local.into());
+        client.receive_ip(server.key.public_key(), &ack);
+        client.poll_tcp(SmolInstant::from_millis(7));
+        let challenge = client.device.outgoing.pop_front().unwrap();
+        let reply = TcpPacket::new_checked(&challenge[40..]).unwrap();
+        assert_eq!(reply.seq_number(), sent);
+        assert!(reply.ack() && !reply.rst());
     }
 
     #[tokio::test]
