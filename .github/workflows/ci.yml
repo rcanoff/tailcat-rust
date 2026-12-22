@@ -56,8 +56,27 @@ jobs:
       - name: Check both private Rust tools and prove all four loopback pairings
         run: just reference
 
+  apple:
+    # Exercise the Intel slice too. The native matrix runs on Apple silicon.
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: just@1.54.0
+          fallback: none
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
+      - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build the Swift package and connect to private Go peers
+        run: just apple-check
+
   release:
-    needs: [native, package, reference]
+    needs: [native, package, reference, apple]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

@@ -2,7 +2,11 @@
 
 Open an authenticated TCP byte stream between two applications without exposing a listening port to the Internet. This independent Rust library implements the **classic TCP transport** of [Tailcat Go v0.8.0](https://github.com/tailscale/tailcat/tree/v0.8.0). It is not a Tailscale client, daemon, CLI, application gateway or MCP server.
 
+**[iOS and macOS quickstart](https://github.com/rcanoff/tailcat-rust/blob/main/docs/ios.md)**: Add the Swift client in Xcode, pair a device and forward a TCP service through the same Rust transport.
+
 ## Installation
+
+### Rust
 
 Use **stable Rust 1.100.1 or later**, a native C toolchain for AWS-LC, and a Tokio runtime with I/O and timers enabled. Avoid nightly builds of the locked dependencies ([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)). Go is only needed for reference tests and benchmarks.
 
@@ -10,6 +14,12 @@ Use **stable Rust 1.100.1 or later**, a native C toolchain for AWS-LC, and a Tok
 cargo add tailcat-rust
 cargo add tokio@1 --features rt,net,time,io-util
 ```
+
+### Swift for iOS and macOS
+
+Use Swift 6 with iOS 16 or macOS 13 or later. In Xcode, add `https://github.com/rcanoff/tailcat-rust.git` and select **Tailcat**. Choose a published release starting at `0.2.0` with a signed XCFramework attached. Swift Package Manager checks the archive against the manifest. App builds need neither Rust nor CMake.
+
+The Swift client accepts PSK invitations with a relay map region and opens a loopback listener for one remote TCP port. Other local processes can reach it. **Require mutual TLS to the remote service** and keep the tunnel alive until requests finish. Follow the [Swift examples and troubleshooting guide](https://github.com/rcanoff/tailcat-rust/blob/main/docs/ios.md). For a compatible invitation, use a map region, not the embedded relay destinations in the file-based examples.
 
 ## Pair two processes
 
@@ -114,3 +124,5 @@ Use the [private reporting channel](https://github.com/rcanoff/tailcat-rust/secu
 ## License
 
 BSD-3-Clause. For redistribution, include [LICENSE](https://github.com/rcanoff/tailcat-rust/blob/main/LICENSE), [third-party notices](https://github.com/rcanoff/tailcat-rust/blob/main/THIRD_PARTY_NOTICES.md) and [dependency licenses](https://github.com/rcanoff/tailcat-rust/blob/main/DEPENDENCY_LICENSES.txt). This project is not endorsed by Tailscale or by the authors of tailcat-rs.
+
+The Swift package bundles those files and the [additional binding licenses](https://github.com/rcanoff/tailcat-rust/blob/main/ffi/BINDING_LICENSES.txt). Keep the resource bundle when distributing the app. The standalone XCFramework also includes the notices.
