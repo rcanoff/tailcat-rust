@@ -159,6 +159,13 @@ async fn pre_dial_discovery_establishes_transport_without_opening_a_service() {
         if attempt == 0 {
             client.network_changed().await.unwrap();
             client.disco_ping().await.unwrap();
+            server.network_changed().await.unwrap();
+            assert!(
+                server.status().await.unwrap().peers[0]
+                    .handshake_age
+                    .is_none()
+            );
+            client.disco_ping().await.unwrap();
         }
         for endpoint in [
             server.status().await.unwrap(),

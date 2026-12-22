@@ -258,6 +258,62 @@ async fn accepted_and_queued_streams_share_a_peer_budget_until_revocation() {
 }
 
 #[tokio::test]
+async fn completed_server_stream_holds_its_peer_slot_until_dropped() {
+    timeout(Duration::from_secs(12), async {
+        let (region, _relay) = support::start_local_relay().await.unwrap();
+        let server = Server::start(ServerConfig {
+            region: Some(region),
+            admission: Admission::Any,
+            udp: UdpMode::Disabled,
+            max_streams_per_peer: NonZeroUsize::new(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut listener = server.listen(3456).await.unwrap();
+        let client = Client::connect(config(&server, &Identity::generate()))
+            .await
+            .unwrap();
+        let mut outgoing = client.dial(3456).await.unwrap();
+        let mut retained = listener.accept().await.unwrap();
+        assert_eq!(retained.peer_key(), client.public_key());
+        outgoing.shutdown().await.unwrap();
+        assert_eq!(retained.read(&mut [0]).await.unwrap(), 0);
+        retained.shutdown().await.unwrap();
+        assert_eq!(outgoing.read(&mut [0]).await.unwrap(), 0);
+        drop(outgoing);
+
+        // Client EOF can precede the server receiving the final ACK.
+        let held = loop {
+            let status = server.status().await.unwrap();
+            if status.active_tcp_connections == 0 {
+                break status;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(held.peers[0].public_key, client.public_key());
+        assert_eq!(held.peers[0].tcp_streams, 1);
+        assert!(matches!(
+            client.dial(3456).await,
+            Err(tailcat_rust::Error::ConnectionRefused)
+        ));
+
+        drop(retained);
+        let free = server.status().await.unwrap();
+        assert_eq!(free.peers[0].tcp_streams, 0);
+        assert_eq!(free.available_tcp_slots, held.available_tcp_slots + 1);
+        let mut fresh = client.dial(3456).await.unwrap();
+        let mut accepted = listener.accept().await.unwrap();
+        assert_eq!(accepted.peer_key(), client.public_key());
+        fresh.write_u8(42).await.unwrap();
+        assert_eq!(accepted.read_u8().await.unwrap(), 42);
+        tokio::try_join!(client.close(), server.close()).unwrap();
+    })
+    .await
+    .expect("server stream shutdown or peer slot reuse stalled");
+}
+
+#[tokio::test]
 async fn revocation_frees_a_full_backlog_before_returning() {
     timeout(Duration::from_secs(12), async {
         let (region, _relay) = support::start_local_relay().await.unwrap();

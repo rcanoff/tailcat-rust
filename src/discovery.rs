@@ -110,20 +110,24 @@ impl Paths {
 #[derive(Default)]
 pub(crate) struct Candidates(Vec<(SocketAddr, Instant)>);
 impl Candidates {
-    pub(crate) fn learn(&mut self, addr: SocketAddr) -> bool {
+    /// Return whether to probe and which displaced challenge to cancel.
+    pub(crate) fn learn(&mut self, addr: SocketAddr) -> (bool, Option<SocketAddr>) {
         if !usable_endpoint(addr) {
-            return false;
+            return (false, None);
         }
         if let Some((_, seen)) = self.0.iter_mut().find(|(a, _)| *a == addr) {
             let expired = seen.elapsed() >= CANDIDATE_TTL;
             *seen = Instant::now();
-            return expired;
+            return (expired, None);
         }
-        if self.0.len() == MAX_CANDIDATES {
-            self.0.remove(0);
-        }
+        let evicted = (self.0.len() == MAX_CANDIDATES).then(|| self.0.remove(0).0);
         self.0.push((addr, Instant::now()));
-        true
+        (true, evicted)
+    }
+    // A probe started just before candidate expiry can still be outstanding
+    // when an announcement withdraws that address.
+    pub(crate) fn retained_addresses(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.0.iter().map(|(addr, _)| *addr)
     }
     pub(crate) fn addresses(&self) -> impl Iterator<Item = SocketAddr> + '_ {
         self.0
@@ -522,7 +526,8 @@ mod tests {
         assert_eq!(routes.get(key), Some(Path::Relay));
         let mut candidates = Candidates(vec![(addr, Instant::now() - CANDIDATE_TTL)]);
         assert_eq!(candidates.addresses().next(), None);
-        assert!(candidates.learn(addr));
+        assert_eq!(candidates.retained_addresses().next(), Some(addr));
+        assert_eq!(candidates.learn(addr), (true, None));
         assert_eq!(candidates.addresses().next(), Some(addr));
     }
 }
