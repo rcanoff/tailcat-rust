@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- Fix relay connections on iOS when no filesystem CA bundle is available. Relay TLS uses the Mozilla roots from `webpki-roots` on iOS. Other platforms still use native roots.
+
 ## 0.1.0
 
 First release of the Rust library for authenticated TCP streams, tested against Tailcat Go v0.8.0.

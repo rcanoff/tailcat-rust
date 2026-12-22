@@ -1,6 +1,6 @@
 [package]
 name = "tailcat-rust"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100.1"
 license = "BSD-3-Clause"
@@ -26,7 +26,6 @@ if-addrs = "0.15"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
-rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -39,6 +38,12 @@ tokio-websockets = { version = "0.13.4", features = ["client", "aws_lc_rs", "get
 tracing = "0.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+webpki-roots = "1"
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 rcgen = "0.14"

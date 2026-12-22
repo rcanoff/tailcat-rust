@@ -326,6 +326,11 @@ fn verifier() -> Result<Arc<WebPkiServerVerifier>> {
         return Ok(v.clone());
     }
     let mut roots = rustls::RootCertStore::empty();
+    // rustls-native-certs probes Unix PEM paths on iOS, not the system trust store.
+    // Use the same public roots as the HTTPS relay map on this platform.
+    #[cfg(target_os = "ios")]
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[cfg(not(target_os = "ios"))]
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
     }
@@ -775,6 +780,26 @@ pub(crate) use local::start_local_relay;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn ios_relay_verifier_rejects_an_untrusted_issuer_without_a_system_pem_bundle() {
+        let verifier = verifier().expect("relay trust must not require a filesystem CA bundle");
+        let cert = rcgen::generate_simple_self_signed(vec!["relay.invalid".into()]).unwrap();
+        let result = verifier.verify_server_cert(
+            cert.cert.der(),
+            &[],
+            &ServerName::try_from("relay.invalid").unwrap(),
+            &[],
+            UnixTime::now(),
+        );
+        assert!(matches!(
+            result,
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ));
+    }
 
     #[tokio::test]
     async fn startup_distinguishes_proxy_refusal_from_a_setup_deadline_without_disclosing_details()
