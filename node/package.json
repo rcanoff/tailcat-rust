@@ -1,0 +1,32 @@
+{
+  "name": "tailcat-js",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Independent Node.js and Bun library for Tailcat-compatible TCP streams",
+  "license": "BSD-3-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rcanoff/tailcat-rust.git",
+    "directory": "node"
+  },
+  "type": "commonjs",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.14.0",
+    "bun": ">=1.4.2"
+  },
+  "scripts": {
+    "build": "tsc && node scripts/build.mjs",
+    "test": "node test/identity.mjs && bun test/identity.mjs",
+    "typecheck": "tsc --ignoreConfig --noEmit --strict --module nodenext test/types.ts"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "7.1.2"
+  }
+}

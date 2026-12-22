@@ -1,0 +1,22 @@
+[package]
+name = "tailcat-node"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "BSD-3-Clause"
+publish = false
+
+[lib]
+name = "tailcat_node"
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "3.18", default-features = false, features = ["dyn-symbols", "napi8"] }
+napi-derive = { version = "3.9", default-features = false, features = ["strict"] }
+tailcat-rust = { path = ".." }
+zeroize = "1"
+
+[build-dependencies]
+napi-build = "2.8"
+
+[workspace]
