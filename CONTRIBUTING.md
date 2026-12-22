@@ -4,7 +4,7 @@ Pick an open child of [the transport epic](https://github.com/rcanoff/tailcat-ru
 
 ## Local checks
 
-Use rustup: the checkout selects Rust 1.100.1 with rustfmt and Clippy. The library still supports Rust 1.91. Install the minimum compiler separately. From the repository root on macOS or Linux:
+Use rustup: the checkout selects Rust 1.100.1 with rustfmt and Clippy. The library still supports Rust 1.91. Install the minimum compiler separately. From the repository root on macOS or Linux with `jq` installed:
 
 ```sh
 rustup toolchain install 1.91.0 --profile minimal
@@ -12,13 +12,13 @@ cargo install --locked just@1.54.0 cargo-deny@0.22.3
 just check
 ```
 
-`just check` runs the same native, minimum-version, dependency and reference checks as CI. On Windows it runs the native and minimum-version checks; the private process probes need Unix. Run a single group with `just native`, `just msrv`, `just policy` or `just reference`. The library forbids unsafe code, requires public documentation and rejects leftover debugging macros, `todo!` and `unimplemented!`. Clippy and rustdoc warnings fail CI.
+`just check` runs the same native, minimum-version, dependency, package and reference checks as CI. It inspects local edits; `just package` requires a clean checkout. Only CI runs the release dry run. On Windows `just check` runs the native and minimum-version checks; the private process probes need Unix. Run a single group with `just native`, `just msrv`, `just policy`, `just package` or `just reference`. The library forbids unsafe code, requires public documentation and rejects leftover debugging macros, `todo!` and `unimplemented!`. Clippy and rustdoc warnings fail CI.
 
 Only the reference group requires Go (1.27.4 or newer). It verifies Tailcat v0.8.0, checks both private Rust programs and runs the loopback matrix. Rust and Go run in separate processes; the harness filters endpoint advertisements and counts relayed data frames. The short idle sample reports runtime parks, not OS timer interrupts. Never use public relays for CI or put live addresses or credentials in fixtures.
 
 Use stable Rust for builds. The locked `curve25519-dalek` 4.1.3 is outside the affected configuration of [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) on stable. The private historical probe also pulls in unused DNS and SSH services; do not extend it to run those services. The policy files restrict exceptions to existing upstream dependents and expire them on 2027-02-27. Recheck upstream fixes before that date.
 
-`just policy` checks all three locked Rust graphs with cargo-deny and compares `DEPENDENCY_LICENSES.txt` with library dependencies on all three supported targets. Update the inventory and actual license texts together. Only the unpublished comparison probe may use the pinned Git reference. Review new sources, license exceptions and advisory changes explicitly; do not suppress a finding to make CI pass.
+`just policy` checks all three locked Rust graphs with cargo-deny and compares names, versions and license expressions in `DEPENDENCY_LICENSES.txt` with library dependencies on all three supported targets. Update the inventory and actual license texts together. Only the unpublished comparison probe may use the pinned Git reference. Review new sources, license exceptions and advisory changes explicitly; do not suppress a finding to make CI pass.
 
 ## Relay throughput
 

@@ -2,7 +2,7 @@ set windows-shell := ["cmd.exe", "/C"]
 export RUSTDOCFLAGS := "-D warnings"
 
 [unix]
-check: native msrv policy reference
+check: native msrv policy (package "--allow-dirty") reference
 
 # The private process probes use getrusage and run on macOS and Linux.
 [windows]
@@ -35,9 +35,26 @@ notices:
     export LC_ALL=C
     mkdir -p target
     for triple in aarch64-apple-darwin x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-        cargo tree --locked --edges normal,build --prefix none --target "$triple"
-    done | awk '$1 != "tailcat-rust" { sub(/^v/, "", $2); print $1, $2 }' | sort -u > target/dependency-versions
-    awk '/^===/ {exit} /^[^ ]+ [0-9]+\.[0-9]+\.[^ ]+  / {print $1, $2}' DEPENDENCY_LICENSES.txt | sort | diff -u - target/dependency-versions
+        cargo tree --locked --edges normal,build --prefix none --target "$triple" --format '{p}|{l}'
+    done | awk -F'|' '{split($1,p," "); if (p[1] == "tailcat-rust") next; sub(/^v/,"",p[2]); sub(/ \(\*\)$/,"",$2); print p[1], p[2] "  " $2}' | sort -u > target/dependency-licenses
+    awk '/^===/ {exit} /^[^ ]+ [0-9]+\.[0-9]+\.[^ ]+  /' DEPENDENCY_LICENSES.txt | sort | diff -u - target/dependency-licenses
+
+# Local checks inspect the working copy; the CI package job requires a clean checkout.
+[unix]
+package dirty="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo +1.91.0 metadata --locked --no-deps --format-version 1 |
+        jq -e '[.packages[].targets[].kind[] | select(. == "lib" or . == "bin")] == ["lib"]'
+    mkdir -p target
+    files=target/package-files
+    cargo package --list --locked {{ if dirty == "--allow-dirty" { "--allow-dirty" } else { "" } }} > "$files"
+    for file in Cargo.toml src/lib.rs LICENSE THIRD_PARTY_NOTICES.md DEPENDENCY_LICENSES.txt README.md CHANGELOG.md examples/{client.rs,server.rs,common/mod.rs}; do
+        grep -Fxq "$file" "$files" || { echo "Missing from package: $file" >&2; exit 1; }
+    done
+    if grep -Ev '^(\.cargo_vcs_info\.json|Cargo\.(toml(\.orig)?|lock)|LICENSE|THIRD_PARTY_NOTICES\.md|DEPENDENCY_LICENSES\.txt|README\.md|CHANGELOG\.md|src/.+\.rs|examples/(client\.rs|server\.rs|common/mod\.rs))$' "$files"; then
+        exit 1
+    fi
 
 [unix]
 reference:
