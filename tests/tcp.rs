@@ -104,6 +104,7 @@ async fn cancel_and_refuse_before_filling_the_accept_queue() {
             region: Some(region),
             udp: tailcat_rust::UdpMode::Disabled,
             admission: Admission::Any,
+            max_streams_per_peer: std::num::NonZeroUsize::new(32),
             ..Default::default()
         })
         .await

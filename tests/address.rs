@@ -90,6 +90,68 @@ fn invitation(fields: Vec<(&str, Value)>) -> String {
 }
 
 #[test]
+fn invitation_roundtrip_respects_canonical_size_limit() {
+    // At 4096 nodes, a definite CBOR array has a three-byte header. An
+    // indefinite array uses just two bytes including its trailing break.
+    fn invitation_bytes(size: usize, streaming: bool, with_psk: bool) -> Vec<u8> {
+        let mut raw = vec![if with_psk { 0xa4 } else { 0xa3 }];
+        for (field, byte) in [(b'p', 1), (b'k', 2), (b'q', 3)] {
+            if field == b'q' && !with_psk {
+                continue;
+            }
+            raw.extend_from_slice(&[0x61, field, 0x58, 32]);
+            raw.extend_from_slice(&[byte; 32]);
+        }
+        raw.extend_from_slice(b"\x61r\x81\xa1\x61N");
+        if streaming {
+            raw.push(0x9f);
+        } else {
+            raw.extend_from_slice(&[0x99, 0x10, 0x00]);
+        }
+
+        // Each {"h": hostname} occupies 15 or 16 bytes.
+        let short = raw.len() + 4096 * 16 + usize::from(streaming) - size;
+        for i in 0..4096 {
+            if i < short {
+                raw.extend_from_slice(b"\xa1\x61h\x6bone.invalid");
+            } else {
+                raw.extend_from_slice(b"\xa1\x61h\x6cnode.invalid");
+            }
+        }
+        if streaming {
+            raw.push(0xff);
+        }
+        assert_eq!(raw.len(), size);
+        raw
+    }
+
+    for with_psk in [false, true] {
+        let parse = if with_psk {
+            Address::parse
+        } else {
+            Address::parse_allowing_no_psk
+        };
+        for streaming in [false, true] {
+            for size in [65535, 65536, 65537] {
+                let raw = invitation_bytes(size, streaming, with_psk);
+                let input = format!("tc{}", URL_SAFE_NO_PAD.encode(raw));
+                let canonical_size = size + usize::from(streaming);
+                if canonical_size > 65536 {
+                    assert_eq!(parse(&input), Err(Error::InvalidAddress));
+                    continue;
+                }
+                let address = parse(&input).unwrap();
+                assert_eq!(address.has_psk(), with_psk);
+                let encoded = address.encode();
+                let bytes = URL_SAFE_NO_PAD.decode(&encoded[2..]).unwrap();
+                assert_eq!(bytes.len(), canonical_size);
+                assert_eq!(parse(&encoded).unwrap(), address);
+            }
+        }
+    }
+}
+
+#[test]
 fn ambiguous_missing_zero_or_malformed_fields_never_reach_the_network() {
     let valid = vec![
         ("p", Value::Bytes(vec![1; 32])),

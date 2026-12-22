@@ -112,7 +112,7 @@ mod listener_tests {
         .unwrap();
         let mut listener = server.listen(1234).await.unwrap();
         let mut address = server.address();
-        address.0.preshared_key = Some([99; 32]);
+        address.0.preshared_key = Some([99; 32].into());
         let client = Client::connect(ClientConfig::new(address).approve_embedded())
             .await
             .unwrap();
@@ -126,6 +126,8 @@ mod listener_tests {
                 .await
                 .is_err()
         );
+        assert_eq!(server.path(client.public_key()), Some(crate::Path::Relay));
+        assert_eq!(client.path(server.public_key()), Some(crate::Path::Relay));
         client.close().await.unwrap();
         server.close().await.unwrap();
     }

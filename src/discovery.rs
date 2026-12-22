@@ -38,9 +38,10 @@ pub enum UdpMode {
 pub(crate) struct Route {
     pub(crate) udp: UdpMode,
     pub(crate) proxy: Option<SocketAddr>,
+    pub(crate) block_local_probes: bool,
 }
 impl Route {
-    pub(crate) fn new(udp: UdpMode, proxy: Option<SocketAddr>) -> Self {
+    pub(crate) fn new(udp: UdpMode, proxy: Option<SocketAddr>, block_local_probes: bool) -> Self {
         Self {
             udp: if proxy.is_some() {
                 UdpMode::Disabled
@@ -48,6 +49,7 @@ impl Route {
                 udp
             },
             proxy,
+            block_local_probes,
         }
     }
 }
@@ -56,6 +58,25 @@ pub(crate) const MAX_CANDIDATES: usize = 32;
 pub(crate) const PROBE_TTL: Duration = Duration::from_secs(3);
 const DIRECT_TTL: Duration = Duration::from_secs(12);
 const CANDIDATE_TTL: Duration = Duration::from_secs(60);
+
+/// One peer's token bucket. Each probe pushes the full-refill time out by
+/// one token interval, so even fractional credit survives between attempts.
+#[derive(Default)]
+pub(crate) struct ProbeBudget {
+    full_at: Option<tokio::time::Instant>,
+}
+
+impl ProbeBudget {
+    pub(crate) fn try_take(&mut self, now: tokio::time::Instant) -> bool {
+        let interval = PROBE_TTL / MAX_CANDIDATES as u32;
+        let full_at = self.full_at.unwrap_or(now).max(now) + interval;
+        if full_at - now > PROBE_TTL {
+            return false;
+        }
+        self.full_at = Some(full_at);
+        true
+    }
+}
 
 type DirectRoute = Option<(SocketAddr, Instant)>;
 /// Only the actor writes this table. The status API and packet routing share
@@ -270,13 +291,20 @@ impl Network {
 }
 
 pub(crate) fn usable_endpoint(endpoint: SocketAddr) -> bool {
-    let ip = match endpoint.ip() {
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(ip)),
-        ip => ip,
-    };
+    allowed_endpoint(endpoint, false)
+}
+
+pub(crate) fn allowed_endpoint(endpoint: SocketAddr, block_local_probes: bool) -> bool {
+    let ip = endpoint.ip().to_canonical();
+    if block_local_probes {
+        let link_local = match ip {
+            IpAddr::V4(ip) => ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_unicast_link_local(),
+        };
+        if ip.is_loopback() || link_local {
+            return false;
+        }
+    }
     endpoint.port() != 0
         && !ip.is_unspecified()
         && !ip.is_multicast()
@@ -358,6 +386,70 @@ fn parse_stun(data: &[u8]) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_probes_exclude_local_addresses_but_keep_lan_candidates() {
+        for ip in [
+            "127.0.0.2",
+            "169.254.1.2",
+            "::1",
+            "fe80::1",
+            "febf::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.1.2",
+        ] {
+            let addr = SocketAddr::new(ip.parse().unwrap(), 1234);
+            assert!(usable_endpoint(addr), "{ip}");
+            assert!(allowed_endpoint(addr, false), "{ip}");
+            assert!(!allowed_endpoint(addr, true), "{ip}");
+        }
+        for strict in [false, true] {
+            for ip in ["10.0.0.1", "192.168.1.2", "::ffff:172.16.0.1", "fd00::1"] {
+                let ip = ip.parse().unwrap();
+                assert!(allowed_endpoint(SocketAddr::new(ip, 1234), strict), "{ip}");
+                assert!(!allowed_endpoint(SocketAddr::new(ip, 0), strict), "{ip}");
+            }
+            for ip in [
+                "::",
+                "::ffff:0.0.0.0",
+                "224.0.0.1",
+                "ff02::1",
+                "::ffff:255.255.255.255",
+            ] {
+                let addr = SocketAddr::new(ip.parse().unwrap(), 1234);
+                assert!(!allowed_endpoint(addr, strict), "{ip}");
+            }
+        }
+    }
+
+    #[test]
+    fn probe_budget_refills_fractionally_and_caps_idle_credit_per_peer() {
+        let start = tokio::time::Instant::now();
+        let mut peer = ProbeBudget::default();
+        let mut other = ProbeBudget::default();
+        for _ in 0..MAX_CANDIDATES {
+            assert!(peer.try_take(start));
+        }
+        assert!(!peer.try_take(start));
+        assert!(other.try_take(start));
+
+        let interval = PROBE_TTL / MAX_CANDIDATES as u32;
+        let tick = Duration::from_nanos(1);
+        assert!(!peer.try_take(start + interval - tick));
+        assert!(peer.try_take(start + interval));
+        assert!(!peer.try_take(start + interval));
+        assert!(peer.try_take(start + interval * 2 + interval / 2));
+        assert!(!peer.try_take(start + interval * 3 - tick));
+        assert!(peer.try_take(start + interval * 3));
+
+        for now in [start + interval * 3 + PROBE_TTL, start + PROBE_TTL * 10] {
+            for _ in 0..MAX_CANDIDATES {
+                assert!(peer.try_take(now));
+            }
+            assert!(!peer.try_take(now));
+        }
+    }
+
     #[tokio::test]
     async fn a_port_in_use_is_a_local_network_failure_not_a_relay_failure() {
         let held = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

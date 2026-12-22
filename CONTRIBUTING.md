@@ -1,5 +1,7 @@
 # Contributing to tailcat-rust
 
+Report suspected vulnerabilities [privately](SECURITY.md), not in a public issue or pull request.
+
 Pick an open child of [the transport epic](https://github.com/rcanoff/tailcat-rust/issues/1). Follow its prerequisites and acceptance criteria. Prove compatibility against the pinned reference before changing the transport.
 
 ## Local checks
