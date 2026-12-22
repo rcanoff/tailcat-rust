@@ -4,15 +4,14 @@ Pick an open child of [the transport epic](https://github.com/rcanoff/tailcat-ru
 
 ## Local checks
 
-Use rustup: the checkout selects Rust 1.100.1 with rustfmt and Clippy. The library still supports Rust 1.91. Install the minimum compiler separately. From the repository root on macOS or Linux with `jq` installed:
+Use rustup: the checkout selects Rust 1.100.1, the library's minimum supported version, with rustfmt and Clippy. From the repository root on macOS or Linux with `jq` installed:
 
 ```sh
-rustup toolchain install 1.91.0 --profile minimal
 cargo install --locked just@1.54.0 cargo-deny@0.22.3
 just check
 ```
 
-`just check` runs the same native, minimum-version, dependency, package and reference checks as CI. It inspects local edits; `just package` requires a clean checkout. Only CI runs the release dry run. On Windows `just check` runs the native and minimum-version checks; the private process probes need Unix. Run a single group with `just native`, `just msrv`, `just policy`, `just package` or `just reference`. The library forbids unsafe code, requires public documentation and rejects leftover debugging macros, `todo!` and `unimplemented!`. Clippy and rustdoc warnings fail CI.
+`just check` runs the same native, dependency, package and reference checks as CI. It inspects local edits; `just package` requires a clean checkout. Only CI runs the release dry run. On Windows `just check` runs the native checks; the private process probes need Unix. Run a single group with `just native`, `just policy`, `just package` or `just reference`. The library forbids unsafe code, requires public documentation and rejects leftover debugging macros, `todo!` and `unimplemented!`. Clippy and rustdoc warnings fail CI.
 
 Only the reference group requires Go (1.27.4 or newer). It verifies Tailcat v0.8.0, checks both private Rust programs and runs the loopback matrix. Rust and Go run in separate processes; the harness filters endpoint advertisements and counts relayed data frames. The short idle sample reports runtime parks, not OS timer interrupts. Never use public relays for CI or put live addresses or credentials in fixtures.
 

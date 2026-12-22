@@ -2,7 +2,7 @@
 
 Open an authenticated TCP byte stream between two applications without exposing a listening port to the Internet. This independent Rust library implements the **classic TCP transport** of [Tailcat Go v0.8.0](https://github.com/tailscale/tailcat/tree/v0.8.0). It is not a Tailscale client, daemon, CLI, application gateway or MCP server.
 
-The 0.1.0 candidate is available from source. Use **stable Rust 1.91 or later**, a native C toolchain for AWS-LC, and a Tokio runtime with I/O and timers enabled. Avoid nightly builds of the locked dependencies ([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)). Go is used only for reference tests and benchmarks. For a checkout beside your application:
+The 0.1.0 candidate is available from source. Use **stable Rust 1.100.1 or later**, a native C toolchain for AWS-LC, and a Tokio runtime with I/O and timers enabled. Avoid nightly builds of the locked dependencies ([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)). Go is used only for reference tests and benchmarks. For a checkout beside your application:
 
 ```toml
 [dependencies]

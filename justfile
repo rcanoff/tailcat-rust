@@ -2,11 +2,11 @@ set windows-shell := ["cmd.exe", "/C"]
 export RUSTDOCFLAGS := "-D warnings"
 
 [unix]
-check: native msrv policy (package "--allow-dirty") reference
+check: native policy (package "--allow-dirty") reference
 
 # The private process probes use getrusage and run on macOS and Linux.
 [windows]
-check: native msrv
+check: native
 
 native:
     cargo fmt --all -- --check
@@ -14,9 +14,6 @@ native:
     cargo doc --locked --no-deps
     cargo test --locked
     cargo build --locked --examples
-
-msrv:
-    cargo +1.91.0 check --locked --lib
 
 [unix]
 policy: notices
@@ -44,7 +41,7 @@ notices:
 package dirty="":
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo +1.91.0 metadata --locked --no-deps --format-version 1 |
+    cargo metadata --locked --no-deps --format-version 1 |
         jq -e '[.packages[].targets[].kind[] | select(. == "lib" or . == "bin")] == ["lib"]'
     mkdir -p target
     files=target/package-files
