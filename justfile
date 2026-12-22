@@ -1,0 +1,50 @@
+set windows-shell := ["cmd.exe", "/C"]
+export RUSTDOCFLAGS := "-D warnings"
+
+[unix]
+check: native msrv policy reference
+
+# The private process probes use getrusage and run on macOS and Linux.
+[windows]
+check: native msrv
+
+native:
+    cargo fmt --all -- --check
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo doc --locked --no-deps
+    cargo test --locked
+    cargo build --locked --examples
+
+msrv:
+    cargo +1.91.0 check --locked --lib
+
+[unix]
+policy: notices
+    # RUSTSEC-2026-0620: the locked 4.1.3 backend is safe on stable only.
+    rustc --version | grep -E '^rustc [0-9]+[.][0-9]+[.][0-9]+ '
+    cargo deny --locked --config deny.toml check advisories licenses sources
+    cargo deny --locked --config deny.toml --manifest-path interop/peer/Cargo.toml check advisories licenses sources
+    cargo deny --locked --config interop/bench/deny.toml --manifest-path interop/bench/Cargo.toml check advisories licenses sources
+    rev=b24e19b9624049c269e689edeacee4e871884d81; test "$(grep '^source = "git+' interop/bench/Cargo.lock | sort -u)" = "source = \"git+https://github.com/spullara/tailcat-rs?rev=$rev#$rev\""
+
+# Compare the shipped inventory with the normal/build graph, not test tools.
+[unix]
+notices:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LC_ALL=C
+    mkdir -p target
+    for triple in aarch64-apple-darwin x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+        cargo tree --locked --edges normal,build --prefix none --target "$triple"
+    done | awk '$1 != "tailcat-rust" { sub(/^v/, "", $2); print $1, $2 }' | sort -u > target/dependency-versions
+    awk '/^===/ {exit} /^[^ ]+ [0-9]+\.[0-9]+\.[^ ]+  / {print $1, $2}' DEPENDENCY_LICENSES.txt | sort | diff -u - target/dependency-versions
+
+[unix]
+reference:
+    cd interop/go && test "$(go list -m github.com/tailscale/tailcat)" = 'github.com/tailscale/tailcat v0.8.0'
+    cargo fmt --manifest-path interop/peer/Cargo.toml -- --check
+    cargo fmt --manifest-path interop/bench/Cargo.toml -- --check
+    cargo clippy --locked --target-dir target/interop --manifest-path interop/peer/Cargo.toml --all-targets -- -D warnings
+    cargo clippy --locked --target-dir target/interop --manifest-path interop/bench/Cargo.toml --all-targets -- -D warnings
+    cargo build --locked --target-dir target/interop --manifest-path interop/peer/Cargo.toml
+    cd interop/go && go test -count=1 -timeout 5m -v ./...
