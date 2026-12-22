@@ -82,6 +82,24 @@ func TestNodeInterop(t *testing.T) {
 	}
 }
 
+// Run by `npm run test:install` in node/, because only an installed package has
+// a compiled copy of the example in its README.
+func TestInstalledExample(t *testing.T) {
+	for _, runtime := range nodeRuntimes {
+		t.Run(runtime.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			relay := localRelay(t)
+			startNode(t, ctx, runtime.bin, "example.mjs", regionLine(t, relay)).finish(t)
+			n := relay.data.Load()
+			if n == 0 {
+				t.Error("the example did not use the relay")
+			}
+			t.Logf("DERP data=%d", n)
+		})
+	}
+}
+
 var releaseVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
 
 // Run by `npm run bench` in node/, which builds the add-on for release first.
@@ -172,20 +190,22 @@ func regionLine(t testing.TB, f *fixture) string {
 // startNode runs a script from node/test with input as its entire stdin. The
 // script prints its result on stdout and fixed diagnostics, prefixed "# ", on
 // stderr. Other stderr output could quote a credential and is never logged.
-// TAILCAT_JS_PEER replaces peer.mjs with a copy that imports an installed package.
+// TAILCAT_JS_SCRIPTS replaces that directory with one whose scripts import an
+// installed package.
 func startNode(t testing.TB, ctx context.Context, bin, script, input string) *peer {
 	t.Helper()
 	path, err := exec.LookPath(bin)
 	if err != nil {
 		t.Fatalf("%s is required", bin)
 	}
-	file := filepath.Join("..", "..", "node", "test", script)
-	if installed := os.Getenv("TAILCAT_JS_PEER"); script == "peer.mjs" && installed != "" {
+	scripts := filepath.Join("..", "..", "node", "test")
+	if installed := os.Getenv("TAILCAT_JS_SCRIPTS"); installed != "" {
 		if !filepath.IsAbs(installed) {
-			t.Fatal("TAILCAT_JS_PEER must be an absolute path")
+			t.Fatal("TAILCAT_JS_SCRIPTS must be an absolute path")
 		}
-		file = installed
+		scripts = installed
 	}
+	file := filepath.Join(scripts, script)
 	// Relay connections ignore this variable, but a relay map request would
 	// use it. Catch those requests here instead of on the public network.
 	var public atomic.Int64

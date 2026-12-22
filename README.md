@@ -21,6 +21,10 @@ Use Swift 6 with iOS 16 or macOS 13 or later. In Xcode, add `https://github.com/
 
 The Swift client accepts PSK invitations with a relay map region and opens a loopback listener for one remote TCP port. Other local processes can reach it. **Require mutual TLS to the remote service** and keep the tunnel alive until requests finish. Follow the [Swift examples and troubleshooting guide](https://github.com/rcanoff/tailcat-rust/blob/main/docs/ios.md). For a compatible invitation, use a map region, not the embedded relay destinations in the file-based examples.
 
+### Node.js and Bun
+
+See [`tailcat-napi`](https://github.com/rcanoff/tailcat-rust/tree/main/node#readme), a native package built on this library. Its README covers usage, supported platforms and current availability.
+
 ## Pair two processes
 
 In a [source checkout](https://github.com/rcanoff/tailcat-rust), run `cargo build --locked --examples` on each machine. Start each binary from a **fresh, owner-only directory** outside source control. Use an authenticated channel to transfer files. Never send a complete invitation through logs, shell arguments or issue trackers.
