@@ -34,14 +34,9 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run typecheck
-      - name: Require both runtimes over private loopback relays
-        # Go exits successfully when a filter or build tag matches no tests. Bash adds pipefail.
-        shell: bash
-        run: |
-          npm run interop | tee "$RUNNER_TEMP/interop.log"
-          for name in TestNode{Endpoints,Streams}/{Node,Bun}; do
-            grep -Fq -- "--- PASS: $name (" "$RUNNER_TEMP/interop.log"
-          done
+      # Both fail unless every named case reports its result.
+      - run: npm run interop
+      - run: npm run bench
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked

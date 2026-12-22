@@ -14,10 +14,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tailscale/tailcat"
+	"tailscale.com/tailcfg"
 )
 
 // Run by `npm run interop` in node/, after the package has been built. An absent
@@ -70,7 +75,92 @@ func TestNodeStreams(t *testing.T) {
 	}
 }
 
-func regionLine(t *testing.T, f *fixture) string {
+func TestNodeInterop(t *testing.T) {
+	for _, runtime := range nodeRuntimes {
+		t.Run(runtime.name+"ToGo", func(t *testing.T) { exchangeWithGo(t, runtime.bin, "client") })
+		t.Run("GoTo"+runtime.name, func(t *testing.T) { exchangeWithGo(t, runtime.bin, "server") })
+	}
+}
+
+var releaseVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
+
+// Run by `npm run bench` in node/, which builds the add-on for release first.
+// The numbers describe one small loopback transfer, not real network speed.
+func BenchmarkNodeRelay(b *testing.B) {
+	for _, runtime := range nodeRuntimes {
+		b.Run(runtime.name+"ToGo", func(b *testing.B) {
+			if b.N != 1 {
+				b.Fatal("use -benchtime=1x; repeat with -count")
+			}
+			b.StopTimer()
+			line, relayed := exchangeWithGo(b, runtime.bin, "bench")
+			// Idle CPU time can round to zero, so only a negative value means it is missing.
+			s := struct {
+				Runtime, Version                   string
+				Bytes, RSSBytes                    int64
+				IdleMs, CPUMs, TransferMs, CloseMs float64
+			}{CPUMs: -1}
+			if json.Unmarshal([]byte(line), &s) != nil || s.Runtime != runtime.name || !releaseVersion.MatchString(s.Version) ||
+				s.Bytes != size || s.RSSBytes <= size || s.IdleMs < 900 || s.CPUMs < 0 || s.TransferMs <= 0 || s.CloseMs <= 0 {
+				b.Fatal("missing or incomplete measurement")
+			}
+			b.Logf("%s %s to Go over private loopback DERP", s.Runtime, s.Version)
+			b.ReportMetric(0, "ns/op")
+			b.ReportMetric(s.TransferMs, "transfer-ms")
+			b.ReportMetric(s.IdleMs, "idle-ms")
+			b.ReportMetric(s.CPUMs, "idle-cpu-ms")
+			b.ReportMetric(float64(s.RSSBytes)/1024, "rss-KiB")
+			b.ReportMetric(s.CloseMs, "close-ms")
+			b.ReportMetric(float64(relayed)/1024, "derp-KiB")
+		})
+	}
+}
+
+// exchangeWithGo runs exchange between peer.mjs and a Go peer over a fresh relay.
+// It returns the measurement that the "bench" role prints and the DERP data bytes.
+func exchangeWithGo(t testing.TB, bin, role string) (sample string, relayed int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	relay := localRelay(t)
+	region := regionLine(t, relay)
+	var client, server *peer
+	if role == "server" {
+		server = startNode(t, ctx, bin, "peer.mjs", "server\n"+region)
+		client = startPeer(t, ctx, "", "Go", "client", privateInvitation(t, relay, server))
+	} else {
+		server = startPeer(t, ctx, "", "Go", "server", region)
+		client = startNode(t, ctx, bin, "peer.mjs", role+"\n"+region+privateInvitation(t, relay, server)+"\n")
+	}
+	if role == "bench" {
+		sample = client.line(t)
+	}
+	client.finish(t)
+	server.finish(t)
+	relayed = relay.data.Load()
+	if relayed < 2*size {
+		t.Fatalf("only %d DERP transport bytes", relayed)
+	}
+	t.Logf("verified %d bytes each way, response after EOF; DERP data=%d, withheld disco=%d", size, relayed, relay.disco.Load())
+	return sample, relayed
+}
+
+// privateInvitation reads a server's invitation. A Go client trusts whatever
+// relay it names, so it must have a PSK and name exactly the fixture.
+func privateInvitation(t testing.TB, relay *fixture, server *peer) string {
+	t.Helper()
+	addr := server.line(t)
+	info, err := tailcat.ParseAddr(tailcat.Addr(addr))
+	// Encoding drops some region fields, so compare with a decoded copy of the fixture.
+	trusted := tailcat.ConnInfo{Region: []*tailcfg.DERPRegion{relay.region}}
+	want, wantErr := tailcat.ParseAddr(trusted.Addr())
+	if err != nil || wantErr != nil || info.Hybrid || info.PresharedKey.IsZero() || info.RegionID != 0 || !reflect.DeepEqual(info.Region, want.Region) {
+		t.Fatal("expected a self-contained classic invitation for the local fixture")
+	}
+	return addr
+}
+
+func regionLine(t testing.TB, f *fixture) string {
 	t.Helper()
 	region, err := json.Marshal(f.region)
 	if err != nil {
@@ -82,11 +172,19 @@ func regionLine(t *testing.T, f *fixture) string {
 // startNode runs a script from node/test with input as its entire stdin. The
 // script prints its result on stdout and fixed diagnostics, prefixed "# ", on
 // stderr. Other stderr output could quote a credential and is never logged.
-func startNode(t *testing.T, ctx context.Context, bin, script, input string) *peer {
+// TAILCAT_JS_PEER replaces peer.mjs with a copy that imports an installed package.
+func startNode(t testing.TB, ctx context.Context, bin, script, input string) *peer {
 	t.Helper()
 	path, err := exec.LookPath(bin)
 	if err != nil {
 		t.Fatalf("%s is required", bin)
+	}
+	file := filepath.Join("..", "..", "node", "test", script)
+	if installed := os.Getenv("TAILCAT_JS_PEER"); script == "peer.mjs" && installed != "" {
+		if !filepath.IsAbs(installed) {
+			t.Fatal("TAILCAT_JS_PEER must be an absolute path")
+		}
+		file = installed
 	}
 	// Relay connections ignore this variable, but a relay map request would
 	// use it. Catch those requests here instead of on the public network.
@@ -97,7 +195,7 @@ func startNode(t *testing.T, ctx context.Context, bin, script, input string) *pe
 	}))
 	t.Cleanup(proxy.Close)
 
-	cmd := exec.CommandContext(ctx, path, filepath.Join("..", "..", "node", "test", script))
+	cmd := exec.CommandContext(ctx, path, file)
 	cmd.Env = append(os.Environ(), "HTTPS_PROXY="+proxy.URL, "https_proxy="+proxy.URL, "NO_PROXY=", "no_proxy=")
 	cmd.WaitDelay = 5 * time.Second
 	var stderr bytes.Buffer

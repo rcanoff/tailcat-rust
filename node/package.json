@@ -24,7 +24,8 @@
     "build": "tsc && node scripts/build.mjs",
     "test": "node test/identity.mjs && bun test/identity.mjs",
     "typecheck": "tsc --ignoreConfig --noEmit --strict --module nodenext test/types.ts",
-    "interop": "go -C ../interop/go test -tags node -count=1 -timeout 5m -v -run TestNode ."
+    "interop": "node scripts/interop.mjs",
+    "bench": "npm run build -- --release && node scripts/interop.mjs bench"
   },
   "devDependencies": {
     "@types/node": "22.20.8",
