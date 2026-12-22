@@ -34,10 +34,8 @@ jobs:
       - run: rustup toolchain install 1.91.0 --profile minimal
       - run: just msrv
       - run: just policy
-      - name: Require a single library and no binary
-        run: |
-          cargo +1.91.0 metadata --locked --no-deps --format-version 1 |
-            jq -e '[.packages[].targets[].kind[] | select(. == "lib" or . == "bin")] == ["lib"]'
+      - name: Require only one library, examples and distribution notices
+        run: just package
 
   reference:
     runs-on: ubuntu-latest
@@ -68,15 +66,5 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Require only library sources, examples and distribution notices
-        run: |
-          files="$RUNNER_TEMP/package-files"
-          cargo package --list --locked | tee "$files"
-          for file in Cargo.toml src/lib.rs LICENSE THIRD_PARTY_NOTICES.md DEPENDENCY_LICENSES.txt README.md CHANGELOG.md examples/{client.rs,server.rs,common/mod.rs}; do
-            grep -Fxq "$file" "$files"
-          done
-          if grep -Ev '^(\.cargo_vcs_info\.json|Cargo\.(toml(\.orig)?|lock)|LICENSE|THIRD_PARTY_NOTICES\.md|DEPENDENCY_LICENSES\.txt|README\.md|CHANGELOG\.md|src/.+\.rs|examples/(client\.rs|server\.rs|common/mod\.rs))$' "$files"; then
-            exit 1
-          fi
       - name: Verify the committed crate without uploading it
         run: cargo publish --dry-run --locked
