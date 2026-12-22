@@ -7,7 +7,7 @@ license = "BSD-3-Clause"
 description = "Independent Rust library for Tailcat-compatible TCP streams"
 repository = "https://github.com/rcanoff/tailcat-rust"
 readme = "README.md"
-include = ["src/**", "examples/**", "LICENSE", "THIRD_PARTY_NOTICES.md", "DEPENDENCY_LICENSES.txt", "README.md", "CHANGELOG.md"]
+include = ["/src/**/*.rs", "/examples/**/*.rs", "/LICENSE", "/THIRD_PARTY_NOTICES.md", "/DEPENDENCY_LICENSES.txt", "/README.md", "/CHANGELOG.md"]
 publish = ["crates-io"]
 
 [dependencies]
