@@ -1,4 +1,7 @@
-/** Private add-on contract. Failures carry only a Rust error variant's name, `Aborted` or `InvalidTimeout` as their message. */
+/**
+ * Private add-on contract. Failures carry only a Rust error variant's name, `Aborted`,
+ * `InvalidTimeout`, `Io` or `PermissionDenied` as their message.
+ */
 export class NativeIdentity {
   private constructor();
   static generate(): NativeIdentity;
@@ -15,6 +18,7 @@ export class NativeCancel {
 export class NativeClient {
   private constructor();
   publicKey(): Buffer;
+  dial(port: number, cancel: NativeCancel): Promise<NativeStream>;
   drain(ms: number): Promise<void>;
   networkChanged(): Promise<void>;
   close(): Promise<void>;
@@ -35,6 +39,22 @@ export class NativeServer {
 export class NativeListener {
   private constructor();
   port(): number;
+  accept(cancel: NativeCancel): Promise<NativeStream>;
+  close(): Promise<void>;
+}
+
+/** Allows one pending call in each direction. */
+export class NativeStream {
+  private constructor();
+  peerKey(): Buffer;
+  /** Checks a stream that was just delivered, while no other call is pending. */
+  isOpen(): boolean;
+  /** Resolves to `null` once the peer has finished writing. */
+  read(): Promise<Buffer | null>;
+  /** Copies at most 64 KiB before it returns, then waits until all of it is queued. */
+  write(chunk: Uint8Array): Promise<void>;
+  end(): Promise<void>;
+  /** Ends pending calls, then releases the connection. */
   close(): Promise<void>;
 }
 

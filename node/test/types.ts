@@ -1,6 +1,7 @@
 // Compiled, never run: checks the published declarations as a strict consumer.
-import { Client, Identity, Listener, Server, validateInvitation } from 'tailcat-js';
-import type { ClientOptions, ServerOptions } from 'tailcat-js';
+import type { Duplex } from 'node:stream';
+import { Client, Identity, Listener, Server, TailcatStream, validateInvitation } from 'tailcat-napi';
+import type { ClientOptions, ServerOptions } from 'tailcat-napi';
 
 const identity: Identity = Identity.fromSecret(new Uint8Array(32));
 const publicKey: Buffer = identity.publicKey;
@@ -89,4 +90,46 @@ export async function endpoints(signal: AbortSignal): Promise<void> {
   await server.drain();
   // @ts-expect-error Only a server has an invitation.
   client.address();
+}
+
+export async function streams(client: Client, listener: Listener, signal: AbortSignal): Promise<void> {
+  const dialed: TailcatStream = await client.dial(80, { signal });
+  const accepted: TailcatStream = await listener.accept({ signal });
+  await client.dial(80);
+  await listener.accept();
+
+  // Usable wherever Node expects a duplex stream.
+  const legacy: NodeJS.ReadWriteStream = accepted;
+  const duplex: Duplex = accepted.pipe(dialed);
+  const peerKey: Buffer = accepted.peerKey;
+  const writable: boolean = dialed.write(new Uint8Array(1), (error) => error?.message);
+  dialed.end('text');
+  for await (const chunk of duplex) peerKey.equals(chunk);
+  accepted.destroy();
+
+  // @ts-expect-error Streams come only from dial and accept.
+  new TailcatStream();
+  // @ts-expect-error The peer key is read-only.
+  accepted.peerKey = peerKey;
+  // @ts-expect-error Any other duplex stream has no authenticated peer.
+  const unauthenticated: TailcatStream = duplex;
+
+  // @ts-expect-error A dial needs a port.
+  await client.dial();
+  // @ts-expect-error A port is a number.
+  await client.dial('80');
+  // @ts-expect-error The signal is a named option.
+  await client.dial(80, signal);
+  // @ts-expect-error Null is not an absent signal.
+  await client.dial(80, { signal: null });
+  // @ts-expect-error A misspelled option must not be ignored.
+  await client.dial(80, { sginal: signal });
+  // @ts-expect-error The signal is a named option.
+  await listener.accept(signal);
+  // @ts-expect-error A controller is not its signal.
+  await listener.accept({ signal: new AbortController() });
+  // @ts-expect-error Endpoint options do not apply to a stream.
+  await listener.accept({ udp: 'disabled' });
+  // @ts-expect-error Only a listener accepts.
+  await client.accept();
 }

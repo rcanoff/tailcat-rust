@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { inspect } from 'node:util';
-import { Client, Identity, Server, validateInvitation } from 'tailcat-js';
+import { Client, Identity, Server, validateInvitation } from 'tailcat-napi';
 
 const marker = 'private-marker-that-no-error-may-repeat';
 const secrets = [marker];
@@ -41,6 +41,20 @@ async function rejects(name, code, operation) {
 async function aborts(name, operation) {
   const error = await rejects(name, 'ABORT_ERR', operation);
   assert(error.name === 'AbortError', `${name}: expected an AbortError`);
+}
+
+/**
+ * A signal that aborts at the last moment: the call has succeeded and stopped
+ * listening, but its caller does not have the result yet.
+ */
+function lateAbort() {
+  const controller = new AbortController();
+  const { signal } = controller;
+  signal.removeEventListener = (...args) => {
+    AbortSignal.prototype.removeEventListener.apply(signal, args);
+    queueMicrotask(() => controller.abort(new Error(marker)));
+  };
+  return signal;
 }
 
 function identity() {
@@ -243,6 +257,10 @@ async function checkEndpoints(region) {
   // The same identity connects once it is allowed, so admission caused the denial.
   await server.allow(stranger.publicKey);
   await (await connect(stranger)).close();
+
+  note('cancellation: an abort wins until the result is delivered');
+  await aborts('late abort of a start', () => Server.start({ region: text, udp: 'disabled', signal: lateAbort() }));
+  await aborts('late abort of a connect', () => connect(stranger, { signal: lateAbort() }));
 
   note('admission: overlapping changes keep their order');
   await Promise.all([server.allow(stranger.publicKey), server.revoke(stranger.publicKey)]);

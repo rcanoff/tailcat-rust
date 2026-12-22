@@ -1,8 +1,9 @@
-//! Private native half of `tailcat-js`. The TypeScript adapter validates arguments
+//! Private native half of `tailcat-napi`. The TypeScript adapter validates arguments
 //! and maps each error, named after its [`tailcat_rust::Error`] variant, to a public code.
 #![deny(unsafe_code)]
 
 pub mod endpoint;
+pub mod stream;
 
 use napi::{Env, bindgen_prelude::BufferSlice};
 use napi_derive::napi;

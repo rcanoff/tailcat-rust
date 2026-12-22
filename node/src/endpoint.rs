@@ -1,29 +1,35 @@
 //! Endpoint lifecycle. Every call copies its arguments before it returns, then runs on Tokio.
-use crate::{NativeIdentity, native_error};
+use crate::{NativeIdentity, native_error, stream::NativeStream};
 use napi::{
     Env, JsString,
     bindgen_prelude::{BufferSlice, PromiseRaw, ToNapiValue},
 };
 use napi_derive::napi;
-use std::{future::ready, ops::RangeInclusive, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::{Ready, ready},
+    ops::RangeInclusive,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 use tailcat_rust::{
     Address, Admission, Client, ClientConfig, Error, Listener, Node, PeerKey, Region, Server,
     ServerConfig, UdpMode,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-type Operation<'a, R> = Pin<Box<dyn Future<Output = Result<R, Error>> + Send + 'a>>;
+pub(crate) type Operation<'a, R> = Pin<Box<dyn Future<Output = Result<R, Error>> + Send + 'a>>;
 
 /// A core handle that concurrent calls borrow and `close` consumes.
-struct Shared<T> {
+pub(crate) struct Shared<T> {
     closing: CancellationToken,
     inner: RwLock<Option<T>>,
 }
 
 impl<T: Send + Sync + 'static> Shared<T> {
-    fn new(inner: T) -> Arc<Self> {
+    pub(crate) fn new(inner: T) -> Arc<Self> {
         Arc::new(Self {
             closing: CancellationToken::new(),
             inner: RwLock::new(Some(inner)),
@@ -31,7 +37,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
     }
 
     /// Runs an operation until it finishes or the handle starts to close.
-    async fn run<A, R>(
+    pub(crate) async fn run<A, R>(
         &self,
         argument: A,
         operation: impl for<'a> FnOnce(&'a T, A) -> Operation<'a, R>,
@@ -46,7 +52,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
 
     /// Reads the handle without waiting. Only `close` takes the write lock, so a held lock
     /// means that the handle is closing.
-    fn read<R>(&self, read: impl FnOnce(&T) -> R) -> Result<R, Error> {
+    pub(crate) fn read<R>(&self, read: impl FnOnce(&T) -> R) -> Result<R, Error> {
         if self.closing.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -56,7 +62,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
 
     /// Ends pending calls and refuses new ones before it returns. The future then takes
     /// ownership, so later callers wait for the first shutdown to finish.
-    fn close<F: Future<Output = Result<(), Error>> + Send>(
+    pub(crate) fn close<F: Future<Output = Result<(), Error>> + Send>(
         self: Arc<Self>,
         shutdown: impl FnOnce(T) -> F + Send,
     ) -> impl Future<Output = Result<(), Error>> + Send {
@@ -83,7 +89,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
     }
 }
 
-/// Cancels the startup call it was passed to.
+/// Cancels the startup, dial or accept call it was passed to.
 #[napi]
 #[derive(Default)]
 pub struct NativeCancel(CancellationToken);
@@ -101,7 +107,7 @@ impl NativeCancel {
     }
 }
 
-/// Runs a startup future unless it was cancelled first.
+/// Runs a future that opens a handle unless it was cancelled first.
 fn start<'env, T: Send + 'static, N: ToNapiValue + 'static>(
     env: &'env Env,
     cancel: &NativeCancel,
@@ -117,12 +123,12 @@ fn start<'env, T: Send + 'static, N: ToNapiValue + 'static>(
             result.ok_or_else(aborted)?.map_err(native_error)
         },
         // This runs on the JavaScript thread, so an earlier cancel() always wins, and the
-        // endpoint that finished starting is dropped.
-        move |_, endpoint| {
+        // handle that finished opening is dropped.
+        move |_, handle| {
             if delivery.is_cancelled() {
                 Err(aborted())
             } else {
-                Ok(wrap(endpoint))
+                Ok(wrap(handle))
             }
         },
     )
@@ -224,12 +230,13 @@ impl NativeServer {
         env: &'env Env,
         number: f64,
     ) -> napi::Result<PromiseRaw<'env, NativeListener>> {
-        self.server.call(env, port(number), |server, port| {
+        let port = port(number).map_err(native_error);
+        self.server.call(env, port, |server, port| {
             Box::pin(async move {
                 let listener = server.listen(port).await?;
                 Ok(NativeListener {
                     port: listener.port(),
-                    listener: Shared::new(listener),
+                    listener: Shared::new(Mutex::new(listener)),
                 })
             })
         })
@@ -269,6 +276,21 @@ impl NativeClient {
     }
 
     #[napi]
+    pub fn dial<'env>(
+        &self,
+        env: &'env Env,
+        number: f64,
+        cancel: &NativeCancel,
+    ) -> napi::Result<PromiseRaw<'env, NativeStream>> {
+        let (client, port) = (self.client.clone(), port(number));
+        let dial = async move {
+            let dial = client.run(port?, |client, port| Box::pin(client.dial(port)));
+            dial.await
+        };
+        start(env, cancel, dial, NativeStream::new)
+    }
+
+    #[napi]
     pub fn drain<'env>(&self, env: &'env Env, ms: f64) -> napi::Result<PromiseRaw<'env, ()>> {
         self.client.call(env, timeout(ms), |client, limit| {
             Box::pin(client.drain_tcp(limit))
@@ -290,7 +312,7 @@ impl NativeClient {
 /// A claimed port. Dropping it without `close` also releases the port.
 #[napi]
 pub struct NativeListener {
-    listener: Arc<Shared<Listener>>,
+    listener: Arc<Shared<Mutex<Listener>>>,
     port: u16,
 }
 
@@ -301,18 +323,40 @@ impl NativeListener {
         self.port
     }
 
+    /// Waits for the next stream. A second call is refused while one is pending.
+    #[napi]
+    pub fn accept<'env>(
+        &self,
+        env: &'env Env,
+        cancel: &NativeCancel,
+    ) -> napi::Result<PromiseRaw<'env, NativeStream>> {
+        let listener = self.listener.clone();
+        let accept = async move {
+            let accept = listener.run((), |listener, ()| {
+                Box::pin(async move {
+                    let mut listener = listener.try_lock().map_err(|_| Error::Capacity)?;
+                    listener.accept().await
+                })
+            });
+            accept.await
+        };
+        start(env, cancel, accept, NativeStream::new)
+    }
+
     /// Streams that were already accepted stay open.
     #[napi]
     pub fn close<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, ()>> {
-        let release = |listener| {
-            drop(listener);
-            ready(Ok(()))
-        };
         settle(env, self.listener.clone().close(release))
     }
 }
 
-fn settle<'env>(
+/// The shutdown step of a handle that only needs to be dropped.
+pub(crate) fn release<T>(handle: T) -> Ready<Result<(), Error>> {
+    drop(handle);
+    ready(Ok(()))
+}
+
+pub(crate) fn settle<'env>(
     env: &'env Env,
     shutdown: impl Future<Output = Result<(), Error>> + Send + 'static,
 ) -> napi::Result<PromiseRaw<'env, ()>> {
@@ -385,10 +429,10 @@ fn timeout(ms: f64) -> napi::Result<Duration> {
         .ok_or_else(|| napi::Error::from_reason("InvalidTimeout"))
 }
 
-fn port(number: f64) -> napi::Result<u16> {
+fn port(number: f64) -> Result<u16, Error> {
     integer(number, 0.0..=f64::from(u16::MAX))
         .map(|port| port as u16)
-        .ok_or_else(|| native_error(Error::InvalidPort))
+        .ok_or(Error::InvalidPort)
 }
 
 #[cfg(test)]
@@ -477,9 +521,9 @@ mod tests {
         let longest = Duration::from_millis(2_147_483_647);
         assert_eq!(timeout(2_147_483_647.0).unwrap(), longest);
         for number in [-1.0, 0.5, 65536.0, f64::NAN] {
-            assert_eq!(port(number).unwrap_err().reason, "InvalidPort", "{number}");
+            assert_eq!(port(number), Err(Error::InvalidPort), "{number}");
         }
-        assert_eq!([0.0, 65535.0].map(|n| port(n).unwrap()), [0, 65535]);
+        assert_eq!([0.0, 65535.0].map(port), [Ok(0), Ok(65535)]);
     }
 
     fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {

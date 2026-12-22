@@ -1,7 +1,15 @@
 /// <reference types="node" preserve="true" />
 import { addAbortListener } from 'node:events';
+import { Duplex } from 'node:stream';
 import { types } from 'node:util';
-import type { NativeCancel, NativeClient, NativeIdentity, NativeListener, NativeServer } from './native';
+import type {
+  NativeCancel,
+  NativeClient,
+  NativeIdentity,
+  NativeListener,
+  NativeServer,
+  NativeStream,
+} from './native';
 
 const native = require('./tailcat_node.node') as typeof import('./native');
 
@@ -14,22 +22,26 @@ function accessor(prototype: object, name: string): (this: unknown) => unknown {
 }
 const typedArray: object = Object.getPrototypeOf(Uint8Array.prototype);
 const backingBuffer = accessor(typedArray, 'buffer');
+const realOffset = accessor(typedArray, 'byteOffset');
 const realLength = accessor(typedArray, 'length');
 const abortedState = accessor(AbortSignal.prototype, 'aborted');
 
 /** "tc" plus the unpadded base64 of the 64 KiB that Rust accepts. */
 const maxInvitationLength = 2 + Math.ceil((65536 * 4) / 3);
 const keyLength = 32;
+/** The most bytes in one native write, and the point where each stream queue applies backpressure. */
+const maxTransfer = 64 * 1024;
 const maxPendingChanges = 32;
 const maxTimeoutMs = 2 ** 31 - 1;
 
 const clientOptionNames: readonly PropertyKey[] = ['identity', 'region', 'udp', 'signal'];
 const serverOptionNames: readonly PropertyKey[] = [...clientOptionNames, 'admission'];
+const streamOptionNames: readonly PropertyKey[] = ['signal'];
 
 /** Failures raised below, plus the Rust error variants reachable from the native calls. */
 const failures = new Map<string, readonly [code: string, message: string]>([
   ['Aborted', ['ABORT_ERR', 'The operation was aborted']],
-  ['InvalidOptions', ['ERR_TAILCAT_INVALID_OPTIONS', 'Invalid endpoint options']],
+  ['InvalidOptions', ['ERR_TAILCAT_INVALID_OPTIONS', 'Invalid options']],
   ['InvalidTimeout', ['ERR_TAILCAT_INVALID_TIMEOUT', 'Invalid timeout']],
   ['InvalidKey', ['ERR_TAILCAT_INVALID_KEY', 'Invalid key material']],
   ['InvalidAddress', ['ERR_TAILCAT_INVALID_ADDRESS', 'Invalid Tailcat invitation']],
@@ -46,6 +58,9 @@ const failures = new Map<string, readonly [code: string, message: string]>([
   ['PortInUse', ['ERR_TAILCAT_PORT_IN_USE', 'Port already in use']],
   ['Capacity', ['ERR_TAILCAT_CAPACITY', 'Endpoint capacity reached']],
   ['TimedOut', ['ERR_TAILCAT_TIMED_OUT', 'Operation timed out']],
+  ['ConnectionRefused', ['ERR_TAILCAT_CONNECTION_REFUSED', 'Connection refused']],
+  ['PermissionDenied', ['ERR_TAILCAT_PERMISSION_DENIED', 'Peer access was revoked']],
+  ['Io', ['ERR_TAILCAT_IO', 'Stream connection failed']],
   ['Closed', ['ERR_TAILCAT_CLOSED', 'Handle is closed']],
 ]);
 
@@ -88,6 +103,10 @@ function requireKey(bytes: Uint8Array): void {
   }
 }
 
+function requirePort(port: number, lowest: 0 | 1): void {
+  if (!Number.isInteger(port) || port < lowest || port > 65535) throw failure('InvalidPort');
+}
+
 function requireInvitation(text: string): void {
   if (typeof text !== 'string' || text.length > maxInvitationLength) throw failure('InvalidAddress');
 }
@@ -102,10 +121,16 @@ function isAbortSignal(value: unknown): value is AbortSignal {
   }
 }
 
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal !== undefined && abortedState.call(signal) === true;
+}
+
 /** Returns the handle that only a genuine identity holds. */
 let identityHandle: (value: unknown) => NativeIdentity;
 /** Gives `Server` access to the private constructor of `Listener`. */
-let createListener: (listener: NativeListener) => Listener;
+let createListener: (listener: NativeListener, streams: OpenStreams) => Listener;
+/** Gives `OpenStreams` access to the private constructor of `TailcatStream`. */
+let createStream: (stream: NativeStream, streams: OpenStreams) => TailcatStream;
 
 /** A node identity. The secret stays in native memory until it is exported. */
 export class Identity {
@@ -209,21 +234,23 @@ function readOptions(options: unknown, names: readonly PropertyKey[]) {
   };
 }
 
-/** Starts an endpoint. One that finishes after an abort is closed instead of delivered. */
-async function launch<T extends NativeClient | NativeServer>(
-  signal: AbortSignal | undefined,
-  start: (cancel: NativeCancel) => Promise<T>,
-): Promise<T> {
-  if (signal && abortedState.call(signal)) throw failure('Aborted');
+/** Releases a native result that will not be delivered. Nobody waits for it, so a failed close is ignored. */
+async function dispose(result: NativeClient | NativeServer | NativeStream): Promise<void> {
+  await result.close().catch(() => {});
+}
+
+/**
+ * Runs a native call that `signal` can cancel. The signal is no longer observed
+ * when this settles, so the caller checks it again and then delivers the result
+ * without waiting in between.
+ */
+async function launch<T>(signal: AbortSignal | undefined, start: (cancel: NativeCancel) => Promise<T>): Promise<T> {
+  if (isAborted(signal)) throw failure('Aborted');
   const cancel = new native.NativeCancel();
   if (!signal) return settle(() => start(cancel));
   const listener = addAbortListener(signal, () => cancel.cancel());
   try {
-    const endpoint = await settle(() => start(cancel));
-    if (!abortedState.call(signal)) return endpoint;
-    // The caller asked for an abort, so a failed close must not replace that result.
-    await endpoint.close().catch(() => {});
-    throw failure('Aborted');
+    return await settle(() => start(cancel));
   } finally {
     listener[Symbol.dispose]();
   }
@@ -237,26 +264,44 @@ async function drain(endpoint: NativeClient | NativeServer, timeoutMs: number): 
 /** A client registered with one server. Registration does not prove that a service is listening. */
 export class Client {
   readonly #native: NativeClient;
+  readonly #streams: OpenStreams;
   #closed: Promise<void> | undefined;
 
   private constructor(caller: symbol, client: NativeClient) {
     if (caller !== internal) throw failure('InvalidOptions');
     this.#native = client;
+    this.#streams = new OpenStreams(client);
   }
 
   /** Connects to the server that issued the invitation. Embedded relays need a matching `region`. */
   static async connect(invitation: string, options?: ClientOptions): Promise<Client> {
     requireInvitation(invitation);
     const { identity, region, disableUdp, signal } = readOptions(options, clientOptionNames);
-    return new Client(
-      internal,
-      await launch(signal, (cancel) => native.connectClient(invitation, identity, region, disableUdp, cancel)),
+    const client = await launch(signal, (cancel) =>
+      native.connectClient(invitation, identity, region, disableUdp, cancel),
     );
+    if (!isAborted(signal)) return new Client(internal, client);
+    await dispose(client);
+    throw failure('Aborted');
   }
 
   /** A new copy of the public key that the server must allow. */
   get publicKey(): Buffer {
     return call(() => this.#native.publicKey());
+  }
+
+  /**
+   * Opens a stream to a server port from 1 to 65535. `signal` cancels only the
+   * dial, not the stream.
+   */
+  async dial(port: number, options?: { signal?: AbortSignal }): Promise<TailcatStream> {
+    requirePort(port, 1);
+    const { signal } = readOptions(options, streamOptionNames);
+    const dialed = await launch(signal, (cancel) => this.#native.dial(port, cancel));
+    const refusal = this.#streams.refusal(dialed, signal);
+    if (!refusal) return this.#streams.add(dialed);
+    await dispose(dialed);
+    throw failure(refusal);
   }
 
   /** Waits up to `timeoutMs` for local writes to be sent. It does not confirm remote delivery. */
@@ -269,15 +314,23 @@ export class Client {
     return settle(() => this.#native.networkChanged());
   }
 
-  /** Cancels pending operations and releases the endpoint. Every call returns the same promise. */
+  /**
+   * Cancels pending operations, destroys unfinished streams and releases the
+   * endpoint. Those streams emit `close` without `error`, but their pending
+   * writes fail. Every call returns the same promise.
+   */
   close(): Promise<void> {
-    return (this.#closed ??= settle(() => this.#native.close()));
+    return (this.#closed ??= settle(() => {
+      this.#streams.close();
+      return this.#native.close();
+    }));
   }
 }
 
 /** A server that admits only allowed keys, unless it was started with `admission: 'any'`. */
 export class Server {
   readonly #native: NativeServer;
+  readonly #streams: OpenStreams;
   #closed: Promise<void> | undefined;
   #lastChange: Promise<void> = Promise.resolve();
   #pendingChanges = 0;
@@ -285,14 +338,15 @@ export class Server {
   private constructor(caller: symbol, server: NativeServer) {
     if (caller !== internal) throw failure('InvalidOptions');
     this.#native = server;
+    this.#streams = new OpenStreams(server);
   }
 
   static async start(options?: ServerOptions): Promise<Server> {
     const { identity, region, disableUdp, any, signal } = readOptions(options, serverOptionNames);
-    return new Server(
-      internal,
-      await launch(signal, (cancel) => native.startServer(identity, region, disableUdp, any, cancel)),
-    );
+    const server = await launch(signal, (cancel) => native.startServer(identity, region, disableUdp, any, cancel));
+    if (!isAborted(signal)) return new Server(internal, server);
+    await dispose(server);
+    throw failure('Aborted');
   }
 
   /** A new copy of the public key that clients can compare with the invitation. */
@@ -314,8 +368,9 @@ export class Server {
   }
 
   /**
-   * Denies a peer and closes its streams, in call order with `allow`. Await it:
-   * the change can fail, such as when 32 are already pending.
+   * Denies a peer, in call order with `allow`. Its unfinished streams fail with
+   * `ERR_TAILCAT_PERMISSION_DENIED`, and their unread data is discarded. Await
+   * it: the change can fail, such as when 32 are already pending.
    */
   revoke(key: Uint8Array): Promise<void> {
     return this.#changeAdmission('revoke', key);
@@ -330,6 +385,10 @@ export class Server {
     this.#pendingChanges++;
     const result = this.#lastChange
       .then(() => settle(() => this.#native[change](copy)))
+      .then(() => {
+        // Before the next change, so that streams admitted by a later `allow` are not affected.
+        if (change === 'revoke') this.#streams.revoke(copy);
+      })
       .finally(() => this.#pendingChanges--);
     // A failed change is reported to its caller and must not block the next one.
     this.#lastChange = result.catch(() => {});
@@ -338,8 +397,8 @@ export class Server {
 
   /** Claims a port from 1 to 65535, or a free one for 0. */
   async listen(port: number): Promise<Listener> {
-    if (!Number.isInteger(port) || port < 0 || port > 65535) throw failure('InvalidPort');
-    return createListener(await settle(() => this.#native.listen(port)));
+    requirePort(port, 0);
+    return createListener(await settle(() => this.#native.listen(port)), this.#streams);
   }
 
   /** Waits up to `timeoutMs` for local writes to be sent. It does not confirm remote delivery. */
@@ -352,24 +411,35 @@ export class Server {
     return settle(() => this.#native.networkChanged());
   }
 
-  /** Cancels pending operations and releases the endpoint. Every call returns the same promise. */
+  /**
+   * Cancels pending operations, destroys unfinished streams and releases the
+   * endpoint. Those streams emit `close` without `error`, but their pending
+   * writes fail. Every call returns the same promise.
+   */
   close(): Promise<void> {
-    return (this.#closed ??= settle(() => this.#native.close()));
+    return (this.#closed ??= settle(() => {
+      this.#streams.close();
+      return this.#native.close();
+    }));
   }
 }
 
 /** A claimed port on a server. */
 export class Listener {
   readonly #native: NativeListener;
+  /** The server's streams, which also keep the server running. */
+  readonly #streams: OpenStreams;
   #closed: Promise<void> | undefined;
+  #accepting = false;
 
   static {
-    createListener = (listener) => new Listener(internal, listener);
+    createListener = (listener, streams) => new Listener(internal, listener, streams);
   }
 
-  private constructor(caller: symbol, listener: NativeListener) {
+  private constructor(caller: symbol, listener: NativeListener, streams: OpenStreams) {
     if (caller !== internal) throw failure('InvalidOptions');
     this.#native = listener;
+    this.#streams = streams;
   }
 
   /** The claimed port, including one chosen automatically. */
@@ -377,8 +447,172 @@ export class Listener {
     return call(() => this.#native.port());
   }
 
-  /** Releases the port. Every call returns the same promise. */
+  /**
+   * Waits for the next stream from an admitted peer. Only one call can be
+   * pending. `signal` cancels only the wait, not the stream.
+   */
+  async accept(options?: { signal?: AbortSignal }): Promise<TailcatStream> {
+    const { signal } = readOptions(options, streamOptionNames);
+    if (this.#accepting) throw failure('Capacity');
+    this.#accepting = true;
+    try {
+      for (;;) {
+        const accepted = await launch(signal, (cancel) => this.#native.accept(cancel));
+        const refusal = this.#closed ? 'Closed' : this.#streams.refusal(accepted, signal);
+        if (!refusal) return this.#streams.add(accepted);
+        await dispose(accepted);
+        // A peer that was revoked or disconnected does not end the wait for the next one.
+        if (refusal !== 'Io') throw failure(refusal);
+      }
+    } finally {
+      this.#accepting = false;
+    }
+  }
+
+  /** Releases the port. Accepted streams stay open. Every call returns the same promise. */
   close(): Promise<void> {
     return (this.#closed ??= settle(() => this.#native.close()));
+  }
+}
+
+/**
+ * The open streams of one endpoint. Every listener and stream holds this object,
+ * and through it the endpoint, which would stop if it were garbage collected.
+ */
+class OpenStreams {
+  readonly endpoint: NativeClient | NativeServer;
+  /** Peer keys by stream. Weak, so that an abandoned stream is collected, which closes its connection. */
+  readonly #peers = new Map<WeakRef<TailcatStream>, Buffer>();
+  #closed = false;
+
+  constructor(endpoint: NativeClient | NativeServer) {
+    this.endpoint = endpoint;
+  }
+
+  /** Why a stream must not reach its caller, if it was aborted, closed, revoked or reset on its way here. */
+  refusal(stream: NativeStream, signal: AbortSignal | undefined): 'Aborted' | 'Closed' | 'Io' | undefined {
+    if (isAborted(signal)) return 'Aborted';
+    if (this.#closed) return 'Closed';
+    return stream.isOpen() ? undefined : 'Io';
+  }
+
+  /** Wraps a stream for its caller. Synchronous, so that nothing can end the stream before it is returned. */
+  add(stream: NativeStream): TailcatStream {
+    // Every entry that stays holds one of the endpoint's limited stream slots, which bounds the map.
+    for (const ref of this.#peers.keys()) {
+      if (ref.deref()?.destroyed ?? true) this.#peers.delete(ref);
+    }
+    const added = createStream(stream, this);
+    this.#peers.set(new WeakRef(added), stream.peerKey());
+    return added;
+  }
+
+  /** Fails the unfinished streams of a revoked peer and discards their unread data. */
+  revoke(peerKey: Buffer): void {
+    for (const [ref, key] of this.#peers) {
+      const stream = ref.deref();
+      if (!stream || !peerKey.equals(key)) continue;
+      // An `end` handler can revoke the peer before Node destroys the finished stream.
+      const finished = stream.readableEnded && stream.writableFinished;
+      stream.destroy(finished ? undefined : failure('PermissionDenied'));
+    }
+  }
+
+  /** Destroys every stream. An `error` event would report the application's own request as a failure. */
+  close(): void {
+    this.#closed = true;
+    for (const ref of this.#peers.keys()) ref.deref()?.destroy();
+  }
+}
+
+/**
+ * A connection to an authenticated peer. `end()` finishes only the sending side,
+ * so a reply can still arrive. The connection is released once both sides have
+ * finished, or by `destroy()`, which discards unread data. Handle `error` as for
+ * any network stream: a lost connection or a revoked peer is reported there.
+ */
+export class TailcatStream extends Duplex {
+  readonly #native: NativeStream;
+  /** Unset once destroyed. */
+  #streams: OpenStreams | undefined;
+
+  static {
+    createStream = (stream, streams) => new TailcatStream(internal, stream, streams);
+  }
+
+  private constructor(caller: symbol, stream: NativeStream, streams: OpenStreams) {
+    if (caller !== internal) throw failure('InvalidOptions');
+    super({ allowHalfOpen: true, highWaterMark: maxTransfer });
+    this.#native = stream;
+    this.#streams = streams;
+  }
+
+  /** A new copy of the peer's authenticated public key. */
+  get peerKey(): Buffer {
+    return call(() => this.#native.peerKey());
+  }
+
+  /**
+   * Returns `null` once destroyed. Node would still return, and emit, the data
+   * that it has queued. The type is Node's own: a narrower one would not fit
+   * `NodeJS.ReadableStream`.
+   */
+  override read(size?: number): any {
+    return this.#streams ? super.read(size) : null;
+  }
+
+  /** Node calls this only when it wants data, and not again until the last call has pushed some. */
+  override _read(): void {
+    settle(() => this.#native.read()).then(
+      (chunk) => {
+        if (this.#streams) this.push(chunk);
+      },
+      (error) => this.destroy(error),
+    );
+  }
+
+  override _write(chunk: Uint8Array, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+    this.#finish(this.#send(chunk), callback);
+  }
+
+  async #send(chunk: Uint8Array): Promise<void> {
+    const buffer = backingBuffer.call(chunk) as ArrayBufferLike;
+    const offset = realOffset.call(chunk) as number;
+    const length = realLength.call(chunk) as number;
+    const shared = types.isSharedArrayBuffer(buffer);
+    let sent = 0;
+    // Runs at least once: memory detached while it was queued has no length, but fails here.
+    do {
+      // Fixed before the wait: the caller can detach or resize its memory once native code has copied it.
+      const size = Math.min(maxTransfer, length - sent);
+      const part = new Uint8Array(buffer, offset + sent, size);
+      // Another thread could change shared memory while native code copies it.
+      await settle(() => this.#native.write(shared ? new Uint8Array(part) : part));
+      sent += size;
+    } while (sent < length);
+  }
+
+  override _final(callback: (error?: Error | null) => void): void {
+    this.#finish(settle(() => this.#native.end()), callback);
+  }
+
+  /** Reports a pending write or end. Once destroyed it always fails, since native code may drop what it accepted. */
+  #finish(operation: Promise<void>, callback: (error?: Error | null) => void): void {
+    operation.then(
+      () => callback(this.#streams ? null : (this.errored ?? failure('Closed'))),
+      (error) => callback(this.errored ?? error),
+    );
+  }
+
+  override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    this.#streams = undefined;
+    // Only `read` empties Node's queue, and it emits `data` until the stream has emitted `close`.
+    this.once('close', () => {
+      while (super.read() !== null);
+    });
+    settle(() => this.#native.close()).then(
+      () => callback(error),
+      (failed) => callback(error ?? failed),
+    );
   }
 }
