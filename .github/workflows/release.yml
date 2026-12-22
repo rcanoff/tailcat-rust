@@ -57,3 +57,83 @@ jobs:
       - run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  npm-verify:
+    needs: verify
+    # Off until the owner approves npm releases and sets this variable to the package name.
+    if: vars.TAILCAT_NPM_PACKAGE != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    defaults:
+      run:
+        working-directory: node
+    env:
+      TAILCAT_NPM_PACKAGE: ${{ vars.TAILCAT_NPM_PACKAGE }}
+    outputs:
+      run: ${{ steps.build.outputs.run }}
+      artifacts: ${{ steps.build.outputs.artifacts }}
+      digest: ${{ steps.packages.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - name: Find the packages that main CI built and tested for the release commit
+        id: build
+        run: node scripts/release.mjs find
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.build.outputs.artifacts }}
+          run-id: ${{ steps.build.outputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/npm
+          digest-mismatch: error
+      - id: packages
+        run: node scripts/release.mjs verify "$RUNNER_TEMP/npm"
+
+  npm-publish:
+    needs: npm-verify
+    runs-on: ubuntu-latest
+    environment: npm
+    # Two releases must not check and move the npm tags at the same time.
+    concurrency:
+      group: npm-publish
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: node
+    env:
+      TAILCAT_NPM_PACKAGE: ${{ vars.TAILCAT_NPM_PACKAGE }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # This release includes npm 11.21.3. Trusted publishing needs 11.5.1.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.npm-verify.outputs.artifacts }}
+          run-id: ${{ needs.npm-verify.outputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/npm
+          digest-mismatch: error
+      # Skips identical versions, so a failed job can run again. Never replaces a version.
+      - run: node scripts/release.mjs publish "$RUNNER_TEMP/npm" "$DIGEST"
+        env:
+          DIGEST: ${{ needs.npm-verify.outputs.digest }}

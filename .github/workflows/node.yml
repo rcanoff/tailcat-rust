@@ -1,9 +1,8 @@
 name: Node
 
+# ci.yml calls this once per run, so each run has exactly one set of packages.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -156,3 +155,4 @@ jobs:
           digest-mismatch: error
       - run: node scripts/verify.mjs "$RUNNER_TEMP/npm"
       - run: node test/artifacts.mjs "$RUNNER_TEMP/npm"
+      - run: node test/release.mjs "$RUNNER_TEMP/npm"
