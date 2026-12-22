@@ -22,4 +22,7 @@ zeroize = "1"
 [build-dependencies]
 napi-build = "2.8"
 
+[profile.release]
+strip = true
+
 [workspace]

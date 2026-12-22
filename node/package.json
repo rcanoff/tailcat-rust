@@ -2,7 +2,7 @@
   "name": "tailcat-napi",
   "version": "0.0.0",
   "private": true,
-  "description": "Independent Node.js and Bun library for Tailcat-compatible TCP streams",
+  "description": "Encrypted, authenticated TCP streams for Node.js and Bun, powered by Rust and compatible with Go Tailcat",
   "license": "BSD-3-Clause",
   "repository": {
     "type": "git",
@@ -25,7 +25,10 @@
     "test": "node test/identity.mjs && bun test/identity.mjs",
     "typecheck": "tsc --ignoreConfig --noEmit --strict --module nodenext test/types.ts",
     "interop": "node scripts/interop.mjs",
-    "bench": "npm run build -- --release && node scripts/interop.mjs bench"
+    "bench": "npm run build -- --release && node scripts/interop.mjs bench",
+    "pack:ci": "node scripts/pack.mjs",
+    "test:install": "node test/install.mjs",
+    "licenses": "bash scripts/licenses.sh"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

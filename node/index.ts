@@ -1,7 +1,9 @@
 /// <reference types="node" preserve="true" />
 import { addAbortListener } from 'node:events';
+import { dirname, join } from 'node:path';
 import { Duplex } from 'node:stream';
 import { types } from 'node:util';
+import type * as Native from './native';
 import type {
   NativeCancel,
   NativeClient,
@@ -11,7 +13,54 @@ import type {
   NativeStream,
 } from './native';
 
-const native = require('./tailcat_node.node') as typeof import('./native');
+/** The packages with a prebuilt add-on, by operating system and CPU. */
+const targets: Record<string, string> = {
+  'darwin-arm64': 'darwin-arm64',
+  'darwin-x64': 'darwin-x64',
+  'linux-arm64': 'linux-arm64-gnu',
+  'linux-x64': 'linux-x64-gnu',
+  'win32-x64': 'win32-x64-msvc',
+};
+
+function usesGlibc(): boolean {
+  const report = process.report as typeof process.report & { excludeNetwork?: boolean | undefined };
+  const { excludeNetwork } = report;
+  // Otherwise Node looks up the host name of every open connection.
+  report.excludeNetwork = true;
+  try {
+    const { header } = report.getReport() as { header: { glibcVersionRuntime?: string } };
+    return header.glibcVersionRuntime !== undefined;
+  } finally {
+    report.excludeNetwork = excludeNetwork;
+  }
+}
+
+/** Loads the add-on from this platform's package, which must have this package's exact version. */
+function loadNative(): typeof Native {
+  const root: { name: string; version: string } = require('../package.json');
+  const target = targets[`${process.platform}-${process.arch}`];
+  if (!target || (process.platform === 'linux' && !usesGlibc())) {
+    throw Object.assign(new Error(`${root.name} does not support this platform`), {
+      code: 'ERR_TAILCAT_UNSUPPORTED_PLATFORM',
+    });
+  }
+  const packageName = `@rcanoff/${root.name}-${target}`;
+  let cause: unknown;
+  try {
+    const manifest = require.resolve(`${packageName}/package.json`);
+    const { name, version } = require(manifest);
+    // By path, because a second package lookup could find another copy in a parent directory.
+    if (name === packageName && version === root.version) return require(join(dirname(manifest), 'tailcat_node.node'));
+  } catch (error) {
+    cause = error;
+  }
+  throw Object.assign(
+    new Error(`${packageName}@${root.version} is not installed correctly. Reinstall with optional dependencies.`, { cause }),
+    { code: 'ERR_TAILCAT_NATIVE_PACKAGE' },
+  );
+}
+
+const native = loadNative();
 
 /** Only this module can construct a handle. TypeScript's `private` is not enforced at run time. */
 const internal = Symbol();

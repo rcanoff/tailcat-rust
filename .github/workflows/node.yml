@@ -30,13 +30,98 @@ jobs:
         with:
           go-version-file: interop/go/go.mod
           cache-dependency-path: interop/go/go.sum
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
       - run: npm ci --ignore-scripts
+      - run: npm run licenses
+      - run: cargo deny --locked --config ../deny.toml check advisories licenses sources
       - run: npm run build
       - run: npm test
       - run: npm run typecheck
-      # Both fail unless every named case reports its result.
+      # Fails unless every named case reports its result.
       - run: npm run interop
-      - run: npm run bench
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin-arm64, os: macos-26 }
+          - { platform: darwin-x64, os: macos-26-intel }
+          - { platform: linux-arm64-gnu, os: ubuntu-22.04-arm }
+          - { platform: linux-x64-gnu, os: ubuntu-22.04 }
+          - { platform: win32-x64-msvc, os: windows-2025 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: node
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.14.0
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+          no-cache: true
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: matrix.platform == 'linux-x64-gnu'
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
+      - run: npm ci --ignore-scripts
+      # Makes the release build that everything below uses.
+      - run: npm run pack:ci
+      # Fails unless every benchmark reports its result.
+      - run: node scripts/interop.mjs bench
+        if: matrix.platform == 'linux-x64-gnu'
+      - run: npm run test:install
+        env:
+          TAILCAT_TEST_GO: ${{ matrix.platform == 'linux-x64-gnu' && '1' || '' }}
+      - name: Check both archives without contacting a registry
+        run: |
+          for archive in artifacts/*.tgz; do
+            npm publish "./$archive" --dry-run --ignore-scripts --offline --access public
+          done
+      # Keep this last. A failed job then leaves no artifact to block its rerun.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-${{ matrix.platform }}
+          # Every host packs the root package, but only one of them uploads it.
+          path: |
+            node/artifacts/*-${{ matrix.platform }}-*.tgz
+            ${{ matrix.platform == 'linux-x64-gnu' && 'node/artifacts/*.tgz' || '' }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'pull_request' && 5 || 90 }}
+
+  verify:
+    needs: package
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: node
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.14.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: npm-*
+          path: ${{ runner.temp }}/npm
+          digest-mismatch: error
+      - run: node scripts/verify.mjs "$RUNNER_TEMP/npm"
+      - run: node test/artifacts.mjs "$RUNNER_TEMP/npm"
