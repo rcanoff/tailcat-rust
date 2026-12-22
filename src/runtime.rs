@@ -495,9 +495,35 @@ impl Actor {
         for queue in self.listeners.values() {
             queue.discard_invalid();
         }
+        if result.is_ok() {
+            self.finish_tcp().await;
+        }
         self.relay.shutdown().await;
         self.network.lookups.shutdown().await;
         result
+    }
+    async fn finish_tcp(&mut self) {
+        // Cancellation wins over pipe readiness. There may never be another
+        // tick to send a FIN, or to ACK the peer's FIN if we already sent ours.
+        for link in &self.links {
+            let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
+            if socket.is_active() {
+                socket.abort();
+            }
+        }
+        if !self.links.is_empty() {
+            self.iface
+                .poll_egress(self.tcp_now(), &mut self.device, &mut self.sockets);
+        }
+        // Normal traffic can retransmit on a full queue. Resets get one turn,
+        // with a single deadline for making room and flushing the final batch.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        if self.relay.outgoing.capacity() < self.device.outgoing.len() {
+            self.relay.flush_until(deadline).await;
+        }
+        self.send_tcp_packets();
+        // A retired link can still have its final ACK queued on the relay.
+        self.relay.flush_until(deadline).await;
     }
     fn tcp_now(&self) -> SmolInstant {
         SmolInstant::from_millis(self.start.elapsed().as_millis() as i64)
@@ -1282,19 +1308,7 @@ impl Actor {
                 .poll_ingress_single(now, &mut self.device, &mut self.sockets);
         }
     }
-    async fn tick(&mut self) {
-        if let Some((at, attempt)) = self.bind_retry
-            && at <= Instant::now()
-        {
-            let _ = self.bind_network(attempt).await;
-        }
-        self.listeners.retain(|_, q| !q.tx.is_closed());
-        let now = self.tcp_now();
-        self.poll_tcp(now);
-        let timers_due = self.last_timers.elapsed() >= TUNNEL_TICK;
-        if timers_due && self.server.is_some() {
-            self.retry_stalled_syns(now);
-        }
+    fn send_tcp_packets(&mut self) {
         let mut buf = std::mem::take(&mut self.scratch);
         while let Some(packet) = self.device.outgoing.pop_front() {
             if packet.len() < 40 {
@@ -1319,6 +1333,21 @@ impl Actor {
             }
         }
         self.scratch = buf;
+    }
+    async fn tick(&mut self) {
+        if let Some((at, attempt)) = self.bind_retry
+            && at <= Instant::now()
+        {
+            let _ = self.bind_network(attempt).await;
+        }
+        self.listeners.retain(|_, q| !q.tx.is_closed());
+        let now = self.tcp_now();
+        self.poll_tcp(now);
+        let timers_due = self.last_timers.elapsed() >= TUNNEL_TICK;
+        if timers_due && self.server.is_some() {
+            self.retry_stalled_syns(now);
+        }
+        self.send_tcp_packets();
         if timers_due {
             self.last_timers = Instant::now();
             self.time_wait
@@ -2911,6 +2940,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_with_a_full_relay_queue_resets_the_peer_unless_the_writer_stays_blocked() {
+        for stalled in [false, true] {
+            tokio::time::timeout(Duration::from_secs(10), close_under_pressure(stalled))
+                .await
+                .expect("relay pressure prevented shutdown or the peer missed the reset");
+        }
+    }
+
+    async fn close_under_pressure(stalled: bool) {
+        let (region, _relay) = derp::start_local_relay().await.unwrap();
+        let server = Server::start(ServerConfig {
+            region: Some(region.clone()),
+            admission: Admission::Any,
+            udp: UdpMode::Disabled,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut listener = server.listen(1234).await.unwrap();
+        let (mut actor, handle) = Actor::new(
+            Identity::generate(),
+            region,
+            None,
+            Some(server.address().0),
+            Route::new(UdpMode::Disabled, None, false),
+            TcpBufferSize::default(),
+        )
+        .await
+        .unwrap();
+        let connect = async {
+            let (result, pong) = oneshot::channel();
+            handle
+                .commands
+                .send(Command::Ping {
+                    disco: false,
+                    result,
+                })
+                .await
+                .unwrap();
+            pong.await.unwrap().unwrap();
+            let (result, dial) = oneshot::channel();
+            handle
+                .commands
+                .send(Command::Dial { port: 1234, result })
+                .await
+                .unwrap();
+            (
+                dial.await.unwrap().unwrap(),
+                listener.accept().await.unwrap(),
+            )
+        };
+        let (_request, mut peer) = tokio::select! {
+            pair = connect => pair,
+            _ = actor.drive() => panic!("connection failed"),
+        };
+
+        // Hold a real packet ahead of the reset. The relay must not see
+        // either packet until the actor is already trying to shut down.
+        let (tx, mut held) = mpsc::channel(1);
+        let writer = std::mem::replace(&mut actor.relay.outgoing, tx);
+        let ping = protocol::encode_meow_ping(&actor.key.public(), &actor.key.discovery_key());
+        actor.send_relay(server.public_key().0, ping);
+        drop(handle);
+        let mut closing = std::pin::pin!(actor.run());
+        assert!(futures_util::poll!(&mut closing).is_pending());
+        if stalled {
+            tokio::time::timeout(Duration::from_secs(1), closing)
+                .await
+                .expect("a blocked writer stalled close")
+                .unwrap();
+        } else {
+            loop {
+                tokio::select! {
+                    result = &mut closing => break result.unwrap(),
+                    Some(packet) = held.recv() => writer.send(packet).await.unwrap(),
+                }
+            }
+            assert_eq!(
+                peer.read_u8().await.unwrap_err().kind(),
+                std::io::ErrorKind::ConnectionReset
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn pending_pings_are_bounded_and_cancellation_reclaims_capacity() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();
         let (mut actor, _handle) = Actor::new(
@@ -3125,6 +3239,15 @@ mod tests {
 
     #[tokio::test]
     async fn closed_tcp_retains_received_data_until_application_reads() {
+        check_deferred_read(true).await;
+    }
+
+    #[tokio::test]
+    async fn closing_a_drained_writer_preserves_unread_data_and_eof() {
+        check_deferred_read(false).await;
+    }
+
+    async fn check_deferred_read(peer_fin: bool) {
         tokio::time::timeout(Duration::from_secs(15), async {
             let (region, _relay) = derp::start_local_relay().await.unwrap();
             let server = Server::start(ServerConfig {
@@ -3146,15 +3269,20 @@ mod tests {
             stream.write_all(&payload).await.unwrap();
             stream.shutdown().await.unwrap();
             client.drain_tcp(Duration::from_secs(5)).await.unwrap();
-            peer.shutdown().await.unwrap();
-            let mut reply = Vec::new();
-            stream.read_to_end(&mut reply).await.unwrap();
-            client.drain_tcp(Duration::from_secs(5)).await.unwrap();
+            if peer_fin {
+                peer.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                stream.read_to_end(&mut reply).await.unwrap();
+                client.drain_tcp(Duration::from_secs(5)).await.unwrap();
+            }
+            // Without a reciprocal FIN, endpoint teardown resets the open
+            // direction. The bytes preceding the acknowledged FIN still belong
+            // to the reader.
+            client.close().await.unwrap();
             let mut received = Vec::new();
             peer.read_to_end(&mut received).await.unwrap();
             assert_eq!(received.len(), payload.len(), "received data was truncated");
             assert!(received == payload, "received data was corrupted");
-            client.close().await.unwrap();
             server.close().await.unwrap();
         })
         .await

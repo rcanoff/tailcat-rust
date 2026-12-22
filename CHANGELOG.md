@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Closing or dropping an endpoint now sends a best-effort reset for open TCP streams. Repeatedly opening and releasing Swift tunnels with the same identity could exhaust the server's eight stream slots and make the next request fail.
+
 ## 0.2.0
 
 - Add the `Tailcat` Swift package for iPhone, iOS Simulator and macOS. Xcode downloads the signed client from the same release as the Rust crate. Apps no longer need a Rust toolchain to use the client.

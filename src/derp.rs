@@ -126,6 +126,25 @@ impl DerpConnection {
     pub(crate) fn refresh(&self) {
         self.refresh.notify_one();
     }
+    /// Best effort before shutdown. The same task reads and writes the relay,
+    /// so keep consuming input until it reaches the FIFO marker.
+    pub(crate) async fn flush_until(&mut self, deadline: tokio::time::Instant) {
+        if Arc::get_mut(&mut self.writes.0).is_some() {
+            return;
+        }
+        let flush = async {
+            if let Ok(slot) = self.outgoing.reserve().await {
+                let (done, mut result) = watch::channel(Ok(()));
+                self.writes.drain(slot, done);
+                let _ = result.changed().await;
+            }
+        };
+        tokio::select! {
+            _ = flush => (),
+            _ = async { while self.incoming.recv().await.is_some() {} } => (),
+            _ = tokio::time::sleep_until(deadline) => (),
+        }
+    }
     pub(crate) async fn shutdown(&mut self) {
         self.task.abort();
         let _ = (&mut self.task).await;
