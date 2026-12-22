@@ -180,6 +180,88 @@ async fn pre_dial_discovery_establishes_transport_without_opening_a_service() {
 }
 
 #[tokio::test]
+async fn pre_dial_discovery_recovers_lost_registration_and_delayed_authentication() {
+    async fn deliver(from: &Actor, frames: &mut mpsc::Receiver<derp::Outbound>, to: &mut Actor) {
+        while let Ok(derp::Outbound::Packet(dest, frame, ..)) = frames.try_recv() {
+            assert!(dest == to.key.public());
+            to.incoming(from.key.public(), &frame, None).await;
+        }
+    }
+
+    async fn retry(client: &mut Actor) {
+        client.pings[0].sent -= Duration::from_secs(1);
+        client.last_timers -= TUNNEL_TICK;
+        client.tick().await;
+    }
+
+    let (mut server, identity, mut responses) = registration().await;
+    let (region, _relay) = derp::start_local_relay().await.unwrap();
+    let (mut client, _handle) = Actor::new(
+        identity,
+        region,
+        None,
+        Some(ConnInfo {
+            server_public: server.key.public(),
+            server_disco_public: Some(server.key.discovery_key()),
+            preshared_key: server.preshared_key.clone(),
+            ..Default::default()
+        }),
+        Route::new(UdpMode::StunOnly, None, false),
+        TcpBufferSize::KiB128,
+    )
+    .await
+    .unwrap();
+    let (outbound, mut requests) = mpsc::channel(8);
+    client.relay.outgoing = outbound;
+
+    // Lose the registration made at connect, then lose it again on a client-only rebind.
+    for rebind in [false, true] {
+        server.retire_peer(client.key.public_key()).await;
+        if rebind {
+            client.rebind().await.unwrap();
+            client.last_registration -= Duration::from_secs(2);
+        }
+        let (result, mut done) = oneshot::channel();
+        client
+            .command(Command::Ping {
+                disco: true,
+                result,
+            })
+            .await;
+        deliver(&client, &mut requests, &mut server).await;
+        deliver(&server, &mut responses, &mut client).await;
+        retry(&mut client).await;
+        deliver(&client, &mut requests, &mut server).await;
+        deliver(&server, &mut responses, &mut client).await;
+        assert!(done.try_recv().unwrap().unwrap().endpoint.is_none());
+    }
+
+    // The client still trusts the server. Its first discovery and the retry
+    // sent alongside the new handshake both arrive before transport proof.
+    server.rebind().await.unwrap();
+    let (result, mut done) = oneshot::channel();
+    client
+        .command(Command::Ping {
+            disco: true,
+            result,
+        })
+        .await;
+    client.last_registration -= Duration::from_secs(2);
+    retry(&mut client).await;
+    deliver(&client, &mut requests, &mut server).await;
+    assert!(!server.peers[&client.key.public()].verified);
+
+    // Deliver the response after another retry interval. The next request
+    // must follow the proof without an intervening handshake resetting it.
+    client.last_registration -= Duration::from_secs(2);
+    deliver(&server, &mut responses, &mut client).await;
+    retry(&mut client).await;
+    deliver(&client, &mut requests, &mut server).await;
+    deliver(&server, &mut responses, &mut client).await;
+    assert!(done.try_recv().unwrap().unwrap().endpoint.is_none());
+}
+
+#[tokio::test]
 async fn matching_discovery_metadata_cannot_transfer_path_ownership() {
     let (mut actor, peer, _frames) = registration().await;
     let other = Identity::generate();
@@ -223,6 +305,65 @@ async fn matching_discovery_metadata_cannot_transfer_path_ownership() {
     actor.udp_packet(&response, addr).await;
     assert_eq!(actor.paths.get(peer.public_key()), Some(Path::Relay));
     assert_eq!(actor.paths.get(other.public_key()), Some(Path::Relay));
+}
+
+#[tokio::test]
+async fn shared_discovery_challenges_cannot_outlive_conflicting_ownership() {
+    let (mut actor, peer, _frames) = registration().await;
+    let other = Identity::generate();
+    let unrelated = Identity::generate();
+    actor.add_peer(other.public(), peer.discovery_key()).await;
+    actor
+        .add_peer(unrelated.public(), unrelated.discovery_key())
+        .await;
+    for entry in actor.peers.values_mut() {
+        entry.verified = true;
+    }
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sink.local_addr().unwrap();
+    let pong = |actor: &Actor, owner: &Identity| {
+        let mut data = vec![2, 0];
+        data.extend_from_slice(&actor.probes[&(owner.public(), addr)].txid);
+        data.extend_from_slice(&[0; 18]);
+        seal_disco(owner, &actor.key.discovery_key(), &data).unwrap()
+    };
+    actor.probe(unrelated.public(), addr, false);
+    let independent = pong(&actor, &unrelated);
+
+    // A conflicting node ping cancels even a previously bound challenge.
+    actor.probe(peer.public(), addr, true);
+    let mut ping = vec![1, 0];
+    ping.extend_from_slice(&[0; 12]);
+    ping.extend_from_slice(&other.public());
+    let frame = seal_disco(&peer, &actor.key.discovery_key(), &ping).unwrap();
+    actor.udp_packet(&frame, addr).await;
+    assert!(!actor.probes.contains_key(&(peer.public(), addr)));
+
+    // Losing the competing verified record must not disambiguate a pending pong.
+    for revoke in [false, true] {
+        actor.peers.get_mut(&other.public()).unwrap().verified = true;
+        actor.probe(peer.public(), addr, false);
+        let delayed = pong(&actor, &peer);
+        if revoke {
+            actor.retire_peer(other.public_key()).await;
+        } else {
+            let mut wg = fresh_tunnel(&other, actor.key.public(), actor.preshared_key.as_ref(), 1);
+            let mut buf = [0; 256];
+            let TunnResult::WriteToNetwork(init) = wg.format_handshake_initiation(&mut buf, false)
+            else {
+                panic!("expected a handshake");
+            };
+            actor.incoming(other.public(), init, None).await;
+            assert!(!actor.peers[&other.public()].verified);
+        }
+        actor.udp_packet(&delayed, addr).await;
+        assert_eq!(actor.paths.get(peer.public_key()), Some(Path::Relay));
+    }
+    actor.udp_packet(&independent, addr).await;
+    assert_eq!(
+        actor.paths.get(unrelated.public_key()),
+        Some(Path::Direct(addr))
+    );
 }
 
 #[tokio::test]

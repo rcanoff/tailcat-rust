@@ -574,11 +574,17 @@ impl Actor {
             self.tick().await;
         }
     }
+    // When a verified node leaves, a pending pong must not become attributable
+    // just because its discovery key now appears unique.
+    fn cancel_peer_probes(&mut self, key: [u8; 32], disco_key: [u8; 32]) {
+        self.probes.retain(|(id, _), probe| {
+            *id != key && (probe.node_bound || self.peers[id].disco_key != disco_key)
+        });
+    }
     // Authorization is independent of the lifetime of a peer registration.
     async fn retire_peer(&mut self, peer: PeerKey) {
         let retired = self.peers.remove(&peer.0);
         self.paths.remove(peer);
-        self.probes.retain(|(id, _), _| *id != peer.0);
         let address = protocol::tc_addr_for_key(&peer.0);
         self.time_wait
             .retain(|(_, remote), _| remote.addr != address.into());
@@ -603,6 +609,9 @@ impl Actor {
             }
         });
         if let Some(retired) = retired {
+            if retired.verified {
+                self.cancel_peer_probes(retired.key, retired.disco_key);
+            }
             retired.grant.invalidate().await;
         }
     }
@@ -876,17 +885,12 @@ impl Actor {
         };
         ping.sent = Instant::now();
         if ping.disco {
-            let Some(peer) = self.peers.get_mut(&key) else {
+            let Some(peer) = self.peers.get(&key) else {
                 return;
             };
             if !peer.verified {
                 ping.txid = None;
-                let mut buf = [0; 256];
-                if let TunnResult::WriteToNetwork(frame) =
-                    peer.tunnel.format_handshake_initiation(&mut buf, false)
-                {
-                    self.send_relay(key, frame.to_vec());
-                }
+                self.retry_registration(key);
                 return;
             }
             let mut data = vec![1, 0];
@@ -965,6 +969,9 @@ impl Actor {
                                     ) =>
                             {
                                 first_proof = peer.confirm_tunnel();
+                                // Give discovery a full retry interval after the response,
+                                // even if the handshake itself consumed the previous one.
+                                self.last_registration = Instant::now();
                             }
                             Ok(Packet::HandshakeResponse(_))
                                 if source.is_none() && peer.verified =>
@@ -974,7 +981,8 @@ impl Actor {
                                 self.paths.set(PeerKey(key), None);
                                 peer.verified = false;
                                 peer.candidates = Candidates::default();
-                                self.probes.retain(|(id, _), _| *id != key);
+                                let disco_key = peer.disco_key;
+                                self.cancel_peer_probes(key, disco_key);
                             }
                             _ => {}
                         }
@@ -1723,9 +1731,7 @@ impl Actor {
                         .filter(|p| p.key != key && p.verified && p.disco_key == disco_key)
                     {
                         shared = true;
-                        if let Some(probe) = self.probes.get_mut(&(other.key, src)) {
-                            probe.node_bound = false;
-                        }
+                        self.probes.remove(&(other.key, src));
                         if self.paths.direct(PeerKey(other.key)) == Some(src) {
                             self.paths.set(PeerKey(other.key), None);
                         }
