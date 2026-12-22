@@ -19,7 +19,8 @@ async fn transport_09_pending_and_active_share_capacity_without_blocking_another
 async fn asymmetric_tcp_buffers_bound_writes_until_the_reader_resumes() {
     // Both 64 KiB application pipes plus the client's 256 KiB transmit
     // and server's 128 KiB receive rings can hold at most 512 KiB.
-    // Falling back to the default on either end would accept this write.
+    // The actor fixture checks each actual ring size independently. Here
+    // the public streams must stall without blocking a second peer.
     check_backpressure(
         Some((TcpBufferSize::KiB256, TcpBufferSize::KiB128)),
         512 * 1024 + 1,
@@ -75,17 +76,17 @@ async fn check_backpressure(sizes: Option<(TcpBufferSize, TcpBufferSize)>, bytes
         let payload = (0..bytes)
             .map(|i| (i.wrapping_mul(65537) >> 16) as u8)
             .collect::<Vec<_>>();
-        let mut write = std::pin::pin!(writer.write_all(&payload));
-        assert!(
-            timeout(Duration::from_millis(100), &mut write)
-                .await
-                .is_err(),
-            "stalled stream accepted an unbounded write"
-        );
+        // Queue both rings' worth before testing the remaining write. The
+        // application pipes can still hold part of this prefix.
+        let (send, receive) = sizes.unwrap_or_default();
+        let (fill, rest) = payload.split_at(send as usize + receive as usize);
+        writer.write_all(fill).await.unwrap();
+        let mut write = std::pin::pin!(writer.write_all(rest));
         // Keep polling the stalled writer while a separate authenticated peer
         // exchanges bytes in both directions. Neither the actor nor its queues
         // may wait for a slow application reader.
         tokio::select! {
+            biased;
             result=&mut write=>panic!("stalled write unexpectedly finished: {result:?}"),
             _=async{
                 healthy.write_u64(0x1020304050607080).await.unwrap();
