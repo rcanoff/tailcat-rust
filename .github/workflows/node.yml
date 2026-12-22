@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: node
@@ -30,13 +30,129 @@ jobs:
         with:
           go-version-file: interop/go/go.mod
           cache-dependency-path: interop/go/go.sum
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
       - run: npm ci --ignore-scripts
+      - run: npm run licenses
+      - run: cargo deny --locked --config ../deny.toml check advisories licenses sources
       - run: npm run build
       - run: npm test
       - run: npm run typecheck
-      # Both fail unless every named case reports its result.
+      # Fails unless every named case reports its result.
       - run: npm run interop
-      - run: npm run bench
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin-arm64, os: macos-26 }
+          - { platform: darwin-x64, os: macos-26-intel }
+          - platform: linux-arm64-gnu
+            os: ubuntu-24.04-arm
+            rustup-sha256: 9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+          - platform: linux-x64-gnu
+            os: ubuntu-24.04
+            rustup-sha256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+          - { platform: win32-x64-msvc, os: windows-2025 }
+    runs-on: ${{ matrix.os }}
+    # Ubuntu 22.04 keeps glibc 2.35 as the minimum. An empty name means no container.
+    container: ${{ startsWith(matrix.platform, 'linux-') && 'ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f' || '' }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: node
+    steps:
+      - name: Install build tools in the container
+        if: startsWith(matrix.platform, 'linux-')
+        # The checkout needs git, so node/ does not exist yet.
+        working-directory: .
+        env:
+          RUSTUP_SHA256: ${{ matrix.rustup-sha256 }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git unzip
+          installer="$RUNNER_TEMP/rustup-init"
+          curl -fsSL --retry 3 -o "$installer" \
+            "https://static.rust-lang.org/rustup/archive/1.29.3/$(uname -m)-unknown-linux-gnu/rustup-init"
+          echo "$RUSTUP_SHA256  $installer" | sha256sum --check
+          chmod +x "$installer"
+          # rust-toolchain.toml selects the version later.
+          "$installer" -y --no-modify-path --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.14.0
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.2
+          no-cache: true
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: matrix.platform == 'linux-x64-gnu'
+        with:
+          go-version-file: interop/go/go.mod
+          cache-dependency-path: interop/go/go.sum
+      - run: npm ci --ignore-scripts
+      # Makes the release build that everything below uses.
+      - run: npm run pack:ci
+      - name: Require an add-on that needs no Visual C++ Redistributable
+        if: matrix.platform == 'win32-x64-msvc'
+        run: |
+          imports=$(objdump -p dist/node_modules/@rcanoff/*/tailcat_node.node | tr -d '\r' | sed -n 's/^[[:space:]]*DLL Name: //p')
+          echo "$imports"
+          # Every Windows library imports this one, so its absence means that the inspection failed.
+          grep -qix 'kernel32\.dll' <<< "$imports"
+          if grep -iE '^(vcruntime|msvcp|concrt|vccorlib|vcomp)' <<< "$imports"; then exit 1; fi
+      # Fails unless every benchmark reports its result.
+      - run: node scripts/interop.mjs bench
+        if: matrix.platform == 'linux-x64-gnu'
+      - run: npm run test:install
+        env:
+          TAILCAT_TEST_GO: ${{ matrix.platform == 'linux-x64-gnu' && '1' || '' }}
+      - name: Check both archives without contacting a registry
+        run: |
+          for archive in artifacts/*.tgz; do
+            npm publish "./$archive" --dry-run --ignore-scripts --offline --access public
+          done
+      # Keep this last. A failed job then leaves no artifact to block its rerun.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-${{ matrix.platform }}
+          # Every host packs the root package, but only one of them uploads it.
+          path: |
+            node/artifacts/*-${{ matrix.platform }}-*.tgz
+            ${{ matrix.platform == 'linux-x64-gnu' && 'node/artifacts/*.tgz' || '' }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: ${{ github.event_name == 'pull_request' && 5 || 90 }}
+
+  verify:
+    needs: package
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: node
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.14.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: npm-*
+          path: ${{ runner.temp }}/npm
+          digest-mismatch: error
+      - run: node scripts/verify.mjs "$RUNNER_TEMP/npm"
+      - run: node test/artifacts.mjs "$RUNNER_TEMP/npm"
