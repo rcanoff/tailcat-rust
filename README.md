@@ -2,17 +2,18 @@
 
 Open an authenticated TCP byte stream between two applications without exposing a listening port to the Internet. This independent Rust library implements the **classic TCP transport** of [Tailcat Go v0.8.0](https://github.com/tailscale/tailcat/tree/v0.8.0). It is not a Tailscale client, daemon, CLI, application gateway or MCP server.
 
-The 0.1.0 candidate is available from source. Use **stable Rust 1.100.1 or later**, a native C toolchain for AWS-LC, and a Tokio runtime with I/O and timers enabled. Avoid nightly builds of the locked dependencies ([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)). Go is used only for reference tests and benchmarks. For a checkout beside your application:
+## Installation
 
-```toml
-[dependencies]
-tailcat-rust = { path = "../tailcat-rust" }
-tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
+Use **stable Rust 1.100.1 or later**, a native C toolchain for AWS-LC, and a Tokio runtime with I/O and timers enabled. Avoid nightly builds of the locked dependencies ([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)). Go is only needed for reference tests and benchmarks.
+
+```sh
+cargo add tailcat-rust
+cargo add tokio@1 --features rt,net,time,io-util
 ```
 
 ## Pair two processes
 
-Run `cargo build --locked --examples` in each checkout. Start each binary from a **fresh, owner-only directory** outside source control. Use an authenticated channel to transfer files. Never send a complete invitation through logs, shell arguments or issue trackers.
+In a [source checkout](https://github.com/rcanoff/tailcat-rust), run `cargo build --locked --examples` on each machine. Start each binary from a **fresh, owner-only directory** outside source control. Use an authenticated channel to transfer files. Never send a complete invitation through logs, shell arguments or issue trackers.
 
 1. Start `/path/to/target/debug/examples/client /trusted/region.json`. It generates an identity in memory and writes exactly 32 raw public-key bytes to `client.pub`. Copy that file to the server's private directory, verifying who supplied it.
 2. Start `/path/to/target/debug/examples/server /trusted/region.json` there. It allows only that key, listens on virtual TCP port 4433 and writes `invitation.tc`. Copy that file **confidentially** to the client within two minutes. It contains a preshared key (PSK).

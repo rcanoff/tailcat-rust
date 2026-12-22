@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased — 0.1.0 candidate
+## 0.1.0
 
-First library-only release candidate, tested against Tailcat Go v0.8.0. No crate has been published by this release process.
+First release of the Rust library for authenticated TCP streams, tested against Tailcat Go v0.8.0.
 
 - Open authenticated Tokio TCP streams with classic invitations. A server accepts no identities by default. Allow or revoke individual peer keys at runtime.
 - Wait for authenticated tunnel traffic before sharing endpoints or probing a peer. Under registration pressure replace unverified peers first. Match direct routes to the specific node and pending transaction, not just the discovery key.
