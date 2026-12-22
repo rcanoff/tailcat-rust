@@ -27,4 +27,4 @@ sed '/^    \.binaryTarget(name: "CTailcat",/c\
 )
 probe=$(swift build --package-path "$work" --show-bin-path)/AppleProbe
 cd interop/go
-TAILCAT_APPLE_PROBE="$probe" go test -v -count=1 -timeout 1m -run '^TestAppleClient$' .
+TAILCAT_APPLE_PROBE="$probe" go test -v -count=1 -timeout 5m -run '^TestAppleClient$' .

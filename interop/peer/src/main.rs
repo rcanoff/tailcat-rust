@@ -64,6 +64,7 @@ fn main() -> Result<()> {
                     println!("{}", json!({"ok":true}));
                     Ok(())
                 }
+                "keep-alive-server" => keep_alive_server(input.trim()).await,
                 "server" => server(input.trim(), None).await,
                 role if role.starts_with("proxy-") => {
                     let (proxy, input) = input
@@ -232,6 +233,38 @@ async fn path_exchange(
         stream.read(&mut [0]).await? == 0,
         "unexpected data after last exchange"
     );
+    Ok(())
+}
+
+async fn keep_alive_server(input: &str) -> Result<()> {
+    let (region, requests): (_, usize) = serde_json::from_str(input)?;
+    let server = Server::start(ServerConfig {
+        region: Some(region),
+        admission: Admission::Any,
+        udp: tailcat::UdpMode::Disabled,
+        ..Default::default()
+    })
+    .await?;
+    let mut listener = server.listen(1234).await?;
+    println!("{}", server.address().encode());
+    let mut peer = None;
+    let mut idle = tokio::task::JoinSet::new();
+    for _ in 0..requests {
+        let mut stream = listener.accept().await?;
+        ensure!(*peer.get_or_insert(stream.peer_key()) == stream.peer_key());
+        const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let mut request = [0; GET.len()];
+        stream.read_exact(&mut request).await?;
+        ensure!(request == GET);
+        stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await?;
+        // Keep reading until the client closes or resets this idle connection.
+        idle.spawn(async move { stream.read_u8().await });
+    }
+    while let Some(result) = idle.join_next().await {
+        ensure!(result?.is_err(), "unexpected second request");
+    }
+    server.close().await?;
+    println!("{}", json!({"ok":true}));
     Ok(())
 }
 
