@@ -116,7 +116,11 @@ pub(super) fn connect(request: Request, token: &CancellationToken) -> Result<Opt
         return Err(Error::Capacity);
     }
     let session = acquire(&SESSIONS, request)?;
-    runtime()?.block_on(async {
+    // block_on polls its argument on the calling thread. Apple's dispatch
+    // stacks are small, so poll discovery on a runtime worker, not Swift's queue.
+    let runtime = runtime()?;
+    let token = token.clone();
+    let setup = runtime.spawn(async move {
         // Dropping get_or_init cancels the pending connect. If its owner
         // cancels, a waiting caller can take over with its own deadline.
         // Subscribe before discovery, but don't process a queued path change
@@ -137,7 +141,8 @@ pub(super) fn connect(request: Request, token: &CancellationToken) -> Result<Opt
                 Ok(Some(Arc::clone(&session)))
             }
         }
-    })
+    });
+    runtime.block_on(setup).map_err(|_| Error::Closed)?
 }
 
 pub(super) fn network_changed() {
@@ -170,7 +175,10 @@ mod tests {
         let pending = request(&Identity::generate(), Some(&url));
         let token = CancellationToken::new();
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| connect(pending, &token));
+            let worker = std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn_scoped(scope, || connect(pending, &token))
+                .unwrap();
             let accepted =
                 runtime.block_on(async { timeout(Duration::from_secs(3), server.accept()).await });
             token.cancel();

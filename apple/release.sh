@@ -6,7 +6,8 @@ version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packag
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected a stable version.' >&2; exit 1; }
 tag="v$version"
 archive=CTailcat.xcframework.zip
-assets=target/apple/release
+# The signed bytes must survive cargo clean and compiler-cache eviction.
+dist="dist/$tag"
 work=$(mktemp -d "${TMPDIR:-/tmp}/tailcat-release.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -17,14 +18,11 @@ check_manifest() {
 
 case ${1:-} in
   prepare)
-    bash apple/build.sh release
-    digest=$(swift package compute-checksum "$assets/$archive")
-    sed -i '' -E "s/^let version = .*/let version = \"$version\"/; s/^let checksum = .*/let checksum = \"$digest\"/" Package.swift
+    bash apple/build.sh release "$tag"
     ;;
   verify)
     [[ ${GITHUB_REF_NAME:?} == "$tag" ]] || { echo 'Crate and release tag differ.' >&2; exit 1; }
-    assets=$work
-    gh release download "$tag" -R "$repo" --dir "$assets" -p "$archive" -p "$archive.sha256"
+    gh release download "$tag" -R "$repo" --dir "$work" -p "$archive" -p "$archive.sha256"
     ;;
   publish)
     head=$(git rev-parse HEAD)
@@ -39,10 +37,17 @@ case ${1:-} in
   *) echo 'Usage: bash apple/release.sh prepare|publish|verify' >&2; exit 2 ;;
 esac
 
-checksum=$(swift package compute-checksum "$assets/$archive")
+if [[ $1 != verify ]]; then
+  # A concurrent prepare can replace dist/. Test and publish one private copy.
+  cp "$dist/$archive" "$dist/$archive.sha256" "$work/"
+fi
+checksum=$(swift package compute-checksum "$work/$archive")
+if [[ $1 == prepare ]]; then
+  sed -i '' -E "s/^let version = .*/let version = \"$version\"/; s/^let checksum = .*/let checksum = \"$checksum\"/" Package.swift
+fi
 check_manifest "$checksum"
-printf '%s  %s\n' "$checksum" "$archive" | diff -u - "$assets/$archive.sha256"
-ditto -x -k "$assets/$archive" "$work"
+printf '%s  %s\n' "$checksum" "$archive" | diff -u - "$work/$archive.sha256"
+ditto -x -k "$work/$archive" "$work"
 # Only the release team's Apple Distribution certificate, not any Apple developer.
 requirement='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.1] exists and certificate leaf[field.1.2.840.113635.100.6.1.4] exists and certificate leaf[subject.OU] = "ZGY97R7UU2"'
 codesign --verify --strict -R="$requirement" "$work/CTailcat.xcframework"
@@ -55,9 +60,10 @@ if [[ $1 != verify ]]; then
 fi
 
 if [[ $1 == publish ]]; then
+  git diff --quiet "$head" -- Package.swift || { echo 'The SwiftPM pin changed during verification.' >&2; exit 1; }
   awk -v version="$version" '/^## / {if (printing) exit; printing = ($2 == version); next} printing {print}' CHANGELOG.md > "$work/notes"
   grep -q '^- ' "$work/notes" || { echo 'Missing changelog section.' >&2; exit 1; }
   # gh stages all assets on a draft before publishing the tag and release.
   gh release create "$tag" -R "$repo" --target "$head" --title "tailcat-rust $version" \
-    --notes-file "$work/notes" "$assets/$archive" "$assets/$archive.sha256"
+    --notes-file "$work/notes" "$work/$archive" "$work/$archive.sha256"
 fi

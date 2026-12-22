@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Build exactly the same static library for local checks and distribution.
+# Both profiles build the same five slices. Only release archives are signed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case ${1:-} in
-  check) output=target/apple/check ;;
+  check)
+    profile=smoke
+    output=target/apple/check ;;
   release)
     : "${TAILCAT_SIGNING_IDENTITY:?Set a distribution signing identity from the local keychain}"
     [[ $TAILCAT_SIGNING_IDENTITY != - ]] || { echo 'Ad hoc signing is not a release signature.' >&2; exit 1; }
-    output=target/apple/release ;;
-  *) echo 'Usage: bash apple/build.sh check|release' >&2; exit 2 ;;
+    profile=release
+    output="dist/${2:?missing release tag}" ;;
+  *) echo 'Usage: bash apple/build.sh check | release <tag>' >&2; exit 2 ;;
 esac
 
 export IPHONEOS_DEPLOYMENT_TARGET=16.0 MACOSX_DEPLOYMENT_TARGET=13.0
@@ -18,15 +21,15 @@ root=$(pwd -P)
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=tailcat-rust"$'\x1f'"--remap-path-prefix=$HOME=~"
 export CC_SHELL_ESCAPED_FLAGS=1
 export CFLAGS="\"-ffile-prefix-map=$root=tailcat-rust\" \"-ffile-prefix-map=$HOME=~\""
-cargo build --release --locked --manifest-path ffi/Cargo.toml \
+cargo build --profile "$profile" --locked --manifest-path ffi/Cargo.toml \
   --target aarch64-apple-ios --target aarch64-apple-ios-sim --target x86_64-apple-ios \
   --target aarch64-apple-darwin --target x86_64-apple-darwin
 
 mkdir -p "$output"
-work=$(mktemp -d "$PWD/target/apple/work.XXXXXXXX")
+work=$(mktemp -d "$PWD/$output/work.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/ios" "$work/simulator" "$work/macos"
-lib=release/libctailcat.a
+lib=$profile/libctailcat.a
 cp "$CARGO_TARGET_DIR/aarch64-apple-ios/$lib" "$work/ios/libCTailcat.a"
 xcrun lipo -create "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/$lib" "$CARGO_TARGET_DIR/x86_64-apple-ios/$lib" \
   -output "$work/simulator/libCTailcat.a"
@@ -47,6 +50,7 @@ if [[ $1 == release ]]; then
   (cd "$work" && ditto -c -k --keepParent --norsrc "$framework" "$framework.zip" && \
     shasum -a 256 "$framework.zip" > "$framework.zip.sha256")
   mv "$work/$framework.zip" "$work/$framework.zip.sha256" "$output/"
+else
+  rm -rf "${output:?}/$framework"
+  mv "$work/$framework" "$output/"
 fi
-rm -rf "${output:?}/$framework"
-mv "$work/$framework" "$output/"

@@ -24,7 +24,7 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch
 just apple-check
 ```
 
-The check builds the private `ffi/` workspace against the Rust library in this checkout. A temporary package substitutes that local XCFramework for the release asset, runs the Swift tests, builds for iOS and the simulator and transfers data in both directions with two private Go peers. No signing key or public relay is needed. `swift test` at a published tag exercises the uploaded binary instead.
+The check builds all five slices from `ffi/` and the Rust library in this checkout. The `smoke` profile skips release optimization. A temporary package substitutes that local XCFramework for the release asset, compiles the guide examples, runs the Swift tests, builds for iOS and the simulator and transfers data in both directions with two private Go peers. No signing key or public relay is needed. `swift test` at a published tag exercises the uploaded binary instead.
 
 On an Apple Silicon Mac with a booted iOS Simulator and the `aarch64-apple-ios-sim` Rust target, check relay trust without a filesystem CA bundle:
 
@@ -80,6 +80,6 @@ For adapted code, record its source revision, original paths, changes and licens
 The crate and Swift package share a stable `vX.Y.Z` tag. Keep the `crates-io` GitHub environment restricted to release tags. The Trusted Publisher is `rcanoff/tailcat-rust`, workflow `release.yml`, environment `crates-io`. Neither a registry token nor an Apple private key belongs in the repository.
 
 1. In the release PR, update `Cargo.toml`, `ffi/Cargo.toml`, their lockfiles, the `interop/peer` and `interop/bench` lockfiles and `CHANGELOG.md`. Run `cargo update -w --manifest-path <manifest>` for each changed workspace.
-2. On the signing Mac, run `TAILCAT_SIGNING_IDENTITY="<distribution certificate fingerprint>" just apple-prepare`. It signs and timestamps the XCFramework, updates `Package.swift` with the tag and ZIP checksum, and tests the candidate. Commit the manifest, not the binary. Keep `CTailcat.xcframework.zip` and `CTailcat.xcframework.zip.sha256` in `target/apple/release/` through publication. Signing again or repacking changes the checksum. If native inputs change, prepare again and update the PR before tagging.
+2. On the signing Mac, run `TAILCAT_SIGNING_IDENTITY="<Apple Distribution certificate fingerprint>" just apple-prepare`. It builds the optimized XCFramework, signs and timestamps it, updates `Package.swift` with the tag and ZIP checksum and tests the extracted archive. Commit the manifest, not the binary. Keep `CTailcat.xcframework.zip` and `CTailcat.xcframework.zip.sha256` in `dist/vX.Y.Z/` through publication, outside Cargo's disposable `target/`. Signing again or repacking changes the checksum. If native inputs change, prepare again and update the PR before tagging.
 3. After review, merge and wait for CI on `main`. On the signing Mac, check out clean, up-to-date `main` and run `just release`. It checks the exact signed archive against the merged sources and manifest before publishing it and its checksum together on GitHub. Never replace an asset or move a published tag.
 4. Watch the publish workflow. It verifies the public archive and runs Swift tests against the download before publishing the Rust crate through Trusted Publishing. A tag push alone does not publish the crate.

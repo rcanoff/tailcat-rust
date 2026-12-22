@@ -1,4 +1,5 @@
 /target/
+/dist/
 /ffi/target/
 /.build/
 /.swiftpm/

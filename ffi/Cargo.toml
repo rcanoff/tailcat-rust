@@ -28,3 +28,11 @@ lto = true
 codegen-units = 1
 strip = true
 overflow-checks = true
+
+# Compile and link all five slices for PRs without paying for five LTO builds.
+[profile.smoke]
+inherits = "release"
+opt-level = 0
+lto = "off"
+codegen-units = 16
+strip = "none"
