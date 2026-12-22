@@ -6,7 +6,7 @@ First library-only release candidate, tested against Tailcat Go v0.8.0. No crate
 
 - Open authenticated Tokio TCP streams with classic invitations. A server accepts no identities by default. Allow or revoke individual peer keys at runtime.
 - Wait for authenticated tunnel traffic before sharing endpoints or probing a peer. Under registration pressure replace unverified peers first. Match direct routes to the specific node and pending transaction, not just the discovery key.
-- Limit probes per identity. Set `block_local_probes` on either endpoint to exclude loopback and link-local candidates without disabling LAN connections.
+- Limit automatic candidate probes per identity. Set `block_local_probes` on either endpoint to exclude loopback and link-local candidates without disabling LAN connections.
 - Reject invitations that would exceed the 64 KiB limit when re-encoded. Wipe owned identity and preshared keys on drop.
 - Reserve at most eight stream slots per peer by default. Incomplete inbound handshakes expire after five seconds. Check `PeerStatus::tcp_streams` for the number of slots an identity holds.
 - Connect through TLS DERP, upgrade to a verified direct UDP path when possible, and return to the relay when it expires. Support an explicit HTTP CONNECT proxy and a WebSocket relay fallback.
@@ -25,5 +25,5 @@ First library-only release candidate, tested against Tailcat Go v0.8.0. No crate
 - Use stable Rust 1.100.1 or later to build the library. The minimum now matches the pinned development toolchain.
 - Exhaustive `ServerConfig` literals must supply `tcp_buffer_size`, `max_streams_per_peer` and `block_local_probes`. Use `..Default::default()` for 1 MiB buffers, eight slots per peer and local discovery. Use `max_streams_per_peer: std::num::NonZeroUsize::new(32)` only if a trusted peer may use every slot. Existing `ClientConfig::new` calls need no changes.
 - For a supplied PSK, change `Some(bytes)` to `Some(bytes.into())`. `PresharedKey` is no longer an implicitly copied array. Callers remain responsible for their original key bytes and encoded invitations.
-- `RuntimeStatus` literals must include `available_tcp_slots`. Include it or use `..` in patterns. Read this field rather than subtracting the active count from 32.
+- `PeerStatus` literals must include `tcp_streams`, and `RuntimeStatus` literals must include `available_tcp_slots`. Include the new fields or use `..` in patterns. Read the available slot count rather than subtracting the active count from 32.
 - Review retry policies: local socket and route setup failures now return `NetworkUnavailable` and relay setup deadlines return `TimedOut` instead of `RelayUnavailable`. A full ping queue now returns `Capacity` instead of `DiscoveryFailed`.

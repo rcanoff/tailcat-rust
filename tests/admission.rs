@@ -138,6 +138,53 @@ async fn allow_any_retains_explicit_denials_until_allowed_again() {
 }
 
 #[tokio::test]
+async fn no_psk_discovery_still_authenticates_the_allowlisted_identity() {
+    timeout(Duration::from_secs(12), async {
+        let (region, _relay) = support::start_local_relay().await.unwrap();
+        let identity = Identity::generate();
+        let key = identity.public_key();
+        let server = Server::start(ServerConfig {
+            region: Some(region),
+            admission: Admission::Only([key].into()),
+            disable_preshared_key: true,
+            udp: UdpMode::StunOnly,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let encoded = server.address().encode();
+        assert_eq!(
+            tailcat_rust::Address::parse(&encoded).unwrap_err(),
+            tailcat_rust::Error::PskRequired
+        );
+        let address = tailcat_rust::Address::parse_allowing_no_psk(&encoded).unwrap();
+        let mut config = ClientConfig::new(address).approve_embedded();
+        config.identity = identity;
+        config.udp = UdpMode::StunOnly;
+        let client = Client::connect(config).await.unwrap();
+        assert!(
+            server.status().await.unwrap().peers[0]
+                .handshake_age
+                .is_none()
+        );
+        client.disco_ping().await.unwrap();
+        let status = server.status().await.unwrap();
+        assert_eq!(status.active_tcp_connections, 0);
+        assert!(status.peers[0].handshake_age.is_some());
+
+        let mut listener = server.listen(0).await.unwrap();
+        let mut stream = client.dial(listener.port()).await.unwrap();
+        let mut accepted = listener.accept().await.unwrap();
+        assert_eq!(accepted.peer_key(), key);
+        stream.write_u8(42).await.unwrap();
+        assert_eq!(accepted.read_u8().await.unwrap(), 42);
+        tokio::try_join!(client.close(), server.close()).unwrap();
+    })
+    .await
+    .expect("no-PSK pairing stalled");
+}
+
+#[tokio::test]
 async fn default_peer_budget_reserves_capacity_for_others() {
     timeout(Duration::from_secs(12), async {
         let (region, _relay) = support::start_local_relay().await.unwrap();
