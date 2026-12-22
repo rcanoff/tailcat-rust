@@ -16,19 +16,24 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - run: cargo +stable fmt --all -- --check
-      - run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - run: cargo +stable test --locked
-      - run: cargo +stable build --locked --examples
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: just@1.54.0
+          fallback: none
+      - run: just native
 
   package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: just@1.54.0,cargo-deny@0.22.3
+          fallback: none
       - run: rustup toolchain install 1.91.0 --profile minimal
-      - run: cargo +1.91.0 check --locked --lib
+      - run: just msrv
+      - run: just policy
       - name: Require a single library and no binary
         run: |
           cargo +1.91.0 metadata --locked --no-deps --format-version 1 |
@@ -37,43 +42,36 @@ jobs:
   reference:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: just@1.54.0
+          fallback: none
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: interop/go/go.mod
           cache-dependency-path: interop/go/go.sum
-      - name: Check Tailcat reference version
-        working-directory: interop/go
-        run: |
-          test "$(go list -m github.com/tailscale/tailcat)" = 'github.com/tailscale/tailcat v0.8.0'
-      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
-      - uses: actions/cache@v5
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target/interop
-          key: peer-${{ runner.os }}-${{ hashFiles('interop/peer/Cargo.lock') }}
-      - name: Build test-only Rust peer
-        run: |
-          cargo +stable fmt --manifest-path interop/peer/Cargo.toml -- --check
-          cargo +stable build --locked --target-dir target/interop --manifest-path interop/peer/Cargo.toml
-      - name: Prove all four pairings over loopback
-        working-directory: interop/go
-        run: go test -count=1 -timeout 5m -v ./...
+          key: peer-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'interop/*/Cargo.lock') }}
+      - name: Check both private Rust tools and prove all four loopback pairings
+        run: just reference
 
   release:
     needs: [native, package, reference]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
       - name: Require only library sources, examples and distribution notices
         run: |
           files="$RUNNER_TEMP/package-files"
-          cargo +stable package --list --locked | tee "$files"
+          cargo package --list --locked | tee "$files"
           for file in Cargo.toml src/lib.rs LICENSE THIRD_PARTY_NOTICES.md DEPENDENCY_LICENSES.txt README.md CHANGELOG.md examples/{client.rs,server.rs,common/mod.rs}; do
             grep -Fxq "$file" "$files"
           done
@@ -81,4 +79,4 @@ jobs:
             exit 1
           fi
       - name: Verify the committed crate without uploading it
-        run: cargo +stable publish --dry-run --locked
+        run: cargo publish --dry-run --locked
