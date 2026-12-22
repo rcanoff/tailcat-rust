@@ -43,10 +43,29 @@ func TestNodeEndpoints(t *testing.T) {
 			})
 			p := startNode(t, ctx, runtime.bin, "endpoints.mjs", regionLine(t, relay)+regionLine(t, unapproved))
 			p.finish(t)
-			// Two servers, four admitted clients and two denied attempts.
-			if n := relay.accepted.Load(); n < 8 {
+			// Two servers, four admitted clients, two denied attempts, and a
+			// start and a connect that were aborted after they succeeded.
+			if n := relay.accepted.Load(); n < 10 {
 				t.Errorf("only %d relay connections; an attempt never reached the relay", n)
 			}
+		})
+	}
+}
+
+func TestNodeStreams(t *testing.T) {
+	for _, runtime := range nodeRuntimes {
+		t.Run(runtime.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			relay := localRelay(t)
+			startNode(t, ctx, runtime.bin, "streams.mjs", regionLine(t, relay)).finish(t)
+			// The script checks the contents. Its two simultaneous transfers and
+			// the paused one carry 3 MiB each, which only this relay can deliver.
+			n := relay.data.Load()
+			if n < 9<<20 {
+				t.Errorf("only %d DERP transport bytes", n)
+			}
+			t.Logf("DERP data=%d", n)
 		})
 	}
 }

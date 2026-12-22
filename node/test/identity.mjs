@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { inspect } from 'node:util';
-import { Identity, validateInvitation } from 'tailcat-js';
+import { Identity, validateInvitation } from 'tailcat-napi';
 
 // Assertions carry fixed messages so that a failure never prints key bytes.
 const secret = Buffer.alloc(32, 0x40);
@@ -112,6 +112,6 @@ for (const [name, text] of Object.entries({
   rejects(name, 'ERR_TAILCAT_INVALID_ADDRESS', () => validateInvitation(text), Buffer.from(invitation));
 }
 
-assert(createRequire(import.meta.url)('tailcat-js').Identity === Identity, 'CommonJS and ESM load different classes');
+assert(createRequire(import.meta.url)('tailcat-napi').Identity === Identity, 'CommonJS and ESM load different classes');
 
 console.log(`identity: passed on ${process.versions.bun ? `Bun ${process.versions.bun}` : `Node ${process.version}`}`);

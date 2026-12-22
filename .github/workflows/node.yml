@@ -39,7 +39,7 @@ jobs:
         shell: bash
         run: |
           npm run interop | tee "$RUNNER_TEMP/interop.log"
-          for name in TestNodeEndpoints/{Node,Bun}; do
+          for name in TestNode{Endpoints,Streams}/{Node,Bun}; do
             grep -Fq -- "--- PASS: $name (" "$RUNNER_TEMP/interop.log"
           done
       - run: cargo fmt --check
