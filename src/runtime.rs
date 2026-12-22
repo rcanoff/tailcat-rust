@@ -675,6 +675,8 @@ impl Actor {
                 .connect(self.iface.context(), link.flow.1, local)
                 .expect("valid peer and fresh local port");
             link.flow.0 = local;
+            link.sent_end = None;
+            link.peer_window = None;
             link.retried_syn = true;
         }
     }
@@ -1815,8 +1817,19 @@ mod tests {
         let size = TcpBufferSize::KiB256;
         let (mut client, mut server, mut listener, mut dial) =
             pending_tcp_with_sizes(size, size).await;
-        forward(&mut client, &mut server, 3);
-        forward(&mut server, &mut client, 4);
+        // Lose the SYN-ACK. The replacement port has an unrelated initial
+        // sequence number; both loss cases must work on this fresh tuple.
+        client.device.incoming.clear();
+        client.links[0].started -= Duration::from_secs(4);
+        client.retry_stalled_syns(SmolInstant::from_millis(3));
+        while let Some(reset) = client.device.outgoing.pop_front() {
+            server.receive_ip(client.key.public_key(), &reset);
+        }
+        server.poll_tcp(SmolInstant::from_millis(4));
+        forward(&mut client, &mut server, 5);
+        forward(&mut server, &mut client, 6);
+        forward(&mut client, &mut server, 7);
+        forward(&mut server, &mut client, 8);
         let mut streams = [
             dial.try_recv().unwrap().unwrap(),
             listener.try_accept().unwrap(),
@@ -1858,7 +1871,7 @@ mod tests {
             if eof == [true, true] {
                 break;
             }
-            let now = SmolInstant::from_millis(5 + tick);
+            let now = SmolInstant::from_millis(9 + tick);
             client.poll_tcp(now);
             server.poll_tcp(now);
             let deliver = !loss.contains(&(tick - resume));
