@@ -1,4 +1,7 @@
 /target/
+/ffi/target/
+/.build/
+/.swiftpm/
 .superpowers/
 superpowers/
 client.pub

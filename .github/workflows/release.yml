@@ -13,7 +13,7 @@ jobs:
       github.repository == 'rcanoff/tailcat-rust' &&
       github.event.release.tag_name != 'v0.1.0' &&
       !github.event.release.prerelease
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     permissions:
       actions: read
       contents: read
@@ -33,15 +33,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Match the release tag to the stable crate version
-        shell: bash
-        run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "tailcat-rust") | .version')
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo '::error::Expected a stable vX.Y.Z tag matching Cargo.toml.'
-            exit 1
-          fi
+      - name: Verify the tag, archive signature, source inputs and SwiftPM checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash apple/release.sh verify
+      - name: Resolve and test the published Swift package
+        run: swift test -Xswiftc -warnings-as-errors
 
   publish:
     needs: verify

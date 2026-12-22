@@ -3,6 +3,7 @@ export RUSTDOCFLAGS := "-D warnings"
 
 [unix]
 check: native policy (package "--allow-dirty") reference
+    @if [ "{{os()}}" = macos ]; then just apple-check; fi
 
 # The private process probes use getrusage and run on macOS and Linux.
 [windows]
@@ -22,6 +23,7 @@ policy: notices
     cargo deny --locked --config deny.toml check advisories licenses sources
     cargo deny --locked --config deny.toml --manifest-path interop/peer/Cargo.toml check advisories licenses sources
     cargo deny --locked --config deny.toml --manifest-path interop/bench/Cargo.toml check advisories licenses sources
+    cargo deny --locked --config deny.toml --manifest-path ffi/Cargo.toml check advisories licenses sources
 
 # Compare the shipped inventory with the normal/build graph, not test tools.
 [unix]
@@ -34,6 +36,7 @@ notices:
         cargo tree --locked --edges normal,build --prefix none --target "$triple" --format '{p}|{l}'
     done | awk -F'|' '{split($1,p," "); if (p[1] == "tailcat-rust") next; sub(/^v/,"",p[2]); sub(/ \(\*\)$/,"",$2); print p[1], p[2] "  " $2}' | sort -u > target/dependency-licenses
     awk '/^===/ {exit} /^[^ ]+ [0-9]+\.[0-9]+\.[^ ]+  /' DEPENDENCY_LICENSES.txt | sort | diff -u - target/dependency-licenses
+    bash apple/licenses.sh
 
 # Local checks inspect the working copy; the CI package job requires a clean checkout.
 [unix]
@@ -61,3 +64,22 @@ reference:
     cargo clippy --locked --target-dir target/interop --manifest-path interop/bench/Cargo.toml --all-targets -- -D warnings
     cargo build --locked --target-dir target/interop --manifest-path interop/peer/Cargo.toml
     cd interop/go && go test -count=1 -timeout 5m -v ./...
+
+# The Apple package uses a private static library, not a crates.io target.
+[macos]
+apple-check:
+    cargo fmt --manifest-path ffi/Cargo.toml --all -- --check
+    cargo clippy --locked --manifest-path ffi/Cargo.toml --all-targets -- -D warnings
+    cargo test --locked --manifest-path ffi/Cargo.toml
+    bash apple/build.sh check
+    bash apple/test.sh target/apple/check/CTailcat.xcframework
+
+# Run on the signing Mac before committing the release PR.
+[macos]
+apple-prepare: notices
+    bash apple/release.sh prepare
+
+# Publish the exact signed ZIP reviewed in the release PR.
+[macos]
+release:
+    bash apple/release.sh publish
