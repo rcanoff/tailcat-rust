@@ -24,13 +24,15 @@ Older glibc versions, Alpine Linux and other musl systems, browsers and edge run
 
 The add-on for your platform is an optional dependency that is already compiled. You need no compiler, and no package runs an install script. Do not omit optional dependencies: without the add-on, loading the package fails with `ERR_TAILCAT_NATIVE_PACKAGE`. npm and Bun do not check the glibc version, so an older system can install the package but not load it.
 
-The package has type declarations and works as an ES module:
+TypeScript declarations are included. If your project doesn't already have the Node.js types, install them with `npm install -D @types/node` or `bun add -d @types/node`.
+
+Import as an ES module:
 
 ```js
 import { Client, Identity, Server } from 'tailcat-napi';
 ```
 
-and from CommonJS:
+Or use CommonJS:
 
 ```js
 const { Client, Identity, Server } = require('tailcat-napi');

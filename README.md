@@ -23,7 +23,7 @@ The Swift client accepts PSK invitations with a relay map region and opens a loo
 
 ### Node.js and Bun
 
-See [`tailcat-napi`](https://github.com/rcanoff/tailcat-rust/tree/main/node#readme), a native package built on this library. Its README covers usage, supported platforms and current availability.
+Install [`tailcat-napi`](https://www.npmjs.com/package/tailcat-napi) with `npm install tailcat-napi` or `bun add tailcat-napi`. See the [package README](https://github.com/rcanoff/tailcat-rust/tree/main/node#readme) for supported platforms and examples.
 
 ## Pair two processes
 
