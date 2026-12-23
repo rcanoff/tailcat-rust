@@ -1,9 +1,8 @@
 name: Node
 
+# ci.yml calls this once per run, so each run has exactly one set of packages.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -26,10 +25,6 @@ jobs:
         with:
           bun-version: 1.4.2
           no-cache: true
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version-file: interop/go/go.mod
-          cache-dependency-path: interop/go/go.sum
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-deny@0.22.3
@@ -40,8 +35,6 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run typecheck
-      # Fails unless every named case reports its result.
-      - run: npm run interop
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
@@ -112,9 +105,11 @@ jobs:
           # Every Windows library imports this one, so its absence means that the inspection failed.
           grep -qix 'kernel32\.dll' <<< "$imports"
           if grep -iE '^(vcruntime|msvcp|concrt|vccorlib|vcomp)' <<< "$imports"; then exit 1; fi
-      # Fails unless every benchmark reports its result.
-      - run: node scripts/interop.mjs bench
-        if: matrix.platform == 'linux-x64-gnu'
+      # Exercise the release binary under backpressure, not the slower debug build.
+      - if: matrix.platform == 'linux-x64-gnu'
+        run: |
+          npm run interop
+          node scripts/interop.mjs bench
       - run: npm run test:install
         env:
           TAILCAT_TEST_GO: ${{ matrix.platform == 'linux-x64-gnu' && '1' || '' }}
@@ -156,3 +151,4 @@ jobs:
           digest-mismatch: error
       - run: node scripts/verify.mjs "$RUNNER_TEMP/npm"
       - run: node test/artifacts.mjs "$RUNNER_TEMP/npm"
+      - run: node test/release.mjs "$RUNNER_TEMP/npm"

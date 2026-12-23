@@ -1,7 +1,8 @@
 // Installs the packages in artifacts/ into consumers outside this checkout and
 // checks what those consumers load. Run `npm run pack:ci` first, then
 // `npm run test:install`. TAILCAT_TEST_GO=1 also runs the installed package
-// against Go peers. Both package managers can only reach a loopback registry.
+// against Go peers, and the example from its README over a private relay. Both
+// package managers can only reach a loopback registry.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -328,21 +329,31 @@ async function checkInstalled(manager, { project, env, status, ended, output, do
   }
 }
 
-/** Compiles a strict consumer as ESM and as CommonJS, against the installed declarations only. */
+/** Returns the TypeScript example from the README of the installed package. */
+function readExample(project) {
+  const readme = readFileSync(join(project, 'node_modules', name, 'README.md'), 'utf8');
+  const examples = [...readme.matchAll(/^```ts\n(.*?)^```$/gms)];
+  assert(examples.length === 1, `the installed README has ${examples.length} TypeScript examples instead of one`);
+  return examples[0][1];
+}
+
+/** Compiles strict consumers against the installed declarations only: one as ESM and as CommonJS, and the README's example. */
 async function checkTypes({ project, env }) {
   // Development tools come from this checkout's lockfile. The registry offers only our packages.
   const tools = join(source, 'node_modules');
   for (const dependency of ['@types/node', 'undici-types']) {
     cpSync(join(tools, dependency), join(project, 'node_modules', dependency), { recursive: true });
   }
-  const files = ['types.mts', 'types.cts'];
-  for (const file of files) copyFileSync(join(source, 'test/types.ts'), join(project, file));
+  const types = ['types.mts', 'types.cts'];
+  for (const file of types) copyFileSync(join(source, 'test/types.ts'), join(project, file));
+  writeFileSync(join(project, 'readme.mts'), readExample(project));
+  const files = [...types, 'readme.mts'];
   const listed = await succeed(
     'compiling a TypeScript consumer',
     process.execPath,
     [
       join(tools, 'typescript/bin/tsc'),
-      '--ignoreConfig', '--noEmit', '--strict', '--module', 'nodenext', '--listFiles', ...files,
+      '--ignoreConfig', '--strict', '--module', 'nodenext', '--listFiles', ...files,
     ],
     { cwd: project, env },
   );
@@ -352,30 +363,33 @@ async function checkTypes({ project, env }) {
   for (const file of required) assert(inputs.includes(file), `the compiler did not read ${relative(project, file)}`);
   const foreign = inputs.filter((file) => !isInside(project, file) && !isCompiler(file));
   assert.deepEqual(foreign, [], 'the compiler read files outside the consumer');
-  console.log('strict TypeScript: passed as ESM and CommonJS');
+  console.log('strict TypeScript: passed as ESM and CommonJS, and for the README example');
 }
 
-/** Runs the four mixed cases in interop/go with a peer that can only import the installed package. */
+/**
+ * Runs the four mixed cases in interop/go, and the example that `checkTypes`
+ * compiled. The scripts run in the consumer, so they can only import the installed package.
+ */
 async function checkGo({ project }) {
-  const peer = join(project, 'peer.mjs');
-  copyFileSync(join(source, 'test/peer.mjs'), peer);
+  for (const script of ['peer.mjs', 'example.mjs']) copyFileSync(join(source, 'test', script), join(project, script));
   // Go needs this user's own build cache. The settings that npm adds do not apply.
   const inherited = Object.entries(process.env).filter(([key]) => !/^(npm_|node_|bun_|path$)/i.test(key));
   const env = {
     ...Object.fromEntries(inherited),
     PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
-    TAILCAT_JS_PEER: peer,
+    TAILCAT_JS_SCRIPTS: project,
   };
   const output = await succeed(
     'the installed package with Go',
     'go',
-    ['test', '-tags', 'node', '-count=1', '-timeout', '5m', '-v', '-run', '^TestNodeInterop$', '.'],
+    ['test', '-tags', 'node', '-count=1', '-timeout', '5m', '-v', '-run', '^(TestNodeInterop|TestInstalledExample)$', '.'],
     { cwd: join(checkout, 'interop/go'), env, seconds: 600 },
   );
   // Go also succeeds when a filter or build tag matches nothing, so require each result.
   const lines = output.split('\n').map((line) => line.trimStart());
-  for (const test of ['NodeToGo', 'GoToNode', 'BunToGo', 'GoToBun']) {
-    const result = `--- PASS: TestNodeInterop/${test} (`;
+  const cases = ['NodeToGo', 'GoToNode', 'BunToGo', 'GoToBun'].map((test) => `TestNodeInterop/${test}`);
+  for (const test of [...cases, 'TestInstalledExample/Node', 'TestInstalledExample/Bun']) {
+    const result = `--- PASS: ${test} (`;
     assert(lines.some((line) => line.startsWith(result)), `no result for the installed ${test}\n${output}`);
     console.log(`installed package: ${test} passed`);
   }

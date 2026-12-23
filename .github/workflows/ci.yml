@@ -75,10 +75,19 @@ jobs:
       - name: Build the Swift package and connect to private Go peers
         run: just apple-check
 
+  node:
+    uses: ./.github/workflows/node.yml
+
   release:
-    needs: [native, package, reference, apple]
+    needs: [native, package, reference, apple, node]
+    # GitHub accepts a skipped required check, so always run and check the others here.
+    if: always()
     runs-on: ubuntu-latest
     steps:
+      - name: Require every other job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false

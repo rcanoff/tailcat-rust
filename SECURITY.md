@@ -8,6 +8,6 @@ Include the affected revision, platform, configuration, expected behavior, obser
 
 ## Scope
 
-Reports against the latest crates.io release or the current `main` branch are welcome. There are no separate maintenance branches. Report problems specific to the upstream Go implementation through [its own security policy](https://github.com/tailscale/tailcat/blob/v0.8.0/SECURITY.md).
+Reports against the latest crates.io release or the current `main` branch, including the Node.js and Bun package in `node/`, are welcome. There are no separate maintenance branches. Report problems specific to the upstream Go implementation through [its own security policy](https://github.com/tailscale/tailcat/blob/v0.8.0/SECURITY.md).
 
-Use trusted relays, treat invitations as secrets and verify public keys out of band. A relay registration is not proof of tunnel authentication. Keep the default preshared key and allowlist unless you understand the consequences: disabling the key with `Admission::Any` allows any new identity to connect. The library authenticates streams, not application requests. Enforce permissions and application limits separately.
+Use trusted relays, treat invitations as secrets and verify public keys out of band. A relay registration is not proof of tunnel authentication. Keep the default preshared key and allowlist unless you understand the consequences: disabling the key with `Admission::Any` allows any new identity to connect. In `tailcat-napi` the key cannot be disabled, but `admission: 'any'` admits everyone who holds the invitation. The library authenticates streams, not application requests. Enforce permissions and application limits separately.

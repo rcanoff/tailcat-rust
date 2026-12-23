@@ -353,7 +353,12 @@ export class Client {
     throw failure(refusal);
   }
 
-  /** Waits up to `timeoutMs` for local writes to be sent. It does not confirm remote delivery. */
+  /**
+   * Waits up to `timeoutMs` until every stream has ended its sending side and
+   * sent its data. Call `end()` or `destroy()` on each stream first: this does
+   * not flush a stream that stays open, but times out. Success does not confirm
+   * that the peer's application received the data.
+   */
   drain(timeoutMs: number): Promise<void> {
     return drain(this.#native, timeoutMs);
   }
@@ -450,7 +455,12 @@ export class Server {
     return createListener(await settle(() => this.#native.listen(port)), this.#streams);
   }
 
-  /** Waits up to `timeoutMs` for local writes to be sent. It does not confirm remote delivery. */
+  /**
+   * Waits up to `timeoutMs` until every stream has ended its sending side and
+   * sent its data. Call `end()` or `destroy()` on each stream first: this does
+   * not flush a stream that stays open, but times out. Success does not confirm
+   * that the peer's application received the data.
+   */
   drain(timeoutMs: number): Promise<void> {
     return drain(this.#native, timeoutMs);
   }
