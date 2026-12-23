@@ -53,16 +53,16 @@ cargo deny --locked --config ../deny.toml check advisories licenses sources
 npm run build
 npm test
 npm run typecheck
-npm run interop
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-`npm run interop` tests both runtimes against Go in both directions over a private relay. To build and test the packages for your platform:
+Run the stream tests against the release build, as CI does. `npm run interop` tests both runtimes against Go in both directions over a private relay.
 
 ```sh
 npm run pack:ci
+npm run interop
 TAILCAT_TEST_GO=1 npm run test:install
 ```
 
