@@ -14,14 +14,32 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    # Keep Linux and Windows on their original runners. Ubuntu relays only the trusted Mac leg.
+    runs-on: >-
+      ${{ matrix.os == 'macos-latest' && github.repository_id == '1505837082' &&
+          contains(fromJSON('["14339566","3098271"]'), github.actor_id) &&
+          contains(fromJSON('["rcanoff","felipefdl"]'), github.triggering_actor) &&
+          (github.event_name != 'pull_request' ||
+           (github.event.pull_request.head.repo.id == github.event.repository.id &&
+            contains(fromJSON('[14339566,3098271]'), github.event.pull_request.user.id))) &&
+          'ubuntu-24.04' || matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Run native macOS CI on the Mini
+        id: mini
+        if: matrix.os == 'macos-latest' && runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ secrets.MINI_CI_DISPATCH }}
+        run: exec bash .github/mini.sh native
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        if: steps.mini.outcome == 'skipped'
         with:
           tool: just@1.54.0
           fallback: none
       - run: just native
+        if: steps.mini.outcome == 'skipped'
 
   package:
     runs-on: ubuntu-latest
@@ -77,6 +95,8 @@ jobs:
 
   node:
     uses: ./.github/workflows/node.yml
+    secrets:
+      MINI_CI_DISPATCH: ${{ secrets.MINI_CI_DISPATCH }}
 
   release:
     needs: [native, package, reference, apple, node]
