@@ -24,15 +24,28 @@ jobs:
             contains(fromJSON('[14339566,3098271]'), github.event.pull_request.user.id))) &&
           'ubuntu-24.04' || matrix.os }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
+      # Fetch only the reviewed script. The credentials arrive in the next step.
+      - name: Fetch and verify the relay script
+        if: matrix.os == 'macos-latest' && runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The output of git hash-object for mini-relay.sh. Update it with the script.
+          RELAY_BLOB: 76c4275a39dcdb82be96da66f7007f9b4fe6953b
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/git/blobs/$RELAY_BLOB" > "$RUNNER_TEMP/mini-relay.sh"
+          test "$(git hash-object "$RUNNER_TEMP/mini-relay.sh")" = "$RELAY_BLOB"
       - name: Run native macOS CI on the Mini
         id: mini
         if: matrix.os == 'macos-latest' && runner.os == 'Linux'
         env:
-          GH_TOKEN: ${{ secrets.MINI_CI_DISPATCH }}
-        run: exec bash .github/mini.sh native
+          MINI_CI_APP_ID: ${{ secrets.MINI_CI_APP_ID }}
+          MINI_CI_APP_PRIVATE_KEY: ${{ secrets.MINI_CI_APP_PRIVATE_KEY }}
+        run: exec bash "$RUNNER_TEMP/mini-relay.sh" native
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: steps.mini.outcome == 'skipped'
+        with:
+          persist-credentials: false
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         if: steps.mini.outcome == 'skipped'
         with:
@@ -96,7 +109,8 @@ jobs:
   node:
     uses: ./.github/workflows/node.yml
     secrets:
-      MINI_CI_DISPATCH: ${{ secrets.MINI_CI_DISPATCH }}
+      MINI_CI_APP_ID: ${{ secrets.MINI_CI_APP_ID }}
+      MINI_CI_APP_PRIVATE_KEY: ${{ secrets.MINI_CI_APP_PRIVATE_KEY }}
 
   release:
     needs: [native, package, reference, apple, node]
