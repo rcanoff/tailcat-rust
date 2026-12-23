@@ -3,6 +3,9 @@ name: Node
 # ci.yml calls this once per run, so each run has exactly one set of packages.
 on:
   workflow_call:
+    secrets:
+      MINI_CI_DISPATCH:
+        required: false
 
 permissions:
   contents: read
@@ -56,7 +59,14 @@ jobs:
             os: ubuntu-24.04
             rustup-sha256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
           - { platform: win32-x64-msvc, os: windows-2025 }
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ matrix.platform == 'darwin-arm64' && github.repository_id == '1505837082' &&
+          contains(fromJSON('["14339566","3098271"]'), github.actor_id) &&
+          contains(fromJSON('["rcanoff","felipefdl"]'), github.triggering_actor) &&
+          (github.event_name != 'pull_request' ||
+           (github.event.pull_request.head.repo.id == github.event.repository.id &&
+            contains(fromJSON('[14339566,3098271]'), github.event.pull_request.user.id))) &&
+          'ubuntu-24.04' || matrix.os }}
     # Ubuntu 22.04 keeps glibc 2.35 as the minimum. An empty name means no container.
     container: ${{ startsWith(matrix.platform, 'linux-') && 'ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f' || '' }}
     defaults:
@@ -84,11 +94,30 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Build and verify the Apple Silicon archives on the Mini
+        id: mini
+        if: matrix.platform == 'darwin-arm64' && runner.os == 'Linux'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ secrets.MINI_CI_DISPATCH }}
+        run: bash .github/mini.sh node
+      # Return the exact package to this CI run for normal verification and release.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.mini.outcome == 'success'
+        with:
+          repository: rcanoff/mini-ci
+          run-id: ${{ steps.mini.outputs.run }}
+          github-token: ${{ secrets.MINI_CI_DISPATCH }}
+          name: npm-darwin-arm64
+          path: node/artifacts
+          digest-mismatch: error
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.mini.outcome == 'skipped'
         with:
           node-version: 22.14.0
           package-manager-cache: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.mini.outcome == 'skipped'
         with:
           bun-version: 1.4.2
           no-cache: true
@@ -98,8 +127,10 @@ jobs:
           go-version-file: interop/go/go.mod
           cache-dependency-path: interop/go/go.sum
       - run: npm ci --ignore-scripts
+        if: steps.mini.outcome == 'skipped'
       # Makes the release build that everything below uses.
       - run: npm run pack:ci
+        if: steps.mini.outcome == 'skipped'
       - name: Require an add-on that needs no Visual C++ Redistributable
         if: matrix.platform == 'win32-x64-msvc'
         run: |
@@ -114,9 +145,11 @@ jobs:
           npm run interop
           node scripts/interop.mjs bench
       - run: npm run test:install
+        if: steps.mini.outcome == 'skipped'
         env:
           TAILCAT_TEST_GO: ${{ matrix.platform == 'linux-x64-gnu' && '1' || '' }}
       - name: Check both archives without contacting a registry
+        if: steps.mini.outcome == 'skipped'
         run: |
           for archive in artifacts/*.tgz; do
             npm publish "./$archive" --dry-run --ignore-scripts --offline --access public
