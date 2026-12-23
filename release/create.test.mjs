@@ -277,7 +277,22 @@ for (const [name, section] of [
   });
 }
 
-refuses('Swift without a prepared archive', 'swift', /apple-prepare/, ({ cwd }) => rmSync(join(cwd, 'dist'), { recursive: true }));
+for (const missing of ['dist', `${archive}.sha256`]) {
+  test(`Swift without ${missing} recovers with the files from the checkout that prepared them`, () => {
+    const repo = checkout();
+    rmSync(join(repo.cwd, missing), { recursive: true });
+    const { status, stderr } = repo.release(['swift']);
+    assert.equal(status, 1);
+    // Preparing again changes the pinned checksum, so that advice must come last.
+    assert.match(stderr, /copy.*\.zip\b.*\.sha256.*dist\/v0\.4\.0\/[^]*prepare/i);
+    assert.equal(repo.created(), undefined);
+
+    cpSync(join(template, 'checkout/dist'), join(repo.cwd, 'dist'), { recursive: true });
+    const retry = repo.release(['swift']);
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.equal(repo.created().tag, 'v0.4.0');
+  });
+}
 refuses('an archive that the manifest does not pin', 'swift', /pin/, ({ write }) => write(archive, 'other'));
 refuses('an archive with another signature', 'swift', /invalid signature/, undefined, { SIGNATURE: 'invalid' });
 refuses('an archive built from other sources', 'swift', /apple-prepare/, ({ write, push }) => {

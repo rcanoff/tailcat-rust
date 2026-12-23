@@ -51,8 +51,11 @@ assets=()
 if [[ $product == swift ]]; then
   archive=CTailcat.xcframework.zip
   # A concurrent prepare can replace dist/. Test and publish one private copy.
-  cp "dist/$tag/$archive" "dist/$tag/$archive.sha256" "$work/" ||
-    { echo 'Run `just apple-prepare` on the signing Mac first.' >&2; exit 1; }
+  cp "dist/$tag/$archive" "dist/$tag/$archive.sha256" "$work/" || {
+    echo "Copy the original $archive and $archive.sha256 from the checkout that prepared them to dist/$tag/ here." >&2
+    echo 'Only if they are lost, run `just apple-prepare` again and merge the new checksum in a new PR.' >&2
+    exit 1
+  }
   bash apple/release.sh check "$work"
   # The Swift tests take long enough for main or the tags to change.
   selected=$tag

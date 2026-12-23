@@ -120,7 +120,7 @@ For adapted code, record its source revision, original paths, changes and licens
 
 ## Release preview
 
-With full Git history and Node.js 22.14 or newer, check which products changed since their own last release:
+With full Git history, Cargo and Node.js 22.14 or newer, check which products changed since their own last release:
 
 ```sh
 git fetch --tags origin
@@ -154,7 +154,7 @@ Merging never releases anything. A maintainer releases one product at a time, wi
 - Both environments must require a reviewer. `crates-io` must allow only `rust-v*` tags and `npm` only `npm-v*` tags. Check this before a release.
 - Keep registry tokens and the Apple private key out of the repository and GitHub.
 
-`just release <product>` needs Node.js, an authenticated `gh` and a clean, up-to-date `main` whose CI has passed. Swift also needs the signing Mac. The command fetches the release tags, checks that the product is due and takes the notes from its changelog section. It then creates the GitHub release, and that starts `release.yml` for that product only.
+`just release <product>` needs Cargo, Node.js, an authenticated `gh` and a clean, up-to-date `main` whose CI has passed. Swift also needs `jq` and the signing Mac. The command fetches the release tags, checks that the product is due and takes the notes from its changelog section. It then creates the GitHub release, and that starts `release.yml` for that product only.
 
 ### Rust
 
@@ -177,7 +177,7 @@ Merging never releases anything. A maintainer releases one product at a time, wi
 
 ### Swift
 
-1. In the release PR, set the version in `ffi/Cargo.toml` and add the changelog section. Then update that workspace's own lockfile:
+1. In the release PR, set the version in `ffi/Cargo.toml` and in the `exact:` example in `docs/ios.md`, and add the changelog section. Then update that workspace's own lockfile:
 
    ```sh
    cargo update -w --manifest-path ffi/Cargo.toml &&
@@ -186,7 +186,7 @@ Merging never releases anything. A maintainer releases one product at a time, wi
 
    If the same PR bumps Rust, finish that bump first.
 2. On the signing Mac, run `TAILCAT_SIGNING_IDENTITY="<Apple Distribution certificate fingerprint>" just apple-prepare`. It builds the optimized XCFramework, signs and timestamps it, updates `Package.swift` with the version and ZIP checksum and tests the extracted archive. Commit the manifest, not the binary.
-3. Keep `CTailcat.xcframework.zip` and `CTailcat.xcframework.zip.sha256` in `dist/vX.Y.Z/` until the release is published. That directory is outside Cargo's disposable `target/`. Signing again or repacking changes the checksum.
+3. Keep `CTailcat.xcframework.zip` and `CTailcat.xcframework.zip.sha256` in `dist/vX.Y.Z/` until the release is published. That directory is outside Cargo's disposable `target/`, but Git ignores it. To release from another worktree, copy both files unchanged into its `dist/vX.Y.Z/` instead of preparing again. Signing again or repacking changes the checksum.
 4. If any file listed in `apple/inputs.sh` changes before the release, run step 2 again and commit the new checksum. The list includes the root `Cargo.toml` and `Cargo.lock`, so a Rust version bump counts.
 5. After review, merge and wait for CI on `main`. On the signing Mac, run `just release swift`. It tests the exact signed archive against the merged sources and manifest, then publishes it with its checksum.
 6. Watch the workflow. It checks the public archive and runs the Swift tests against the download. Apps can already resolve the version by then, so a failure here needs attention at once.
@@ -197,9 +197,10 @@ First check what exists: the tag and GitHub release, then the registry. A GitHub
 
 - **No tag on GitHub:** nothing was released. Fix the cause and run `just release <product>` again. If GitHub kept a draft for that version, delete the draft first.
 - **Tag exists, but the crate or npm version is missing:** run `gh run rerun RUN_ID --failed -R rcanoff/tailcat-rust` on that tag's release run, then approve the deployment again. Do not bump the version for a temporary failure. For npm, read [the npm cases](#recover-a-failed-npm-release) first. The first npm version has no upload job to retry, so resume the [manual upload](#first-npm-release) instead.
+- **The release run is more than 30 days old:** GitHub no longer allows a rerun. If the crate or an automated npm upload is still missing, release a new patch version. Never overwrite what was published.
 - **The registry has the version, but the run failed:** the upload finished. Do not upload it again.
 - **Swift verification failed after publication:** retry a network or runner failure the same way. If the archive or its tests are wrong, release a new patch version.
-- **The signed ZIP is lost or changed before the release:** prepare it again and merge the new checksum through a PR. A rebuilt ZIP never matches the old checksum.
+- **The signed ZIP is lost or changed before the release:** look for the original pair in the worktree that prepared it. If it is gone, prepare it again and merge the new checksum through a PR. A rebuilt ZIP never matches the old checksum.
 - **The tagged commit is wrong:** leave the tag alone. Fix it in a PR and release a new patch version of that product.
 
 ### npm
@@ -285,6 +286,7 @@ Do this just before the next release. A new trust configuration must publish wit
 #### Recover a failed npm release
 
 - **Registry or network error:** run `gh run rerun RUN_ID --failed -R rcanoff/tailcat-rust` on the release run, then approve `npm-publish` again. A retry skips versions with the same integrity and valid provenance, then publishes the rest.
+- **npm jobs skipped because the variable was unset or wrong:** this is expected for the first version, so do not rerun that release. For a later version, get the owner's consent, then [check the trusted publishers and set the exact variable](#turn-on-automatic-npm-releases). `--failed` cannot start skipped jobs, so run `gh run rerun RUN_ID -R rcanoff/tailcat-rust` with the ID of the **release** run, never the `main` CI run. Then approve `npm-publish`.
 - **Uploaded version not visible yet:** npm may have accepted it. Wait until `npm view NAME@VERSION` shows it, then retry as above. This does not need a new version.
 - **Different integrity, or a visible version without provenance:** the workflow stops before uploading anything in that run. Find out who published that version. Never overwrite or unpublish it to make a retry pass; release a new patch version.
 - **Missing first version, or a newer `latest`:** the workflow also stops before any upload. Complete the first npm release for every package, or release a version higher than `latest`.
