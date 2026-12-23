@@ -10,24 +10,12 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, readFileSync, realpathSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { compare } from '../../release/version.mjs';
 import { name, platforms, version } from './packages.mjs';
 import { verify } from './verify.mjs';
 
 const repository = 'rcanoff/tailcat-rust';
 const registry = 'https://registry.npmjs.org/';
-
-/** Splits a stable X.Y.Z version into numbers and rejects anything else. */
-function parse(version) {
-  const parts = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version)?.slice(1).map(Number);
-  assert(parts?.every(Number.isSafeInteger), `${version} is not a stable version`);
-  return parts;
-}
-
-function isOlder(version, other) {
-  const [left, right] = [parse(version), parse(other)];
-  const index = left.findIndex((part, position) => part !== right[position]);
-  return index >= 0 && left[index] < right[index];
-}
 
 /** Requires the opt-in and a published stable release of `version`. */
 export function checkRelease(env, event, version) {
@@ -38,7 +26,7 @@ export function checkRelease(env, event, version) {
   assert.equal(event.release.draft, false, 'the release is a draft');
   assert.equal(event.release.prerelease, false, 'the release is a prerelease');
 
-  assert(!isOlder(version, '0.3.0'), 'versions before 0.3.0 are not published to npm');
+  assert(compare(version, '0.3.0') >= 0, 'versions before 0.3.0 are not published to npm');
   assert.equal(event.release.tag_name, `v${version}`, 'the release tag does not match the crate');
   assert.equal(env.GITHUB_REF, `refs/tags/v${version}`, 'the ref does not match the crate');
   assert.match(env.GITHUB_SHA ?? '', /^[0-9a-f]{40}$/, 'no release commit');
@@ -136,7 +124,7 @@ export async function publish(packages, approved, { request = fetch, npm = runNp
     // Publishing moves `latest`. npm's own check passes if its registry request fails.
     const latest = await lookUp(entry.name, 'latest', request);
     assert(latest, `${entry.name} has never been published`);
-    assert(isOlder(latest.version, entry.version), `${entry.name}: latest is not older than ${entry.version}`);
+    assert(compare(latest.version, entry.version) < 0, `${entry.name}: latest is not older than ${entry.version}`);
     missing.push(entry);
   }
 

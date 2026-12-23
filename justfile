@@ -74,6 +74,10 @@ apple-check:
     bash apple/build.sh check
     bash apple/test.sh target/apple/check/CTailcat.xcframework
 
+# Show which products changed since their own last release. Changes and publishes nothing.
+release-plan:
+    @node release/plan.mjs
+
 # Run on the signing Mac before committing the release PR.
 [macos]
 apple-prepare: notices
