@@ -11,10 +11,11 @@ echo "Waiting for https://github.com/rcanoff/mini-ci/actions/runs/$run ($request
 trap 'gh api -X POST "$api/runs/$run/cancel" >/dev/null || true; exit 1' INT TERM
 # A failed or cancelled private build must fail its public check, not skip it.
 while (( SECONDS < 6900 )); do
-  result=$(gh api "$api/runs/$run" --jq '[.display_title, .run_attempt, .conclusion // "pending"] | join(" ")')
+  # GitHub assigns the request title asynchronously after accepting a dispatch.
+  result=$(gh api "$api/runs/$run" --jq 'if .conclusion == null then "pending" else [.display_title, .run_attempt, .conclusion] | join(" ") end')
   case "$result" in
     "$request 1 success") echo "run=$run" >> "$GITHUB_OUTPUT"; exit 0 ;;
-    "$request 1 pending") sleep 20 ;;
+    pending) sleep 20 ;;
     *) echo "::error::Unexpected MiniCI result: $result"; exit 1 ;;
   esac
 done
