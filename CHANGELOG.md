@@ -1,5 +1,13 @@
 # Changelog
 
+## npm 0.3.0
+
+First release of [`tailcat-napi`](https://www.npmjs.com/package/tailcat-napi) for Node.js 22.14+ and Bun 1.4.2+, tested against Tailcat Go v0.8.0.
+
+- Open encrypted, authenticated TCP streams with `Client` and `Server`. Servers deny peers by default. Allow or revoke individual identities at runtime.
+- Use Node.js duplex streams with backpressure and half-close support. Cancel pending connections with an `AbortSignal`.
+- Install prebuilt add-ons for macOS and Linux (arm64 and x64, glibc 2.35+ on Linux) and Windows (x64). The package includes TypeScript declarations and supports ES modules and CommonJS.
+
 ## 0.2.1
 
 - Closing or dropping an endpoint now sends a best-effort reset for open TCP streams. Repeatedly opening and releasing Swift tunnels with the same identity could exhaust the server's eight stream slots and make the next request fail.
