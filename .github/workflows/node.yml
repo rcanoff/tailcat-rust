@@ -34,6 +34,9 @@ jobs:
       - run: cargo deny --locked --config ../deny.toml check advisories licenses sources
       - run: npm run build
       - run: npm test
+      - name: Check the release policy without contacting a registry
+        run: node --test release/*.test.mjs
+        working-directory: .
       - run: npm run typecheck
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings

@@ -118,11 +118,24 @@ Start from `main` and submit one issue per branch (`feat/<issue>-<topic>`). Link
 
 For adapted code, record its source revision, original paths, changes and license in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Preserve upstream notices and include redistribution requirements for new dependencies.
 
+## Release preview
+
+With Node.js 22.14 or newer, check which products changed since their own last release:
+
+```sh
+git fetch --tags origin
+just release-plan
+```
+
+Use a full clone, not a shallow one. The preview compares the committed `HEAD`, reads crates.io and npm without an account, and changes nothing. It exits with an error if it cannot check a product.
+
+**This is only a preview of independent releases.** The publish workflow does not support the `rust-v` and `npm-v` tags it suggests yet, so do not create them. Until it does, keep releasing with the shared tag described under [Publishing](#publishing).
+
 ## Publishing
 
 The crate and Swift package share a stable `vX.Y.Z` tag. Keep the `crates-io` GitHub environment restricted to release tags. The Trusted Publisher is `rcanoff/tailcat-rust`, workflow `release.yml`, environment `crates-io`. Neither a registry token nor an Apple private key belongs in the repository.
 
-1. In the release PR, update `Cargo.toml`, `ffi/Cargo.toml` and `CHANGELOG.md`. Run `cargo update -w --manifest-path <manifest>` for the root, `ffi`, `interop/peer`, `interop/bench` and `node` workspaces. In `node/Cargo.lock` only the `tailcat-rust` entry changes for a version bump. Leave the private Node package version alone. Check each graph with `cargo tree --locked --manifest-path <manifest>`.
+1. In the release PR, update `Cargo.toml`, `ffi/Cargo.toml` and `CHANGELOG.md`. Run `cargo update -w --manifest-path <manifest>` for the root, `ffi`, `interop/peer`, `interop/bench` and `node` workspaces. In `node/Cargo.lock` only the `tailcat-rust` entry changes for a version bump. Leave `version` and `releaseVersion` in `node/package.json` alone. Check each graph with `cargo tree --locked --manifest-path <manifest>`.
 2. On the signing Mac, run `TAILCAT_SIGNING_IDENTITY="<Apple Distribution certificate fingerprint>" just apple-prepare`. It builds the optimized XCFramework, signs and timestamps it, updates `Package.swift` with the tag and ZIP checksum and tests the extracted archive. Commit the manifest, not the binary. Keep `CTailcat.xcframework.zip` and `CTailcat.xcframework.zip.sha256` in `dist/vX.Y.Z/` through publication, outside Cargo's disposable `target/`. Signing again or repacking changes the checksum. If native inputs change, prepare again and update the PR before tagging.
 3. After review, merge and wait for CI on `main`. On the signing Mac, check out clean, up-to-date `main` and run `just release`. It checks the exact signed archive against the merged sources and manifest before publishing it and its checksum together on GitHub. Never replace an asset or move a published tag.
 4. Watch the publish workflow. It verifies the public archive and runs Swift tests against the download before publishing the Rust crate through Trusted Publishing. A tag push alone does not publish the crate.
@@ -131,7 +144,7 @@ The crate and Swift package share a stable `vX.Y.Z` tag. Keep the `crates-io` Gi
 
 npm publishing is off, and nothing has been published. Do not publish, reserve a name, configure trust or set the variable below without the owner's explicit release approval. `npm stage` is not a private dry run: it creates a public placeholder.
 
-The npm packages take their version from the root `Cargo.toml`; `node/package.json` stays private at `0.0.0`. The same GitHub release publishes them, but only if the repository variable `TAILCAT_NPM_PACKAGE` is `tailcat-napi` and the version is 0.3.0 or later. While the variable is unset, the npm jobs are skipped and the crate publishes as usual. `npm-verify` finds the successful `main` CI run for the release commit and checks its six packages. `npm-publish` then waits for approval in the protected `npm` environment and uploads those same files, never a rebuild. It publishes the platform packages first and `tailcat-napi` last.
+The npm packages take their version from `releaseVersion` in `node/package.json`, not from the crate; the private `version` stays at `0.0.0`. Keep npm publishing off for now: the workflow still expects one shared release tag. The same GitHub release publishes them, but only if the repository variable `TAILCAT_NPM_PACKAGE` is `tailcat-napi` and the version is 0.3.0 or later. While the variable is unset, the npm jobs are skipped and the crate publishes as usual. `npm-verify` finds the successful `main` CI run for the release commit and checks its six packages. `npm-publish` then waits for approval in the protected `npm` environment and uploads those same files, never a rebuild. It publishes the platform packages first and `tailcat-napi` last.
 
 **Never re-run all jobs of a `main` CI run, even if it failed.** Jobs that already uploaded packages would upload them again, and duplicates make `npm-verify` fail. Use `gh run rerun RUN_ID --failed`, which keeps the packages of the jobs that passed.
 

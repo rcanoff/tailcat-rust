@@ -1,6 +1,7 @@
 // Defines the npm packages. Packing, tests and verification share it, so it
 // must not need Cargo or installed dependencies.
 import { existsSync, readFileSync } from 'node:fs';
+import { isStable } from '../../release/version.mjs';
 
 /** Git may check text out with CRLF on Windows. Packages always contain LF. */
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -16,8 +17,11 @@ const targets = {
 
 /** The root package. */
 export const name = source.name;
-/** The crate's version. The source package keeps 0.0.0. The crate's own version line comes first. */
-export const version = /^version = "([^"]+)"$/m.exec(read('../../Cargo.toml'))[1];
+/** The version of every npm package, independent of the crate's. Source builds keep `source.version`, which no release may use. */
+export const version = source.releaseVersion;
+if (!isStable(version) || version === source.version) {
+  throw new Error(`node/package.json: releaseVersion ${version} is not a stable release version`);
+}
 export const platforms = Object.keys(targets);
 const supportedLibc =
   process.platform !== 'linux' || process.report.getReport().header.glibcVersionRuntime !== undefined;
