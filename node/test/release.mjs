@@ -48,12 +48,12 @@ function release() {
       TAILCAT_NPM_PACKAGE: 'tailcat-napi',
       GITHUB_REPOSITORY: 'rcanoff/tailcat-rust',
       GITHUB_EVENT_NAME: 'release',
-      GITHUB_REF: 'refs/tags/v1.2.3',
+      GITHUB_REF: 'refs/tags/npm-v1.2.3',
       GITHUB_SHA: sha,
     },
     event: {
       action: 'published',
-      release: { tag_name: 'v1.2.3', draft: false, prerelease: false },
+      release: { tag_name: 'npm-v1.2.3', draft: false, prerelease: false },
       repository: { full_name: 'rcanoff/tailcat-rust' },
     },
   };
@@ -61,9 +61,13 @@ function release() {
 function releaseOf(version) {
   const input = release();
   input.version = version;
-  input.env.GITHUB_REF = `refs/tags/v${version}`;
-  input.event.release.tag_name = `v${version}`;
+  input.env.GITHUB_REF = `refs/tags/npm-v${version}`;
+  input.event.release.tag_name = `npm-v${version}`;
   return input;
+}
+function retag({ env, event }, tag) {
+  env.GITHUB_REF = `refs/tags/${tag}`;
+  event.release.tag_name = tag;
 }
 const check = ({ env, event, version }) => checkRelease(env, event, version);
 
@@ -87,11 +91,16 @@ for (const [label, reason, change] of [
   ['unknown draft state', /draft/, ({ event }) => delete event.release.draft],
   ['prerelease', /prerelease/, ({ event }) => (event.release.prerelease = true)],
   ['unknown prerelease state', /prerelease/, ({ event }) => delete event.release.prerelease],
-  ['tag of another version', /tag/, ({ event }) => (event.release.tag_name = 'v1.2.4')],
-  ['tag without a prefix', /tag/, ({ event }) => (event.release.tag_name = '1.2.3')],
-  ['branch ref', /ref/, ({ env }) => (env.GITHUB_REF = 'refs/heads/v1.2.3')],
-  ['ref of another tag', /ref/, ({ env }) => (env.GITHUB_REF = 'refs/tags/v1.2.4')],
-  ['crate of another version', /tag/, (input) => (input.version = '1.2.4')],
+  ['Swift release', /tag .* npm version/, (input) => retag(input, 'v1.2.3')],
+  ['Rust release', /tag .* npm version/, (input) => retag(input, 'rust-v1.2.3')],
+  ['tag of another version', /tag .* npm version/, (input) => retag(input, 'npm-v1.2.4')],
+  ['tag without a prefix', /tag .* npm version/, (input) => retag(input, '1.2.3')],
+  ['branch ref', /ref .* npm version/, ({ env }) => (env.GITHUB_REF = 'refs/heads/npm-v1.2.3')],
+  ['abbreviated ref', /ref .* npm version/, ({ env }) => (env.GITHUB_REF = 'npm-v1.2.3')],
+  ['ref of another tag', /ref .* npm version/, ({ env }) => (env.GITHUB_REF = 'refs/tags/npm-v1.2.4')],
+  ['ref of a Swift tag', /ref .* npm version/, ({ env }) => (env.GITHUB_REF = 'refs/tags/v1.2.3')],
+  ['ref of a Rust tag', /ref .* npm version/, ({ env }) => (env.GITHUB_REF = 'refs/tags/rust-v1.2.3')],
+  ['packages of another version', /tag .* npm version/, (input) => (input.version = '1.2.4')],
   ['no commit', /commit/, ({ env }) => delete env.GITHUB_SHA],
   ['abbreviated commit', /commit/, ({ env }) => (env.GITHUB_SHA = 'aaaaaaa')],
 ]) {

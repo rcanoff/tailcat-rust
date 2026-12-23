@@ -17,7 +17,7 @@ import { verify } from './verify.mjs';
 const repository = 'rcanoff/tailcat-rust';
 const registry = 'https://registry.npmjs.org/';
 
-/** Requires the opt-in and a published stable release of `version`. */
+/** Requires the opt-in and a published stable npm release of `version`. */
 export function checkRelease(env, event, version) {
   assert.equal(env.TAILCAT_NPM_PACKAGE, name, 'npm publishing is not enabled for this package');
   assert.equal(env.GITHUB_REPOSITORY, repository, 'wrong repository');
@@ -27,8 +27,9 @@ export function checkRelease(env, event, version) {
   assert.equal(event.release.prerelease, false, 'the release is a prerelease');
 
   assert(compare(version, '0.3.0') >= 0, 'versions before 0.3.0 are not published to npm');
-  assert.equal(event.release.tag_name, `v${version}`, 'the release tag does not match the crate');
-  assert.equal(env.GITHUB_REF, `refs/tags/v${version}`, 'the ref does not match the crate');
+  const tag = `npm-v${version}`;
+  assert.equal(event.release.tag_name, tag, 'the release tag does not match the npm version');
+  assert.equal(env.GITHUB_REF, `refs/tags/${tag}`, 'the ref does not match the npm version');
   assert.match(env.GITHUB_SHA ?? '', /^[0-9a-f]{40}$/, 'no release commit');
 }
 

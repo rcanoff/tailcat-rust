@@ -120,47 +120,125 @@ For adapted code, record its source revision, original paths, changes and licens
 
 ## Release preview
 
-With Node.js 22.14 or newer, check which products changed since their own last release:
+With full Git history, Cargo and Node.js 22.14 or newer, check which products changed since their own last release:
 
 ```sh
 git fetch --tags origin
 just release-plan
 ```
 
-Use a full clone, not a shallow one. The preview compares the committed `HEAD`, reads crates.io and npm without an account, and changes nothing. It exits with an error if it cannot check a product.
+The preview compares the committed `HEAD`, reads crates.io and npm without an account, and changes nothing. It exits with an error if it cannot check a product. Each product has its own starting point:
 
-**Do not release until [the cutover](https://github.com/rcanoff/tailcat-rust/issues/67).** `v0.2.1` is the last shared release. The workflow below does not yet support the new tags.
+- **Rust:** the highest stable version on crates.io.
+- **Swift:** the highest plain `vX.Y.Z` tag, which is what SwiftPM resolves.
+- **npm:** the `latest` version of `tailcat-napi`. Until the first npm release, it is `v0.2.1`, the last tag that Rust and Swift shared.
+
+A change to the shared transport can make all three due. Releasing one leaves the others due until each has its own release. Tests, CI, general documentation and version bumps alone make nothing due. If a file mixes shipped code and tests, any edit to it counts.
+
+The preview can ask for a higher version while an earlier upload is unfinished: a tag uses up its version even if the registry never received it. [Retry that release](#recover-a-failed-release) before you choose a new version.
 
 ## Publishing
 
-The crate and Swift package share a stable `vX.Y.Z` tag. Keep the `crates-io` GitHub environment restricted to release tags. The Trusted Publisher is `rcanoff/tailcat-rust`, workflow `release.yml`, environment `crates-io`. Neither a registry token nor an Apple private key belongs in the repository.
+Merging never releases anything. A maintainer releases one product at a time, with the owner's approval. There is no command for all three and no default product.
 
-1. In the release PR, update `Cargo.toml`, `ffi/Cargo.toml` and `CHANGELOG.md`. Run `cargo update -w --manifest-path <manifest>` for the root, `ffi`, `interop/peer`, `interop/bench` and `node` workspaces. In `node/Cargo.lock` only the `tailcat-rust` entry changes for a version bump. Leave `version` and `releaseVersion` in `node/package.json` alone. Check each graph with `cargo tree --locked --manifest-path <manifest>`.
-2. On the signing Mac, run `TAILCAT_SIGNING_IDENTITY="<Apple Distribution certificate fingerprint>" just apple-prepare`. It builds the optimized XCFramework, signs and timestamps it, updates `Package.swift` with the tag and ZIP checksum and tests the extracted archive. Commit the manifest, not the binary. Keep `CTailcat.xcframework.zip` and `CTailcat.xcframework.zip.sha256` in `dist/vX.Y.Z/` through publication, outside Cargo's disposable `target/`. Signing again or repacking changes the checksum. If native inputs change, prepare again and update the PR before tagging.
-3. After review, merge and wait for CI on `main`. On the signing Mac, check out clean, up-to-date `main` and run `just release`. It checks the exact signed archive against the merged sources and manifest before publishing it and its checksum together on GitHub. Never replace an asset or move a published tag.
-4. Watch the publish workflow. It verifies the public archive and runs Swift tests against the download before publishing the Rust crate through Trusted Publishing. A tag push alone does not publish the crate.
+| Product | Version | Tag | Changelog heading | Command | GitHub environment |
+|---|---|---|---|---|---|
+| Rust | `Cargo.toml` | `rust-vX.Y.Z` | `## Rust X.Y.Z` | `just release rust` | `crates-io` |
+| Swift | `ffi/Cargo.toml` | `vX.Y.Z` | `## Swift X.Y.Z` | `just release swift` | none; signed on a Mac |
+| npm | `releaseVersion` in `node/package.json` | `npm-vX.Y.Z` | `## npm X.Y.Z` | `just release npm` | `npm` |
+
+- Bump only the product you are releasing. The three versions do not have to match.
+- Describe a shared change under each product that ships it. Leave the older shared changelog sections alone.
+- Never create or push a release tag by hand. SwiftPM offers a plain `vX.Y.Z` tag to apps at once, and a tag without a GitHub release does not start the workflow.
+- Never move a published tag or replace a release asset.
+- Both environments must require a reviewer. `crates-io` must allow only `rust-v*` tags and `npm` only `npm-v*` tags. Check this before a release.
+- Keep registry tokens and the Apple private key out of the repository and GitHub.
+
+`just release <product>` needs Cargo, Node.js, an authenticated `gh` and a clean, up-to-date `main` whose CI has passed. Swift also needs `jq` and the signing Mac. The command fetches the release tags, checks that the product is due and takes the notes from its changelog section. It then creates the GitHub release, and that starts `release.yml` for that product only.
+
+### Rust
+
+1. In the release PR, set the version in `Cargo.toml` and add the changelog section. The other workspaces record the crate's version too, so update and check every lockfile:
+
+   ```sh
+   (
+     set -eu
+     for manifest in Cargo.toml ffi/Cargo.toml interop/peer/Cargo.toml interop/bench/Cargo.toml node/Cargo.toml; do
+       cargo update -w --manifest-path "$manifest"
+       cargo tree --locked --manifest-path "$manifest" > /dev/null
+     done
+   )
+   ```
+
+   Only the `tailcat-rust` version should change in the lockfiles. This does not make Swift or npm due and needs no `just apple-prepare`. The exception is a signed Swift archive that is not released yet: it no longer matches its inputs, so [prepare it again](#swift).
+2. After review, merge and wait for CI on `main`. Run `just release rust`.
+3. Approve the `crates-io` deployment. The workflow publishes the crate through Trusted Publishing: repository `rcanoff/tailcat-rust`, workflow `release.yml`, environment `crates-io`.
+4. Check that crates.io shows the new version.
+
+### Swift
+
+1. In the release PR, set the version in `ffi/Cargo.toml` and in the `exact:` example in `docs/ios.md`, and add the changelog section. Then update that workspace's own lockfile:
+
+   ```sh
+   cargo update -w --manifest-path ffi/Cargo.toml &&
+     cargo tree --locked --manifest-path ffi/Cargo.toml > /dev/null
+   ```
+
+   If the same PR bumps Rust, finish that bump first.
+2. On the signing Mac, run `TAILCAT_SIGNING_IDENTITY="<Apple Distribution certificate fingerprint>" just apple-prepare`. It builds the optimized XCFramework, signs and timestamps it, updates `Package.swift` with the version and ZIP checksum and tests the extracted archive. Commit the manifest, not the binary.
+3. Keep `CTailcat.xcframework.zip` and `CTailcat.xcframework.zip.sha256` in `dist/vX.Y.Z/` until the release is published. That directory is outside Cargo's disposable `target/`, but Git ignores it. To release from another worktree, copy both files unchanged into its `dist/vX.Y.Z/` instead of preparing again. Signing again or repacking changes the checksum.
+4. If any file listed in `apple/inputs.sh` changes before the release, run step 2 again and commit the new checksum. The list includes the root `Cargo.toml` and `Cargo.lock`, so a Rust version bump counts.
+5. After review, merge and wait for CI on `main`. On the signing Mac, run `just release swift`. It tests the exact signed archive against the merged sources and manifest, then publishes it with its checksum.
+6. Watch the workflow. It checks the public archive and runs the Swift tests against the download. Apps can already resolve the version by then, so a failure here needs attention at once.
+
+### Recover a failed release
+
+First check what exists: the tag and GitHub release, then the registry. A GitHub release does not prove that the registry upload finished.
+
+If a broken version is already the product's baseline, fix the shipped input that caused the problem in a reviewed PR (for example, correct the Swift build in `apple/build.sh`). A version bump, a new signature or a new checksum alone cannot make another release eligible.
+
+- **No tag on GitHub:** nothing was released. Fix the cause and run `just release <product>` again. If GitHub kept a draft for that version, delete the draft first.
+- **Tag exists, but the crate or npm version is missing:** run `gh run rerun RUN_ID --failed -R rcanoff/tailcat-rust` on that tag's release run, then approve the deployment again. Do not bump the version for a temporary failure. For npm, read [the npm cases](#recover-a-failed-npm-release) first. The first npm version has no upload job to retry, so resume the [manual upload](#first-npm-release) instead.
+- **The release run is more than 30 days old:** GitHub no longer allows a rerun. If the crate or an automated npm upload is still missing, release a new patch version. Never overwrite what was published.
+- **The registry has the version, but the run failed:** the upload finished. Do not upload it again.
+- **Swift verification failed after publication:** retry a network or runner failure the same way. If the archive or its tests are wrong, release a new patch version.
+- **The signed ZIP is lost or changed before the release:** look for the original pair in the worktree that prepared it. If it is gone, prepare it again and merge the new checksum through a PR. A rebuilt ZIP never matches the old checksum.
+- **The tagged commit is wrong:** leave the tag alone. Fix it in a PR and release a new patch version of that product.
 
 ### npm
 
-npm publishing is off, and nothing has been published. Do not publish, reserve a name, configure trust or set the variable below without the owner's explicit release approval. `npm stage` is not a private dry run: it creates a public placeholder.
+**npm publishing is off, and nothing has been published.** Do not run `just release npm`, publish, reserve a name, configure trust or set the variable below without the owner's explicit approval. `npm stage` is not a private dry run: it creates a public placeholder.
 
-The npm packages take their version from `releaseVersion` in `node/package.json`, not from the crate; the private `version` stays at `0.0.0`. Keep npm publishing off for now: the workflow still expects one shared release tag. The same GitHub release publishes them, but only if the repository variable `TAILCAT_NPM_PACKAGE` is `tailcat-napi` and the version is 0.3.0 or later. While the variable is unset, the npm jobs are skipped and the crate publishes as usual. `npm-verify` finds the successful `main` CI run for the release commit and checks its six packages. `npm-publish` then waits for approval in the protected `npm` environment and uploads those same files, never a rebuild. It publishes the platform packages first and `tailcat-napi` last.
+All six npm packages take their version from `releaseVersion` in `node/package.json`. The private `version` stays at `0.0.0`. The first npm version must be 0.3.0 or later.
+
+To prepare a release, set `releaseVersion` and add the changelog section in a PR. CI builds the packages with that version, so it must be merged before the release. A version bump changes no Cargo file. After review, merge and wait for CI on `main`.
+
+The workflow publishes to npm only for an `npm-vX.Y.Z` release and only if the repository variable `TAILCAT_NPM_PACKAGE` is exactly `tailcat-napi`. While the variable is unset, the npm jobs are skipped. Rust and Swift releases do not depend on it. `npm-verify` finds the successful `main` CI run for the release commit and checks its six packages. `npm-publish` then waits for approval in the protected `npm` environment and uploads those same files, never a rebuild. It publishes the platform packages first and `tailcat-napi` last.
 
 **Never re-run all jobs of a `main` CI run, even if it failed.** Jobs that already uploaded packages would upload them again, and duplicates make `npm-verify` fail. Use `gh run rerun RUN_ID --failed`, which keeps the packages of the jobs that passed.
 
 #### First npm release
 
-Wait for the independent npm release workflow and explicit owner approval. Do not use the shared release steps above for npm.
+npm cannot trust the workflow until the packages exist, so the owner uploads the first version by hand. Leave `TAILCAT_NPM_PACKAGE` unset until that is done.
 
-**Verify.** In a clean checkout of the release tag, run this from the repository root with the real tag. It stops unless the checkout matches the tag on GitHub, exactly one `main` CI run succeeded for that commit, that run has one unexpired artifact for each platform, and all six packages are valid:
+**Prepare the PR.** Follow the steps above. In the same PR, remove the "Not released yet" notice from `node/README.md`. The packages ship that file as it is, so otherwise the first public version would say that it is not available on npm.
+
+**Create the release.** With the owner's explicit approval, run `just release npm`. It creates the `npm-vX.Y.Z` tag and GitHub release but uploads nothing to npm.
+
+**Wait for the workflow.** The `preflight` job of the `npm-vX.Y.Z` release run must succeed before you upload anything. It compares the tag with what npm already has, so an upload during the check can make it fail. If it fails for a temporary reason, re-run it and wait again.
+
+**Verify.** Fetch the tags and check out the new tag in a clean, full clone. Run this from the repository root with the real version. It stops unless the checkout matches the tag on GitHub, the tag is an eligible npm release of that version, exactly one `main` CI run succeeded for that commit, that run has one unexpired artifact for each platform, and all six packages are valid:
 
 ```sh
 (
   set -eu
-  tag=vX.Y.Z
+  version=X.Y.Z
+  tag="npm-v$version"
   sha=$(gh api "repos/rcanoff/tailcat-rust/commits/tags/$tag" --jq .sha)
   test "$(git rev-parse HEAD)" = "$sha"
   test -z "$(git status --porcelain)"
+  # Also checks that releaseVersion matches the tag and is 0.3.0 or later.
+  test "$(node release/plan.mjs check "$tag")" = npm
   run=$(gh run list -R rcanoff/tailcat-rust --workflow ci.yml --branch main --event push \
     --commit "$sha" --status success --json databaseId \
     --jq 'if length == 1 then .[0].databaseId else error("expected one successful main CI run") end')
@@ -177,7 +255,7 @@ Wait for the independent npm release workflow and explicit owner approval. Do no
 )
 ```
 
-**Upload.** Continue only if the last line says `Verified:`. Keep that directory until the release is complete. Give every npm command below, including login and logout, `--registry=https://registry.npmjs.org/ --@rcanoff:registry=https://registry.npmjs.org/`.
+**Upload.** Continue only if the last line says `Verified:` and every package above it has the version you are releasing. Keep that directory until the release is complete. Give every npm command below, including login and logout, `--registry=https://registry.npmjs.org/ --@rcanoff:registry=https://registry.npmjs.org/`.
 
 1. Run `npm login`, then check the account with `npm whoami`.
 2. Take the packages one at a time, in the order that `verify.mjs` printed, with the root package last. Type the full path of each archive in its `npm-PLATFORM` directory; the root is in `npm-linux-x64-gnu`. Run `npm publish ARCHIVE --access=public --ignore-scripts`.
@@ -201,17 +279,18 @@ These first versions have no provenance, so the workflow never accepts them. Aut
 
 Do this just before the next release. A new trust configuration must publish within [two days](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry); after that, delete and recreate it.
 
-1. Check that the `npm` GitHub environment still requires a reviewer and only allows `v*` tags.
+1. Check that the `npm` GitHub environment still requires a reviewer and only allows `npm-v*` tags.
 2. On all six packages, add a GitHub Actions trusted publisher: owner `rcanoff`, repository `tailcat-rust`, workflow `release.yml`, environment `npm`. Explicitly allow direct `npm publish`, not only the default staging. No npm token belongs in GitHub.
 3. Run `gh variable set TAILCAT_NPM_PACKAGE -R rcanoff/tailcat-rust --body tailcat-napi`.
-4. Follow the [shared release steps](#publishing), then approve `npm-publish`.
+4. Prepare the next version as [described above](#npm). With the owner's approval, run `just release npm`, then approve `npm-publish`.
 5. Install the new version in an empty project with npm and with Bun. Run `npm audit signatures` in the npm project.
 
 #### Recover a failed npm release
 
-- **Registry or network error:** run `gh run rerun RUN_ID --failed` on the release run. Do not re-run all jobs, which would repeat the crate upload. A retry skips versions with the same integrity and valid provenance, then publishes the rest.
+- **Registry or network error:** run `gh run rerun RUN_ID --failed -R rcanoff/tailcat-rust` on the release run, then approve `npm-publish` again. A retry skips versions with the same integrity and valid provenance, then publishes the rest.
+- **npm jobs skipped because the variable was unset or wrong:** this is expected for the first version, so do not rerun that release. For a later version, get the owner's consent, then [check the trusted publishers and set the exact variable](#turn-on-automatic-npm-releases). `--failed` cannot start skipped jobs, so run `gh run rerun RUN_ID -R rcanoff/tailcat-rust` with the ID of the **release** run, never the `main` CI run. Then approve `npm-publish`.
 - **Uploaded version not visible yet:** npm may have accepted it. Wait until `npm view NAME@VERSION` shows it, then retry as above. This does not need a new version.
 - **Different integrity, or a visible version without provenance:** the workflow stops before uploading anything in that run. Find out who published that version. Never overwrite or unpublish it to make a retry pass; release a new patch version.
 - **Missing first version, or a newer `latest`:** the workflow also stops before any upload. Complete the first npm release for every package, or release a version higher than `latest`.
 - **CI packages expired after 90 days, or duplicated because someone re-ran all jobs:** leave them as they are and release a new patch version. Do not delete duplicates or rebuild packages for an existing version.
-- **Stop npm releases:** reject the pending `npm` deployment and run `gh variable delete TAILCAT_NPM_PACKAGE -R rcanoff/tailcat-rust`. Crate releases continue.
+- **Stop npm releases:** reject the pending `npm` deployment and run `gh variable delete TAILCAT_NPM_PACKAGE -R rcanoff/tailcat-rust`. Rust and Swift releases continue.

@@ -83,7 +83,8 @@ release-plan:
 apple-prepare: notices
     bash apple/release.sh prepare
 
-# Publish the exact signed ZIP reviewed in the release PR.
-[macos]
-release:
-    bash apple/release.sh publish
+# Create the GitHub release of one product: rust, swift or npm. This starts its publish workflow.
+[unix]
+[positional-arguments]
+release +product:
+    @bash release/create.sh "$@"

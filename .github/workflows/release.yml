@@ -1,4 +1,4 @@
-name: Publish to crates.io
+name: Release
 
 on:
   release:
@@ -7,17 +7,29 @@ on:
 permissions: {}
 
 jobs:
-  verify:
-    # The first upload must happen before crates.io can trust this workflow.
+  # Finds the one product that this release is for. Only the jobs of that product run.
+  preflight:
     if: >-
       github.repository == 'rcanoff/tailcat-rust' &&
-      github.event.release.tag_name != 'v0.1.0' &&
+      !github.event.release.draft &&
       !github.event.release.prerelease
-    runs-on: macos-26-intel
+    runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    outputs:
+      product: ${{ steps.plan.outputs.product }}
     steps:
+      # GitHub expressions ignore case, so compare exactly here.
+      - name: Require a release tag of this repository
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != 'rcanoff/tailcat-rust' || "$GITHUB_REF" != "refs/tags/$TAG" ]]; then
+            echo '::error::This event is not for a release tag of rcanoff/tailcat-rust.'
+            exit 1
+          fi
+      # Keep this before the checkout. Nothing from an untested commit may run.
       - name: Require successful main CI for the release commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -32,6 +44,29 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
+          # The plan compares releases, so it needs the full history and all tags.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - name: Require a tag on this commit for a product that is due for release
+        id: plan
+        run: |
+          product=$(node release/plan.mjs check "$TAG")
+          echo "product=$product" >> "$GITHUB_OUTPUT"
+
+  swift-verify:
+    needs: preflight
+    if: needs.preflight.outputs.product == 'swift'
+    runs-on: macos-26-intel
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify the tag, archive signature, source inputs and SwiftPM checksum
         env:
@@ -40,8 +75,9 @@ jobs:
       - name: Resolve and test the published Swift package
         run: swift test -Xswiftc -warnings-as-errors
 
-  publish:
-    needs: verify
+  rust-publish:
+    needs: preflight
+    if: needs.preflight.outputs.product == 'rust'
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
@@ -59,9 +95,10 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   npm-verify:
-    needs: verify
+    needs: preflight
     # Off until the owner approves npm releases and sets this variable to the package name.
-    if: vars.TAILCAT_NPM_PACKAGE != ''
+    # A name that differs only in case gets past this, but the first script rejects it.
+    if: needs.preflight.outputs.product == 'npm' && vars.TAILCAT_NPM_PACKAGE == 'tailcat-napi'
     runs-on: ubuntu-latest
     permissions:
       actions: read
