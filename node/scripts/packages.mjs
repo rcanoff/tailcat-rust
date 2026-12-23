@@ -34,11 +34,11 @@ export const binaryName = (suffix) => `@rcanoff/${name}-${suffix}`;
 export const archive = (packageName) => `${packageName.replace('@', '').replace('/', '-')}-${version}.tgz`;
 
 function manifest(packageName) {
-  const { description, license, repository, engines, type, exports } = source;
+  const { description, keywords, license, repository, engines, type, exports } = source;
   const common = { name: packageName, version, license, repository, engines };
   if (packageName === name) {
     const optionalDependencies = Object.fromEntries(platforms.map((suffix) => [binaryName(suffix), version]));
-    return { ...common, description, type, exports, optionalDependencies };
+    return { ...common, description, keywords, type, exports, optionalDependencies };
   }
   const suffix = platforms.find((candidate) => binaryName(candidate) === packageName);
   return { ...common, description: `Native add-on of ${name} for ${suffix}`, ...targets[suffix] };
