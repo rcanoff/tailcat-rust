@@ -425,6 +425,8 @@ function setVersion(directory, changed) {
 const packages = { [name]: await unpack(name), [native]: await unpack(native) };
 const { [name]: root, [native]: binary } = packages;
 for (const [packageName, contents] of Object.entries(packages)) checkPackage(packageName, contents);
+assert(root.manifest.keywords?.includes('tailcat'), 'the main package is missing its Tailcat search keyword');
+assert.equal(binary.manifest.keywords, undefined, 'the add-on should not advertise the main package’s keywords');
 assert.deepEqual(
   root.manifest.optionalDependencies,
   Object.fromEntries(platforms.map((suffix) => [binaryName(suffix), version])),

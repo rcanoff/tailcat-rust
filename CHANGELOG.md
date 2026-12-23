@@ -1,5 +1,10 @@
 # Changelog
 
+## npm 0.3.1
+
+- Add npm search keywords to [`tailcat-napi`](https://www.npmjs.com/package/tailcat-napi). The API and transport are unchanged.
+- Publish the package and all five native add-ons with npm provenance linking them to the GitHub release workflow.
+
 ## npm 0.3.0
 
 First release of [`tailcat-napi`](https://www.npmjs.com/package/tailcat-napi) for Node.js 22.14+ and Bun 1.4.2+, tested against Tailcat Go v0.8.0.
