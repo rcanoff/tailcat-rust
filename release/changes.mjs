@@ -2,9 +2,10 @@
 import { execFileSync } from 'node:child_process';
 
 const shared =
-  /^(src\/|\.cargo\/|(build\.rs|Cargo\.(toml|lock)|rust-toolchain\.toml|LICENSE|THIRD_PARTY_NOTICES\.md|DEPENDENCY_LICENSES\.txt)$)/;
+  /^(src\/|\.cargo\/|(build\.rs|Cargo\.toml|rust-toolchain\.toml|LICENSE|THIRD_PARTY_NOTICES\.md|DEPENDENCY_LICENSES\.txt)$)/;
 const own = new Map([
-  ['rust', /^examples\//],
+  // The bindings resolve the same crate with their own workspace lockfiles.
+  ['rust', /^(Cargo\.lock$|examples\/)/],
   ['swift', /^(apple\/Sources\/|ffi\/|(apple\/(build|inputs)\.sh|Package\.swift)$)/],
   ['npm', /^node\//],
 ]);

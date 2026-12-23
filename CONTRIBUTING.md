@@ -129,7 +129,7 @@ just release-plan
 
 Use a full clone, not a shallow one. The preview compares the committed `HEAD`, reads crates.io and npm without an account, and changes nothing. It exits with an error if it cannot check a product.
 
-**This is only a preview of independent releases.** The publish workflow does not support the `rust-v` and `npm-v` tags it suggests yet, so do not create them. Until it does, keep releasing with the shared tag described under [Publishing](#publishing).
+**Do not release until [the cutover](https://github.com/rcanoff/tailcat-rust/issues/67).** `v0.2.1` is the last shared release. The workflow below does not yet support the new tags.
 
 ## Publishing
 
@@ -150,7 +150,7 @@ The npm packages take their version from `releaseVersion` in `node/package.json`
 
 #### First npm release
 
-npm can only trust a workflow for a package that already exists, so the owner uploads the first version by hand. In the release PR, remove the "Not released yet" note from `node/README.md`, which ships in the package. Keep the variable unset and publish a stable release, 0.3.0 or later, with the [shared release steps](#publishing).
+Wait for the independent npm release workflow and explicit owner approval. Do not use the shared release steps above for npm.
 
 **Verify.** In a clean checkout of the release tag, run this from the repository root with the real tag. It stops unless the checkout matches the tag on GitHub, exactly one `main` CI run succeeded for that commit, that run has one unexpired artifact for each platform, and all six packages are valid:
 

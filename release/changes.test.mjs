@@ -94,7 +94,7 @@ after(() => {
 
 test('shared inputs change every product', () => {
   const files = [
-    '.cargo/config.toml', 'Cargo.lock', 'Cargo.toml', 'DEPENDENCY_LICENSES.txt', 'LICENSE',
+    '.cargo/config.toml', 'Cargo.toml', 'DEPENDENCY_LICENSES.txt', 'LICENSE',
     'THIRD_PARTY_NOTICES.md', 'build.rs', 'rust-toolchain.toml', 'src/derp.rs', 'src/stream/limits.rs',
   ];
   commit(Object.fromEntries(files.map((path) => [path, 'changed\n'])));
@@ -103,7 +103,7 @@ test('shared inputs change every product', () => {
 
 test('each distribution has its own inputs', () => {
   const own = {
-    rust: ['examples/client.rs', 'examples/common/mod.rs'],
+    rust: ['Cargo.lock', 'examples/client.rs', 'examples/common/mod.rs'],
     swift: [
       'Package.swift', 'apple/Sources/Tailcat/TailcatClient.swift', 'apple/build.sh', 'apple/inputs.sh',
       'ffi/BINDING_LICENSES.txt', 'ffi/Cargo.lock', 'ffi/Cargo.toml', 'ffi/build.rs', 'ffi/include/CTailcat.h',
@@ -221,7 +221,7 @@ for (const [label, path, text, expected] of [
   ['a dependency table version', 'Cargo.toml', versioned['Cargo.toml'].replace('"0.4"', '"0.5"'), shared],
   ['the minimum Rust version', 'ffi/Cargo.toml', versioned['ffi/Cargo.toml'].replace('1.100.1', '1.101.0'), only('swift')],
   ['a binding dependency', 'node/Cargo.toml', manifest('tailcat-node', '0.0.1', 'napi = "3"'), only('npm')],
-  ['a locked dependency', 'Cargo.lock', lock([['tailcat-rust', '0.3.0'], ['tokio', '1.0.1', registry]]), shared],
+  ['a locked crate dependency', 'Cargo.lock', lock([['tailcat-rust', '0.3.0'], ['tokio', '1.0.1', registry]]), only('rust')],
   [
     'a locked binding dependency', 'ffi/Cargo.lock',
     lock([['tailcat-ffi', '0.4.0'], ['tailcat-rust', '0.3.0'], ['tokio', '1.0.1', registry]]), only('swift'),
