@@ -207,7 +207,7 @@ If a broken version is already the product's baseline, fix the shipped input tha
 
 ### npm
 
-**npm publishing is off, and nothing has been published.** Do not run `just release npm`, publish, reserve a name, configure trust or set the variable below without the owner's explicit approval. `npm stage` is not a private dry run: it creates a public placeholder.
+**Get the owner's explicit approval** before running `just release npm`, publishing, reserving a name, configuring trust or enabling the workflow. `npm stage` is not a private dry run: it creates a public placeholder.
 
 All six npm packages take their version from `releaseVersion` in `node/package.json`. The private `version` stays at `0.0.0`. The first npm version must be 0.3.0 or later.
 
@@ -221,7 +221,7 @@ The workflow publishes to npm only for an `npm-vX.Y.Z` release and only if the r
 
 npm cannot trust the workflow until the packages exist, so the owner uploads the first version by hand. Leave `TAILCAT_NPM_PACKAGE` unset until that is done.
 
-**Prepare the PR.** Follow the steps above. In the same PR, remove the "Not released yet" notice from `node/README.md`. The packages ship that file as it is, so otherwise the first public version would say that it is not available on npm.
+**Prepare the PR.** Follow the steps above. Check the install instructions in `node/README.md`: the public package ships that file unchanged.
 
 **Create the release.** With the owner's explicit approval, run `just release npm`. It creates the `npm-vX.Y.Z` tag and GitHub release but uploads nothing to npm.
 

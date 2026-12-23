@@ -1,7 +1,7 @@
 {
   "name": "tailcat-napi",
   "version": "0.0.0",
-  "releaseVersion": "0.2.1",
+  "releaseVersion": "0.3.0",
   "private": true,
   "description": "Encrypted, authenticated TCP streams for Node.js and Bun, powered by Rust and compatible with Go Tailcat",
   "license": "BSD-3-Clause",
