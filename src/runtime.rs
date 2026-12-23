@@ -213,9 +213,9 @@ struct Link {
     // A listening smoltcp socket has no remote endpoint until it accepts its
     // SYN. Remember the intended flow now to deduplicate retransmissions.
     flow: (IpEndpoint, IpEndpoint),
-    // Highest sequence sent, and the peer's last bounded (RCV.NXT, zero window).
+    // Highest sequence sent, and the peer's last bounded (RCV.NXT, advertised window).
     sent_end: Option<TcpSeqNumber>,
-    peer_window: Option<(TcpSeqNumber, bool)>,
+    peer_window: Option<(TcpSeqNumber, u16)>,
     pipe: Stream,
     tail: VecDeque<u8>,
     pending: Option<(Stream, Delivery)>,
@@ -1132,10 +1132,21 @@ impl Actor {
             // flow's sent range. smoltcp alone advances the send queue.
             if let Some(end) = link.sent_end
                 && ack <= end
-                && ack >= end - socket.send_queue()
                 && link.peer_window.is_none_or(|(old, _)| ack >= old)
             {
-                link.peer_window = Some((ack, tcp.window_len == 0));
+                // smoltcp 0.14 loses the FIN retransmit timer on the third
+                // duplicate ACK with no payload left (smoltcp-rs/smoltcp#1276).
+                // FIN consumes one sequence number but isn't in send_queue().
+                let fin_only = ack + 1 == end
+                    && matches!(socket.state(), State::FinWait1 | State::Closing)
+                    && socket.send_queue() == 0;
+                let window = (ack, tcp.window_len);
+                if fin_only && tcp.is_empty() && link.peer_window == Some(window) {
+                    return;
+                }
+                if fin_only || ack >= end - socket.send_queue() {
+                    link.peer_window = Some(window);
+                }
             }
             if link.recover_by.is_some() {
                 let idle = tcp.control == TcpControl::None
@@ -1276,8 +1287,8 @@ impl Actor {
                 // before that cursor. At zero only RCV.NXT is acceptable
                 // (RFC 9293 §3.10.7.4). Fix only SEQ on pure ACKs.
                 if tcp.segment_len() == 0 {
-                    if let Some((next, closed)) = link.peer_window
-                        && (closed || tcp.seq_number() < next)
+                    if let Some((next, window)) = link.peer_window
+                        && (window == 0 || tcp.seq_number() < next)
                         && tcp.ack()
                         && !tcp.rst()
                         && tcp.seq_number() != next
@@ -2189,6 +2200,100 @@ mod tests {
         forward(&mut client, &mut server, 70002);
         forward(&mut server, &mut client, 70003);
         assert_eq!(remote.read_u8().await.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn a_lost_fin_is_retransmitted() {
+        recover_lost_fin(0, false, None).await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_acks_cannot_strand_a_lost_fin_before_a_reply() {
+        recover_lost_fin(3, false, None).await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_acks_cannot_strand_a_lost_fin_when_both_writers_close() {
+        recover_lost_fin(3, true, None).await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_acks_after_a_window_update_cannot_strand_a_lost_fin() {
+        // The first ACK changes the advertised window. The next three repeat it.
+        recover_lost_fin(4, false, Some(1024)).await;
+    }
+
+    async fn recover_lost_fin(ack_count: i64, crossed: bool, window: Option<u16>) {
+        use futures_util::FutureExt;
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let mut remote = listener.try_accept().unwrap();
+
+        // Acknowledge the request, then lose only the standalone FIN.
+        app.write_u8(7).await.unwrap();
+        client.poll_tcp(SmolInstant::from_millis(5));
+        let request = client.device.outgoing.pop_front().unwrap();
+        server.receive_ip(client.key.public_key(), &request);
+        forward(&mut server, &mut client, 6);
+        client.poll_tcp(SmolInstant::from_millis(7));
+        app.shutdown().await.unwrap();
+        client.poll_tcp(SmolInstant::from_millis(8));
+        let lost = client.device.outgoing.pop_front().unwrap();
+        let fin = TcpPacket::new_checked(&lost[40..]).unwrap();
+        assert!(fin.fin() && fin.payload().is_empty());
+
+        if crossed {
+            remote.write_u8(42).await.unwrap();
+            remote.shutdown().await.unwrap();
+            forward(&mut server, &mut client, 9);
+            client.poll_tcp(SmolInstant::from_millis(10));
+        }
+        // Repeated data elicits duplicate ACKs, even after a crossed FIN.
+        for i in 0..ack_count {
+            server.receive_ip(client.key.public_key(), &request);
+            server.poll_tcp(SmolInstant::from_millis(11 + i * 2));
+            let mut ack = server.device.outgoing.pop_front().unwrap();
+            if let Some(window) = window {
+                let mut tcp = TcpPacket::new_checked(&mut ack[40..]).unwrap();
+                tcp.set_window_len(window);
+                tcp.fill_checksum(&server.local.into(), &client.local.into());
+            }
+            client.receive_ip(server.key.public_key(), &ack);
+            client.poll_tcp(SmolInstant::from_millis(12 + i * 2));
+        }
+        let (tx, rx) = oneshot::channel();
+        client.command(Command::Drain(tx)).await;
+        let _drain = rx.await.unwrap();
+        assert!(!client.drain_ready());
+        for ms in (250..=5_000).step_by(250) {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        let mut received = Vec::new();
+        remote
+            .read_to_end(&mut received)
+            .now_or_never()
+            .expect("missing request EOF")
+            .unwrap();
+        assert_eq!(received, [7]);
+        assert!(client.drain_ready());
+
+        if !crossed {
+            remote.write_u8(42).await.unwrap();
+            remote.shutdown().await.unwrap();
+        }
+        for ms in (6_000..=10_000).step_by(250) {
+            forward(&mut server, &mut client, ms);
+            forward(&mut client, &mut server, ms + 1);
+        }
+        received.clear();
+        app.read_to_end(&mut received)
+            .now_or_never()
+            .expect("missing reply EOF")
+            .unwrap();
+        assert_eq!(received, [42]);
     }
 
     #[tokio::test]
