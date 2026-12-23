@@ -6,4 +6,4 @@
 - Keep relay map selection separate from invitation parsing. Only the host app supplies trust settings and network path events.
 - Treat loopback as accessible to other local processes. Examples must authenticate the service end to end.
 - Keep Swift unit tests offline. Generate identities in memory and keep secrets out of assertion diagnostics. For checkout validation, follow [Apple client](../CONTRIBUTING.md#apple-client) and run `just apple-check` with the private Go fixture. Plain `swift test` resolves the release binary, not local Rust changes.
-- For [publishing](../CONTRIBUTING.md#publishing), sign locally before tagging. Keep the signing key off GitHub and publish the exact ZIP pinned in the merged manifest.
+- For [publishing](../CONTRIBUTING.md#swift), take the version from `ffi/Cargo.toml` and sign locally before tagging. Prepare an unreleased ZIP again if any file in `apple/inputs.sh` changes. Keep the signing key off GitHub and publish the exact ZIP pinned in the merged manifest.
