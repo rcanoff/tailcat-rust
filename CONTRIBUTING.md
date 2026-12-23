@@ -195,6 +195,8 @@ Merging never releases anything. A maintainer releases one product at a time, wi
 
 First check what exists: the tag and GitHub release, then the registry. A GitHub release does not prove that the registry upload finished.
 
+If a broken version is already the product's baseline, fix the shipped input that caused the problem in a reviewed PR (for example, correct the Swift build in `apple/build.sh`). A version bump, a new signature or a new checksum alone cannot make another release eligible.
+
 - **No tag on GitHub:** nothing was released. Fix the cause and run `just release <product>` again. If GitHub kept a draft for that version, delete the draft first.
 - **Tag exists, but the crate or npm version is missing:** run `gh run rerun RUN_ID --failed -R rcanoff/tailcat-rust` on that tag's release run, then approve the deployment again. Do not bump the version for a temporary failure. For npm, read [the npm cases](#recover-a-failed-npm-release) first. The first npm version has no upload job to retry, so resume the [manual upload](#first-npm-release) instead.
 - **The release run is more than 30 days old:** GitHub no longer allows a rerun. If the crate or an automated npm upload is still missing, release a new patch version. Never overwrite what was published.
