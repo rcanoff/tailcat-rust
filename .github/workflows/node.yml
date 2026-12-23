@@ -4,7 +4,9 @@ name: Node
 on:
   workflow_call:
     secrets:
-      MINI_CI_DISPATCH:
+      MINI_CI_APP_ID:
+        required: false
+      MINI_CI_APP_PRIVATE_KEY:
         required: false
 
 permissions:
@@ -91,26 +93,40 @@ jobs:
           # rust-toolchain.toml selects the version later.
           "$installer" -y --no-modify-path --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
+      # Fetch only the reviewed script. The credentials arrive in the next step.
+      - name: Fetch and verify the relay script
+        if: matrix.platform == 'darwin-arm64' && runner.os == 'Linux'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The output of git hash-object for mini-relay.sh. Update it with the script.
+          RELAY_BLOB: 76c4275a39dcdb82be96da66f7007f9b4fe6953b
+        run: |
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/git/blobs/$RELAY_BLOB" > "$RUNNER_TEMP/mini-relay.sh"
+          test "$(git hash-object "$RUNNER_TEMP/mini-relay.sh")" = "$RELAY_BLOB"
       - name: Build and verify the Apple Silicon archives on the Mini
         id: mini
         if: matrix.platform == 'darwin-arm64' && runner.os == 'Linux'
         working-directory: .
         env:
-          GH_TOKEN: ${{ secrets.MINI_CI_DISPATCH }}
-        run: exec bash .github/mini.sh node
+          MINI_CI_APP_ID: ${{ secrets.MINI_CI_APP_ID }}
+          MINI_CI_APP_PRIVATE_KEY: ${{ secrets.MINI_CI_APP_PRIVATE_KEY }}
+        run: exec bash "$RUNNER_TEMP/mini-relay.sh" node
       # Return the exact package to this CI run for normal verification and release.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.mini.outcome == 'success'
         with:
           repository: rcanoff/mini-ci
           run-id: ${{ steps.mini.outputs.run }}
-          github-token: ${{ secrets.MINI_CI_DISPATCH }}
+          github-token: ${{ steps.mini.outputs.token }}
           name: npm-darwin-arm64
           path: node/artifacts
           digest-mismatch: error
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: steps.mini.outcome == 'skipped'
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.mini.outcome == 'skipped'
         with:
