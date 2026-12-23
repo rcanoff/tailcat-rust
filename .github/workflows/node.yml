@@ -100,7 +100,7 @@ jobs:
         working-directory: .
         env:
           GH_TOKEN: ${{ secrets.MINI_CI_DISPATCH }}
-        run: bash .github/mini.sh node
+        run: exec bash .github/mini.sh node
       # Return the exact package to this CI run for normal verification and release.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.mini.outcome == 'success'

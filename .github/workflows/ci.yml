@@ -32,7 +32,7 @@ jobs:
         if: matrix.os == 'macos-latest' && runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ secrets.MINI_CI_DISPATCH }}
-        run: bash .github/mini.sh native
+        run: exec bash .github/mini.sh native
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         if: steps.mini.outcome == 'skipped'
         with:
