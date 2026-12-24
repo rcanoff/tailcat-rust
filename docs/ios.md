@@ -38,9 +38,11 @@ Register only those 32 public bytes with the server over an authenticated channe
 - **Rust:** Follow the [server example](../README.md#embed-the-library) to restrict admission to that key. Encode the invitation with `server.address().encode()`.
 - **Node.js or Bun:** Follow the [pairing guide](guide.md). Omit `region` from `Server.start({ identity, signal })`, await `server.allow(devicePublicKey)` and `server.listen(4433)`, then use `server.address()` directly.
 
-Send the invitation over a confidential, authenticated channel. Keep it in the Keychain too. Never put either secret in logs, source, command arguments or issue reports.
+Send the invitation over a confidential, authenticated channel. Store it in the Keychain and replace it after every Node.js or Bun server restart, even if the server identity is unchanged. Never put either secret in logs, source, command arguments or issue reports.
 
-`try TailcatClient.validate(invitation)` checks syntax and invitation policy offline, not identity or reachability. Use a **PSK invitation with a relay map region ID**. If validation throws `.unapprovedRelay`, the invitation embeds relay destinations. Request a new map-based invitation; changing `relayMapURL` cannot fix the old one. The Rust command-line examples use a map ID with `--public-map`, not with a region file. Omit `relayMapURL` for the public map. For a private map, pass a trusted HTTPS URL from app configuration, never from the invitation.
+`try TailcatClient.validate(invitation)` checks syntax and invitation policy offline, not identity or reachability. Use a **PSK invitation with a relay map region ID**. If validation throws `.unapprovedRelay`, the invitation embeds relay destinations. Request a new map-based invitation; changing `relayMapURL` cannot fix the old one.
+
+Omit `relayMapURL` for the public map. The Node.js and Bun server API has no custom map URL. The Rust command-line examples use a map ID with `--public-map`, not with a region file. For a Rust server configured with a private map, supply the matching trusted HTTPS URL from app configuration, never from the invitation.
 
 ## Forward one service
 

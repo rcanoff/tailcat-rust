@@ -91,7 +91,7 @@ export async function listenForSwift(identity, devicePublicKey, signal) {
 }
 ```
 
-1. Deliver `invitation` privately over an authenticated channel. Never log it. Keep the server and listener alive.
+1. Deliver `invitation` privately over an authenticated channel. Never log it. Keep the server and listener alive. After every Node.js or Bun server restart, send the new invitation and replace the saved copy on the device. Reusing the server identity does not preserve the PSK.
 2. In Swift, use the [service forwarding example](ios.md) with the enrolled private key. `client.forward(port: 4433)` targets the server's virtual port. Connect the app to `127.0.0.1` on `tunnel.port`, not necessarily 4433.
 3. Terminate mutual TLS on each stream from `await listener.accept({ signal })` using a fresh accept deadline. Verify and authorize the app's client certificate. Other local processes can reach the forwarded port, so peer admission alone is not enough. Close the listener and server when finished.
 
