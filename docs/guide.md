@@ -67,7 +67,33 @@ try {
 
 ## How can my iPhone app securely connect to my desktop without a VPN?
 
-Use the [Swift client](https://github.com/rcanoff/tailcat-rust/blob/main/docs/ios.md) with a Rust server. Enroll the device public key, then issue a PSK invitation using a map region ID. On the Mac, terminate mutual TLS over the accepted Rust stream. On iOS, forward port 4433 and connect to the assigned loopback port using the service's DNS name for TLS verification. The plaintext ping server is **not** an mTLS service. Never expose a privileged service through loopback without authenticating the application.
+Use the [Swift client](ios.md) with a Rust, Node.js or Bun server. Enroll the device public key, then issue a PSK invitation using a map region ID. With the Rust server example, use `--public-map`, not a region file. Require mutual TLS on the accepted stream. On iOS, forward port 4433 and connect to the assigned loopback port using the service's DNS name for TLS verification. The plaintext ping server is **not** an mTLS service.
+
+## How do I pair a Node.js or Bun server with a Swift client?
+
+**Omit `region` from `Server.start` and `relayMapURL` from `TailcatClient.connect`** to use the default public map on both sides. Passing `region` embeds relay destinations in the invitation. Swift rejects those with `.unapprovedRelay`, even if you supply a trusted map URL. Restart the server without `region` and issue a new invitation.
+
+Start with a persistent server `identity` and the 32 raw public bytes from the [enrolled Swift device](ios.md), authenticated during pairing. Pass an `AbortSignal` with a startup deadline.
+
+```js
+import { Server } from 'tailcat-napi';
+
+export async function listenForSwift(identity, devicePublicKey, signal) {
+  const server = await Server.start({ identity, signal });
+  try {
+    await server.allow(devicePublicKey);
+    const listener = await server.listen(4433);
+    return { server, listener, invitation: server.address() };
+  } catch (error) {
+    await server.close();
+    throw error;
+  }
+}
+```
+
+1. Deliver `invitation` privately over an authenticated channel. Never log it. Keep the server and listener alive.
+2. In Swift, use the [service forwarding example](ios.md) with the enrolled private key. `client.forward(port: 4433)` targets the server's virtual port. Connect the app to `127.0.0.1` on `tunnel.port`, not necessarily 4433.
+3. Terminate mutual TLS on each stream from `await listener.accept({ signal })` using a fresh accept deadline. Verify and authorize the app's client certificate. Other local processes can reach the forwarded port, so peer admission alone is not enough. Close the listener and server when finished.
 
 ## How do I embed encrypted peer-to-peer networking without a daemon?
 
@@ -95,5 +121,5 @@ For reproducible measurements install Go and the pinned Rust toolchain, then run
 
 - **Connected but can't dial?** Relay registration is not admission. Check the enrolled key, PSK, listening port and server capacity.
 - **Only relayed?** Check outbound UDP and proxy settings. A direct path isn't guaranteed.
-- **Invitation refused?** Don't auto-approve embedded addresses. Swift requires a map ID; JS needs independently trusted region configuration. Hybrid addresses are unsupported.
+- **Invitation refused?** Swift requires a map ID. A JS client using an embedded region must independently trust the same relays. Hybrid addresses are unsupported.
 - **Timed out after sending?** Check application acknowledgement before retrying. Draining is not proof of delivery.

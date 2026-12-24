@@ -33,9 +33,14 @@ func enrollDevice(savePrivateKey: (Data) throws -> Void) throws -> Data {
 }
 ```
 
-Register only those 32 public bytes with the server over an authenticated channel. The [Rust server example](../README.md#embed-the-library) restricts admission to that key. Send the app `server.address().encode()` over a confidential, authenticated channel. Keep the invitation in the Keychain too. Never put either secret in logs, source, command arguments or issue reports.
+Register only those 32 public bytes with the server over an authenticated channel:
 
-`try TailcatClient.validate(invitation)` checks syntax and invitation policy offline, not identity or reachability. Use a **PSK invitation with a relay map region ID**. If validation throws `.unapprovedRelay`, the invitation embeds relay destinations. The Rust command-line examples use a map ID with `--public-map`, not with a region file. Omit `relayMapURL` for the public map. For a private map, pass a trusted HTTPS URL from app configuration, never from the invitation.
+- **Rust:** Follow the [server example](../README.md#embed-the-library) to restrict admission to that key. Encode the invitation with `server.address().encode()`.
+- **Node.js or Bun:** Follow the [pairing guide](guide.md). Omit `region` from `Server.start({ identity, signal })`, await `server.allow(devicePublicKey)` and `server.listen(4433)`, then use `server.address()` directly.
+
+Send the invitation over a confidential, authenticated channel. Keep it in the Keychain too. Never put either secret in logs, source, command arguments or issue reports.
+
+`try TailcatClient.validate(invitation)` checks syntax and invitation policy offline, not identity or reachability. Use a **PSK invitation with a relay map region ID**. If validation throws `.unapprovedRelay`, the invitation embeds relay destinations. Request a new map-based invitation; changing `relayMapURL` cannot fix the old one. The Rust command-line examples use a map ID with `--public-map`, not with a region file. Omit `relayMapURL` for the public map. For a private map, pass a trusted HTTPS URL from app configuration, never from the invitation.
 
 ## Forward one service
 
