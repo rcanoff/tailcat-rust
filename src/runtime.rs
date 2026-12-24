@@ -17,7 +17,7 @@ use crate::{
 };
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use smoltcp::{
-    iface::{Config, Interface, SocketHandle, SocketSet},
+    iface::{Config, Interface, PollResult, SocketHandle, SocketSet},
     phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::tcp::{self, State},
     time::Instant as SmolInstant,
@@ -52,6 +52,9 @@ const TCP_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(
 const CLOSE_DELAY: Duration = Duration::from_secs(10);
 const MAX_TIME_WAIT: usize = 1024;
 const MAX_PENDING_PINGS: usize = 128;
+// The reference DERP server queues 32 frames per destination. Aim for
+// half that per TCP millisecond: adjacent bursts can arrive back to back.
+const RELAY_BURST: usize = 16;
 
 /// A discovery round trip. This does not establish a TCP connection.
 #[derive(Debug, Clone)]
@@ -306,6 +309,8 @@ pub(crate) struct Actor {
     start: Instant,
     last_timers: Instant,
     next_idle_probe: SmolInstant,
+    relay_refill: SmolInstant,
+    relay_budget: usize,
     last_advertise: Instant,
     pings: Vec<PendingPing>,
     // At most one live challenge per registered node and destination.
@@ -401,6 +406,8 @@ impl Actor {
             start: Instant::now(),
             last_timers: Instant::now(),
             next_idle_probe: SmolInstant::from_millis(0) + IDLE_PROBE,
+            relay_refill: SmolInstant::ZERO,
+            relay_budget: 0,
             last_advertise: Instant::now() - Duration::from_secs(60),
             pings: vec![],
             probes: HashMap::new(),
@@ -542,7 +549,11 @@ impl Actor {
         }
         if !self.links.is_empty() {
             let now = self.tcp_now();
-            if let Some(at) = self.iface.poll_at(now, &self.sockets) {
+            if let Some(mut at) = self.iface.poll_at(now, &self.sockets) {
+                // Unsent data is immediately due. Don't spin waiting for credit.
+                if self.relay_budget == 0 {
+                    at = at.max(self.relay_refill);
+                }
                 schedule(self.start + Duration::from_millis(at.total_millis().max(0) as u64));
             }
             for link in &self.links {
@@ -731,8 +742,8 @@ impl Actor {
     // tuple. Try one other port, only while the original SYN is unaccepted.
     // Retain the delivery channel, absolute dial deadline and capacity slot.
     fn retry_stalled_syns(&mut self, now: SmolInstant) {
-        for i in 0..self.links.len() {
-            let link = &self.links[i];
+        let mut retries = Vec::new();
+        for (i, link) in self.links.iter().enumerate() {
             if link.retried_syn
                 || link.started.elapsed() < Duration::from_secs(3)
                 || !matches!(&link.pending,Some((_,Delivery::Dial(reply))) if !reply.is_closed())
@@ -740,15 +751,23 @@ impl Actor {
             {
                 continue;
             }
+            self.sockets.get_mut::<tcp::Socket>(link.socket).abort();
+            retries.push(i);
+        }
+        if retries.is_empty() {
+            return;
+        }
+        // Dispatch all resets before connect() clears the old tuples. This
+        // round can also send deferred data or a FIN on an unrelated stream.
+        let first = self.device.outgoing.len();
+        self.iface
+            .poll_egress(now, &mut self.device, &mut self.sockets);
+        self.record_egress(first);
+        for i in retries {
             // Use the opposite half of the ephemeral range, not a neighbor
             // that a previous instance likely allocated in the same burst.
-            let local = self.dial_address(link.flow.0.port ^ 0x4000);
+            let local = self.dial_address(self.links[i].flow.0.port ^ 0x4000);
             let link = &mut self.links[i];
-            self.sockets.get_mut::<tcp::Socket>(link.socket).abort();
-            // connect() clears the old tuple. Dispatch its RST first to free
-            // the peer's half-open reservation before the next SYN.
-            self.iface
-                .poll_egress(now, &mut self.device, &mut self.sockets);
             self.sockets
                 .get_mut::<tcp::Socket>(link.socket)
                 .connect(self.iface.context(), link.flow.1, local)
@@ -1227,7 +1246,7 @@ impl Actor {
                 }
             }
         }
-        self.iface.poll(now, &mut self.device, &mut self.sockets);
+        self.poll_egress(now, first, !retire.is_empty());
         // Keep aborted sockets alive through egress so the peer receives the
         // RST. Release their buffers and permits in this same actor turn.
         for index in retire.into_iter().rev() {
@@ -1272,6 +1291,9 @@ impl Actor {
             let link = self.links.swap_remove(index);
             self.sockets.remove(link.socket);
         }
+        self.record_egress(first);
+    }
+    fn record_egress(&mut self, first: usize) {
         for bytes in self.device.outgoing.range_mut(first..) {
             let mut ip = Ipv6Packet::new_unchecked(bytes.as_mut_slice());
             if ip.next_header() != IpProtocol::Tcp {
@@ -1317,6 +1339,39 @@ impl Actor {
         while !self.device.incoming.is_empty() {
             self.iface
                 .poll_ingress_single(now, &mut self.device, &mut self.sockets);
+        }
+    }
+    fn poll_egress(&mut self, now: SmolInstant, first: usize, mut retiring: bool) {
+        self.iface.poll_maintenance(now);
+        if now >= self.relay_refill {
+            self.relay_refill = now + smoltcp::time::Duration::from_millis(1);
+            self.relay_budget = RELAY_BURST;
+        }
+        // Count ingress replies too. Stop only between complete socket rounds
+        // for fairness, and always allow a retiring socket its final ACK or RST.
+        let limit = first + self.relay_budget;
+        while retiring || self.device.outgoing.len() < limit {
+            retiring = false;
+            if self
+                .iface
+                .poll_egress(now, &mut self.device, &mut self.sockets)
+                == PollResult::None
+            {
+                break;
+            }
+        }
+        self.relay_budget = limit.saturating_sub(self.device.outgoing.len());
+        // smoltcp dispatches all sockets together. Never pace a direct link
+        // behind a relay, even if a server is using both paths.
+        if self.relay_budget == 0
+            && self.network.mode != UdpMode::Disabled
+            && self
+                .links
+                .iter()
+                .any(|link| self.paths.direct(link.peer).is_some())
+        {
+            self.iface.poll(now, &mut self.device, &mut self.sockets);
+            self.relay_budget = RELAY_BURST;
         }
     }
     fn send_tcp_packets(&mut self) {
@@ -2155,6 +2210,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_warm_stream_cannot_overrun_the_relay_queue() {
+        use futures_util::FutureExt;
+        const RELAY_QUEUE: usize = 32;
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let mut remote = listener.try_accept().unwrap();
+
+        // Grow the congestion window past one pipe's worth of data before
+        // withholding ACKs. Each segment fills a 1280-byte IPv6/TCP packet.
+        let mut segment = [0; 1280 - 40 - 20];
+        let mut ms = 5;
+        for _ in 0..BUFFER_SIZE.div_ceil(segment.len()) {
+            app.write_all(&segment).await.unwrap();
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+            remote
+                .read_exact(&mut segment)
+                .now_or_never()
+                .expect("warm-up segment stalled")
+                .unwrap();
+            ms += 2;
+        }
+
+        // The same write fits in a single turn on a selected direct path.
+        let data: Vec<u8> = (0..BUFFER_SIZE).map(|i| (i % 251) as u8).collect();
+        client.network.mode = UdpMode::Auto;
+        let peer = server.key.public_key();
+        client.paths.set(peer, Some(([127, 0, 0, 1], 1234).into()));
+        app.write_all(&data).await.unwrap();
+        forward(&mut client, &mut server, ms);
+        forward(&mut server, &mut client, ms + 1);
+        let mut received = vec![0; BUFFER_SIZE];
+        remote
+            .read_exact(&mut received)
+            .now_or_never()
+            .expect("direct path paced")
+            .unwrap();
+        assert!(received == data);
+        client.paths.set(peer, None);
+        ms += 2;
+
+        app.write_all(&data).await.unwrap();
+        app.shutdown().await.unwrap();
+        // Hold back every ACK, so only the client's own deadlines can send the rest.
+        let mut previous = 0;
+        while !server.links[0].received_fin {
+            let sent = client.links[0].sent_end;
+            // Extra wakes in the same millisecond must not enlarge the burst.
+            for _ in 0..=RELAY_QUEUE {
+                forward(&mut client, &mut server, ms);
+            }
+            let burst = server.device.incoming.len();
+            assert!(
+                previous + burst <= RELAY_QUEUE,
+                "{previous} then {burst} packets"
+            );
+            previous = burst;
+            assert!(client.links[0].sent_end > sent, "woke without new data");
+            server.poll_tcp(SmolInstant::from_millis(ms));
+            let next = client.next_deadline().expect("no deadline") - client.start;
+            assert!(next.as_millis() as i64 > ms, "deadline would spin");
+            ms = next.as_millis() as i64;
+        }
+        received.clear();
+        remote
+            .read_to_end(&mut received)
+            .now_or_never()
+            .expect("missing EOF")
+            .unwrap();
+        assert!(received == data, "corrupted bulk write");
+    }
+
+    #[tokio::test]
     async fn a_zero_window_cannot_move_a_reply_past_sent_data() {
         let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
         forward(&mut client, &mut server, 3);
@@ -2205,6 +2335,59 @@ mod tests {
     #[tokio::test]
     async fn a_lost_fin_is_retransmitted() {
         recover_lost_fin(0, false, None).await;
+    }
+
+    #[tokio::test]
+    async fn a_port_retry_cannot_strand_another_streams_fin() {
+        use futures_util::FutureExt;
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        forward(&mut client, &mut server, 3);
+        forward(&mut server, &mut client, 4);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        let mut remote = listener.try_accept().unwrap();
+
+        let (result, retry) = oneshot::channel();
+        client.command(Command::Dial { port: 1234, result }).await;
+        client.poll_tcp(SmolInstant::from_millis(5));
+        client.device.outgoing.clear(); // Lose the second dial's SYN.
+        client.links[1].started -= Duration::from_secs(4);
+        app.write_u8(42).await.unwrap();
+        forward(&mut client, &mut server, 6);
+        forward(&mut server, &mut client, 7);
+        let ack = client.device.incoming.front().unwrap().clone();
+        let now = SmolInstant::from_millis(8);
+        client.poll_tcp(now);
+
+        // Lose the first stream's deferred FIN sent alongside the dial reset.
+        client.relay_budget = 0;
+        app.shutdown().await.unwrap();
+        client.poll_tcp(now);
+        client.retry_stalled_syns(now);
+        assert!(
+            client
+                .device
+                .outgoing
+                .iter()
+                .any(|p| TcpPacket::new_unchecked(&p[40..]).fin())
+        );
+        client.device.outgoing.clear();
+        drop(retry);
+
+        for ms in 9..12 {
+            client.receive_ip(server.key.public_key(), &ack);
+            client.poll_tcp(SmolInstant::from_millis(ms));
+        }
+        for ms in (250..=5_000).step_by(250) {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms + 1);
+        }
+        let mut received = Vec::new();
+        remote
+            .read_to_end(&mut received)
+            .now_or_never()
+            .expect("missing EOF")
+            .unwrap();
+        assert_eq!(received, [42]);
     }
 
     #[tokio::test]
@@ -2398,6 +2581,9 @@ mod tests {
             remote.shutdown().await.unwrap();
             drop(remote);
             forward(&mut server, &mut client, ms + 3);
+            // Even with no credit, cache the final ACK before freeing the slot.
+            client.relay_budget = 0;
+            client.relay_refill = SmolInstant::from_millis(ms + 5);
             client.poll_tcp(SmolInstant::from_millis(ms + 4));
             if i == 1 {
                 assert_eq!(app.read_u8().await.unwrap(), 9);
@@ -2737,6 +2923,9 @@ mod tests {
             State::Established
         );
         drop(dial);
+        // Cancellation must still send the reset on a saturated relay.
+        client.relay_budget = 0;
+        client.relay_refill = SmolInstant::from_millis(4);
         forward(&mut client, &mut server, 3);
         forward(&mut server, &mut client, 4);
         assert!(listener.try_accept().is_none());

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Pace large TCP writes when all streams use the relay. This reduces packet loss and long waits for retransmissions under load, at the cost of lower peak throughput on fast relays.
 - Fix a stall that could reset a stream after all bytes arrived but the peer was still waiting for end-of-stream during parallel transfers.
 
 ## npm 0.3.1
