@@ -17,6 +17,7 @@ pages = {
     'guide': ('Connect different runtimes', 'docs/guide.md'),
     'ios': ('Swift client', 'docs/ios.md'),
     'javascript': ('Node.js and Bun', 'node/README.md'),
+    'benchmarks': ('Relay benchmarks', 'docs/benchmarks.md'),
     'integrate': ('Coding agents', 'docs/integrate.md'),
 }
 output = Path('dist/site').resolve()

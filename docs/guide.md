@@ -89,7 +89,7 @@ For a sync worker, acknowledge each batch in your own protocol. For a remote des
 | [tailcat-rs](https://github.com/spullara/tailcat-rs) | The separate `tailcat` crate with CLI tools |
 | [tailcat-rust](https://github.com/rcanoff/tailcat-rust) | An embedded Tokio transport with Swift and native JS bindings, tested against Go v0.8.0 classic TCP |
 
-For reproducible measurements install Go and the pinned Rust toolchain, then run `cargo bench --locked --bench transport` from the repository root. Compare the same revision, machine, path and buffer size. The [historical comparison](https://github.com/rcanoff/tailcat-rust#compatibility-and-measurements) predates configurable buffers; the current harness does not rebuild the older port.
+See [relay benchmarks](benchmarks.md) for measured round-trip times, upload and download rates for all four Rust and Go pairings, and the commands to reproduce them. The [historical idle comparison](https://github.com/rcanoff/tailcat-rust#compatibility-and-measurements) predates configurable buffers; the current harness does not rebuild the older port.
 
 ## Troubleshooting
 
