@@ -1,0 +1,286 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -24,3 +24,22 @@
+ pub use runtime::{PeerStatus, PingResult, RuntimeStatus};
+ pub use server::{Server, ServerConfig};
+ pub use stream::{Stream, TcpBufferSize};
++
++thread_local! {
++    static OBS: std::cell::Cell<Option<(std::time::Instant, bool, bool)>> = const {std::cell::Cell::new(None)};
++}
++fn mark84(tag: &str) {
++    if let Some((at, stalled, _)) = OBS.get() {
++        eprintln!("TRACE84 {} {} {}", if stalled {"blocked"} else {"resumed"}, at.elapsed().as_micros(), tag);
++    }
++}
++fn active84() -> bool {
++    OBS.get().is_some_and(|(_, stalled, closing)| !stalled && closing)
++}
++fn mode84(s: &str) -> bool {
++    active84() && std::env::var("ORDER84").as_deref() == Ok(s)
++}
++static CLOSED84: tokio::sync::Notify = tokio::sync::Notify::const_new();
++static STARTED_REPLY84: tokio::sync::Notify = tokio::sync::Notify::const_new();
++static READ_FINAL84: tokio::sync::Notify = tokio::sync::Notify::const_new();
++static FINISHED_REPLY84: tokio::sync::Notify = tokio::sync::Notify::const_new();
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -525,12 +525,16 @@
+         // Normal traffic can retransmit on a full queue. Resets get one turn,
+         // with a single deadline for making room and flushing the final batch.
+         let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
++        crate::mark84("finish");
+         if self.relay.outgoing.capacity() < self.device.outgoing.len() {
+             self.relay.flush_until(deadline).await;
++            crate::mark84("first-flush-returned");
+         }
+         self.send_tcp_packets();
++        crate::mark84("reset-enqueue-attempt");
+         // A retired link can still have its final ACK queued on the relay.
+         self.relay.flush_until(deadline).await;
++        crate::mark84("last-flush-returned");
+     }
+     fn tcp_now(&self) -> SmolInstant {
+         SmolInstant::from_millis(self.start.elapsed().as_millis() as i64)
+@@ -966,6 +970,7 @@
+                     self.add_peer(key, disco).await;
+                     if self.peers.contains_key(&key) {
+                         self.send_relay(key, protocol::encode_meowed());
++                        if crate::active84() {crate::mark84("peer-reply");}
+                     }
+                 }
+             } else if Some(key) == self.server && protocol::is_meowed_packet(data) {
+@@ -3338,9 +3343,14 @@
+     #[tokio::test]
+     async fn shutdown_with_a_full_relay_queue_resets_the_peer_unless_the_writer_stays_blocked() {
+         for stalled in [false, true] {
++            if matches!((std::env::var("CASE84").as_deref(),stalled),(Ok("blocked"),false)|(Ok("resumed"),true)) {continue;}
++            crate::OBS.set(Some((std::time::Instant::now(),stalled,false)));
++            crate::mark84("start");
+             tokio::time::timeout(Duration::from_secs(10), close_under_pressure(stalled))
+                 .await
+                 .expect("relay pressure prevented shutdown or the peer missed the reset");
++            crate::mark84("end");
++            crate::OBS.set(None);
+         }
+     }
+ 
+@@ -3355,6 +3365,7 @@
+         .await
+         .unwrap();
+         let mut listener = server.listen(1234).await.unwrap();
++        crate::mark84("listener");
+         let (mut actor, handle) = Actor::new(
+             Identity::generate(),
+             region,
+@@ -3365,6 +3376,7 @@
+         )
+         .await
+         .unwrap();
++        crate::mark84("client");
+         let connect = async {
+             let (result, pong) = oneshot::channel();
+             handle
+@@ -3376,6 +3388,7 @@
+                 .await
+                 .unwrap();
+             pong.await.unwrap().unwrap();
++            crate::mark84("pong");
+             let (result, dial) = oneshot::channel();
+             handle
+                 .commands
+@@ -3391,6 +3404,9 @@
+             pair = connect => pair,
+             _ = actor.drive() => panic!("connection failed"),
+         };
++        crate::mark84("connected");
++        let (at, _, _) = crate::OBS.get().unwrap();
++        crate::OBS.set(Some((at,stalled,true)));
+ 
+         // Hold a real packet ahead of the reset. The relay must not see
+         // either packet until the actor is already trying to shut down.
+@@ -3398,25 +3414,45 @@
+         let writer = std::mem::replace(&mut actor.relay.outgoing, tx);
+         let ping = protocol::encode_meow_ping(&actor.key.public(), &actor.key.discovery_key());
+         actor.send_relay(server.public_key().0, ping);
++        assert_eq!(held.len(),1);
++        crate::mark84("full");
+         drop(handle);
+         let mut closing = std::pin::pin!(actor.run());
+         assert!(futures_util::poll!(&mut closing).is_pending());
++        crate::mark84("first-pending");
+         if stalled {
+             tokio::time::timeout(Duration::from_secs(1), closing)
+                 .await
+                 .expect("a blocked writer stalled close")
+                 .unwrap();
++            crate::mark84("local-done");
+         } else {
++            let mut first = true;
+             loop {
+                 tokio::select! {
+                     result = &mut closing => break result.unwrap(),
+-                    Some(packet) = held.recv() => writer.send(packet).await.unwrap(),
++                    Some(packet) = held.recv() => {
++                        if matches!(packet, derp::Outbound::Packet(..)) && crate::mode84("late") {
++                            if !first {
++                                crate::STARTED_REPLY84.notified().await;
++                            }
++                            first = false;
++                        }
++                        crate::mark84(match packet { derp::Outbound::Packet(..) => "release-packet", derp::Outbound::Drain(..) => "release-drain" });
++                        writer.send(packet).await.unwrap()
++                    },
+                 }
+             }
++            crate::mark84("local-done");
++            crate::CLOSED84.notify_one();
+             assert_eq!(
+                 peer.read_u8().await.unwrap_err().kind(),
+                 std::io::ErrorKind::ConnectionReset
+             );
++            crate::mark84("peer-reset");
++            if crate::mode84("late") {
++                crate::FINISHED_REPLY84.notified().await;
++            }
+         }
+     }
+ 
+--- a/src/derp.rs
++++ b/src/derp.rs
+@@ -140,9 +140,9 @@
+             }
+         };
+         tokio::select! {
+-            _ = flush => (),
+-            _ = async { while self.incoming.recv().await.is_some() {} } => (),
+-            _ = tokio::time::sleep_until(deadline) => (),
++            _ = flush => crate::mark84("flush-complete"),
++            _ = async { while self.incoming.recv().await.is_some() {} } => crate::mark84("flush-eof"),
++            _ = tokio::time::sleep_until(deadline) => crate::mark84("flush-deadline"),
+         }
+     }
+     pub(crate) async fn shutdown(&mut self) {
+@@ -692,6 +692,7 @@
+                     Some(Outbound::Drain(writes, done)) => {
+                         // This FIFO marker never goes on the wire.
+                         writes.complete(done);
++                        if crate::active84() {crate::mark84("writer-drain");}
+                         continue;
+                     }
+                     Some(Outbound::Packet(key, bytes, grant, receipt)) => (key, bytes, grant, receipt),
+@@ -703,6 +704,9 @@
+                 let mut body = destination.to_vec(); body.extend(packet);
+                 write_frame_until(&mut writer,4,&body,permit.revoked.cancelled()).await?;
+                 receipt.writing = false;
++                if crate::active84() {
++                    crate::mark84(if crate::protocol::parse_meow_ping(&body[32..]).is_some() {"writer-ping"} else if crate::protocol::is_meowed_packet(&body[32..]) {"writer-pong"} else {"writer-transport"});
++                }
+             }
+             Some(frame)=frames.next()=> {
+                 let (kind,body)=frame?;
+@@ -1234,49 +1238,4 @@
+             (b.public(), b"world".to_vec())
+         );
+     }
+-
+-    /// Issue #84: a peer's last packet must outlive a failed reply to that peer.
+-    /// The paused clock keeps the relay's own timeouts independent of host load.
+-    #[tokio::test(start_paused = true)]
+-    async fn relay_forwards_a_received_packet_when_a_reply_to_its_sender_fails() {
+-        const PIPE: usize = 64;
+-        let sender = Identity::generate();
+-        let recipient = [2; 32];
+-        let (forward, mut forwarded) = mpsc::channel(1);
+-        let clients = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+-        clients.lock().await.insert(recipient, forward);
+-        let (mut departing, stream) = tokio::io::duplex(PIPE);
+-        let relay = tokio::spawn(super::local::local_relay_client(
+-            stream,
+-            Identity::generate(),
+-            clients.clone(),
+-        ));
+-        authenticate(&mut departing, &sender, false).await.unwrap();
+-
+-        // The reply cannot fit in the pipe. Its first byte proves the relay is
+-        // writing it, and leaving the rest unread keeps that write pending.
+-        clients.lock().await[&sender.public()]
+-            .try_send(([3; 32], vec![0; PIPE]))
+-            .unwrap();
+-        assert_eq!(departing.read_u8().await.unwrap(), 5);
+-
+-        // The relay ignores the second frame, which cannot fit in the pipe
+-        // either. Finishing it proves the relay read past the whole packet.
+-        let mut packet = recipient.to_vec();
+-        packet.extend(b"final");
+-        write_frame(&mut departing, 4, &packet).await.unwrap();
+-        write_frame(&mut departing, 7, &[1; PIPE]).await.unwrap();
+-
+-        // Departure fails the pending reply. Only forwarding matters here, not
+-        // how the relay reports the disconnect.
+-        drop(departing);
+-        let _ = relay.await.unwrap();
+-        // No sender outlives the relay and this map, so recv cannot stall.
+-        drop(clients);
+-        let received = forwarded
+-            .recv()
+-            .await
+-            .expect("the relay discarded a packet it had already received");
+-        assert_eq!(received, (sender.public(), b"final".to_vec()));
+-    }
+ }
+--- a/src/wire.rs
++++ b/src/wire.rs
+@@ -26,6 +26,17 @@
+     }
+     let mut body = vec![0; length];
+     reader.read_exact(&mut body).await?;
++    if kind == 4 && body.len() >= 32 && crate::active84() {
++        let payload = &body[32..];
++        if crate::protocol::parse_meow_ping(payload).is_some() {
++            crate::mark84("relay-read-ping");
++        } else if crate::protocol::is_meowed_packet(payload) {
++            crate::mark84("relay-read-reply");
++        } else {
++            crate::mark84("relay-read-final");
++            crate::READ_FINAL84.notify_one();
++        }
++    }
+     Ok((kind, body))
+ }
+ 
+@@ -34,7 +45,22 @@
+     kind: u8,
+     body: &[u8],
+ ) -> Result<()> {
+-    write_frame_until(writer, kind, body, std::future::pending()).await
++    let reply = kind == 5 && body.len() >= 32 && crate::active84() && crate::protocol::is_meowed_packet(&body[32..]);
++    if reply && crate::mode84("late") {
++        crate::mark84("relay-reply-held");
++        crate::STARTED_REPLY84.notify_one();
++        crate::READ_FINAL84.notified().await;
++        crate::CLOSED84.notified().await;
++        crate::mark84("relay-reply-released");
++    }
++    let r = write_frame_until(writer, kind, body, std::future::pending()).await;
++    if reply {
++        crate::mark84(if r.is_ok() {"relay-reply-ok"} else {"relay-reply-broken"});
++        crate::FINISHED_REPLY84.notify_one();
++    } else if kind == 5 && crate::active84() {
++        crate::mark84(if r.is_ok() {"relay-to-server-ok"} else {"relay-to-server-broken"});
++    }
++    r
+ }
+ 
+ pub(crate) async fn write_frame_until<W: AsyncWrite + Unpin>(
+@@ -65,6 +91,10 @@
+             _=&mut cancelled=>Err(std::io::ErrorKind::Interrupted.into()),
+             result=async {
+                 writer.write_all(&header[n..]).await?;
++                if kind == 5 && body.len() >= 32 && crate::protocol::is_meowed_packet(&body[32..]) && crate::mode84("late") {
++                    crate::mark84("relay-reply-header-written");
++                    tokio::task::yield_now().await;
++                }
+                 writer.write_all(body).await?;
+                 writer.flush().await
+             }=>result,

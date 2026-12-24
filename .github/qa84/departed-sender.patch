@@ -1,0 +1,14 @@
+diff --git a/src/wire.rs b/src/wire.rs
+index a2896ac..ffcdc42 100644
+--- a/src/wire.rs
++++ b/src/wire.rs
+@@ -93,7 +93,8 @@ pub(crate) async fn write_frame_until<W: AsyncWrite + Unpin>(
+                 writer.write_all(&header[n..]).await?;
+                 if kind == 5 && body.len() >= 32 && crate::protocol::is_meowed_packet(&body[32..]) && crate::mode84("late") {
+                     crate::mark84("relay-reply-header-written");
+-                    tokio::task::yield_now().await;
++                    // The sender has left. Its reset arrives during this pause.
++                    tokio::time::sleep(Duration::from_millis(100)).await;
+                 }
+                 writer.write_all(body).await?;
+                 writer.flush().await
