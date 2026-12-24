@@ -9,6 +9,7 @@ const tests = [
   'TestNodeStreams/Node', 'TestNodeStreams/Bun',
   'TestNodeInterop/NodeToGo', 'TestNodeInterop/GoToNode',
   'TestNodeInterop/BunToGo', 'TestNodeInterop/GoToBun',
+  'TestNodeUnconfirmedReply/Node', 'TestNodeUnconfirmedReply/Bun',
 ];
 const benchmarks = ['BenchmarkNodeRelay/NodeToGo', 'BenchmarkNodeRelay/BunToGo'];
 const metrics = ['transfer-ms', 'idle-ms', 'idle-cpu-ms', 'rss-KiB', 'close-ms', 'derp-KiB'];

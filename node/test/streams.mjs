@@ -279,7 +279,7 @@ async function checkArguments({ server, listener, client }) {
   }
 }
 
-async function checkTransfers({ listener, client }) {
+async function checkTransfers({ server, listener, client }) {
   const request = pattern(53);
   const [local, remote] = await pair(client, listener);
   // A write is complete once it is copied, so its caller, or another thread, can reuse the memory.
@@ -304,6 +304,8 @@ async function checkTransfers({ listener, client }) {
   // The other stream was not read during that transfer.
   assert(!finished, 'an unread stream did not hold back its writer');
   assert(remote.readableLength === 0, 'data was read without demand');
+  await rejects('client drain with a blocked write', 'ERR_TAILCAT_TIMED_OUT', () => client.drain(50));
+  await rejects('server drain with an open reply', 'ERR_TAILCAT_TIMED_OUT', () => server.drain(50));
   const [got] = await Promise.all([receive(remote), sent]);
   assert(got.equals(request), 'paused request: wrong contents');
 

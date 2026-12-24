@@ -2982,6 +2982,108 @@ mod tests {
         assert!(!client.drain_ready());
     }
 
+    // A finished request whose complete reply is still in the server's stack.
+    async fn unsent_reply(reply: &[u8]) -> (Actor, Actor, Handle, Stream) {
+        let (mut client, mut server, mut listener, mut dial) = pending_tcp().await;
+        let (commands, rx) = mpsc::channel(1);
+        server.commands = rx;
+        let handle = Handle {
+            commands,
+            cancel: CancellationToken::new(),
+            paths: Paths::default(),
+            task: None,
+        };
+        forward(&mut client, &mut server, 3);
+        let mut app = dial.try_recv().unwrap().unwrap();
+        app.write_all(b"request").await.unwrap();
+        app.shutdown().await.unwrap();
+        forward(&mut client, &mut server, 4);
+        forward(&mut server, &mut client, 5);
+        let mut remote = listener.try_accept().unwrap();
+        assert_eq!(read_reply(&mut remote), b"request");
+        remote.write_all(reply).await.unwrap();
+        remote.shutdown().await.unwrap();
+        (client, server, handle, app)
+    }
+
+    // Bytes count only once EOF confirms that nothing is missing.
+    fn read_reply(stream: &mut Stream) -> Vec<u8> {
+        use futures_util::FutureExt;
+        let mut bytes = Vec::new();
+        let read = stream.read_to_end(&mut bytes).now_or_never();
+        read.expect("missing EOF").unwrap();
+        bytes
+    }
+
+    // Drain through the real endpoint loop, starting at a given TCP time, then
+    // give it a turn to react to the result. With no registered peer its
+    // packets go nowhere, so delivery stays scripted.
+    async fn drain_at(
+        server: &mut Actor,
+        handle: &Handle,
+        ms: u64,
+        budget: Duration,
+    ) -> crate::Result<()> {
+        server.start = Instant::now() - Duration::from_millis(ms);
+        let result = tokio::select! {
+            result = handle.drain(budget) => result,
+            _ = server.drive() => panic!("endpoint stopped"),
+        };
+        assert!(futures_util::poll!(std::pin::pin!(server.drive())).is_pending());
+        result
+    }
+
+    #[tokio::test]
+    async fn drain_after_a_lost_final_ack_succeeds_only_while_the_client_can_repeat_it() {
+        for alive in [true, false] {
+            let (mut client, mut server, handle, mut app) = unsent_reply(b"reply").await;
+            forward(&mut server, &mut client, 6);
+            client.poll_tcp(SmolInstant::from_millis(7));
+            assert_eq!(read_reply(&mut app), b"reply");
+            assert!(!client.device.outgoing.is_empty(), "expected the final ACK");
+            client.device.outgoing.clear();
+            let short = Duration::from_millis(50);
+            let lost = drain_at(&mut server, &handle, 8, short).await;
+            assert_eq!(lost, Err(Error::TimedOut));
+            server.poll_tcp(SmolInstant::from_millis(10_000));
+            let retry = server.device.outgoing.back().expect("missing FIN");
+            assert!(TcpPacket::new_checked(&retry[40..]).unwrap().fin());
+            let expected = if alive {
+                forward(&mut server, &mut client, 10_000);
+                forward(&mut client, &mut server, 10_001);
+                Ok(())
+            } else {
+                drop(client);
+                server.device.outgoing.clear();
+                Err(Error::TimedOut)
+            };
+            let result = drain_at(&mut server, &handle, 10_002, short).await;
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_deadline_does_not_cut_off_a_slow_reply() {
+        let reply: Vec<u8> = (0..BUFFER_SIZE).map(|i| (i % 251) as u8).collect();
+        let (mut client, mut server, handle, mut app) = unsent_reply(&reply).await;
+        // Only the first segment arrives in time. The rest needs the server to
+        // keep retransmitting after the deadline.
+        server.poll_tcp(SmolInstant::from_millis(6));
+        let first = server.device.outgoing.pop_front().unwrap();
+        server.device.outgoing.clear();
+        client.receive_ip(server.key.public_key(), &first);
+        forward(&mut client, &mut server, 7);
+        let early = drain_at(&mut server, &handle, 8, Duration::from_millis(50)).await;
+        assert_eq!(early, Err(Error::TimedOut));
+        for ms in 10_000..10_050 {
+            forward(&mut client, &mut server, ms);
+            forward(&mut server, &mut client, ms);
+        }
+        assert!(read_reply(&mut app) == reply, "corrupt or truncated reply");
+        let budget = Duration::from_secs(5);
+        assert_eq!(drain_at(&mut server, &handle, 10_050, budget).await, Ok(()));
+    }
+
     #[tokio::test]
     async fn full_relay_queue_cannot_stall_meow_or_close() {
         let (region, _relay) = derp::start_local_relay().await.unwrap();

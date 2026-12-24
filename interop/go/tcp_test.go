@@ -160,7 +160,7 @@ func (p *peer) line(t testing.TB) string {
 	t.Helper()
 	if !p.out.Scan() {
 		err := p.cmd.Wait()
-		t.Fatalf("peer stopped before completing the exchange: %v (%v)", err, p.out.Err())
+		t.Fatalf("peer stopped before its next result: %v (%v)", err, p.out.Err())
 	}
 	return p.out.Text()
 }
@@ -183,7 +183,7 @@ func (p *peer) finish(t testing.TB) {
 		PeakKiB int
 	}
 	if json.Unmarshal([]byte(p.line(t)), &result) != nil || !result.OK || result.Direct {
-		t.Fatal("invalid exchange, or peer reported a direct path")
+		t.Fatal("invalid result, or peer reported a direct path")
 	}
 	if p.out.Scan() || p.out.Err() != nil {
 		t.Fatal("unexpected peer output")
@@ -224,6 +224,11 @@ func TestMain(m *testing.M) {
 }
 
 func goPeer(ctx context.Context, role string) error {
+	if role == "drain-client" {
+		// Neither reading stdin nor Close takes a context, so enforce the role's
+		// deadline here. This is lifted only after Close returns.
+		defer context.AfterFunc(ctx, func() { os.Exit(1) })()
+	}
 	scan := bufio.NewScanner(os.Stdin)
 	if !scan.Scan() {
 		return io.ErrUnexpectedEOF
@@ -303,7 +308,19 @@ func goPeer(ctx context.Context, role string) error {
 	if err := transfer(ctx, conn, true); err != nil {
 		return err
 	}
-	return c.DrainTCP(ctx)
+	if role != "drain-client" {
+		return c.DrainTCP(ctx)
+	}
+	fmt.Println("verified")
+	if err := c.DrainTCP(ctx); err != nil {
+		return err
+	}
+	// Keep the endpoint until the parent has seen the server exit, so that it can
+	// repeat a lost final acknowledgement.
+	if !scan.Scan() || scan.Text() != "close" {
+		return errors.New("expected the close command")
+	}
+	return nil
 }
 
 func payload(seed byte, n int) []byte {

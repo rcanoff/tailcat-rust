@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fix a stall that could reset a stream after all bytes arrived but the peer was still waiting for end-of-stream during parallel transfers.
+- The Rust, Node.js and Bun interoperability tests now distinguish a slow reply from a shutdown timeout after the client received it. The [Node.js and Bun guide](node/README.md) explains how to choose a `drain()` timeout for large transfers and why a timeout alone doesn’t mean the transfer failed.
 
 ## npm 0.3.1
 
