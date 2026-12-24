@@ -1,0 +1,10 @@
+# Integration checklist for coding agents
+
+Use this guide when adding authenticated TCP streams to an app, not for modifying the transport repository.
+
+1. Identify the runtime and role. Rust: `cargo add tailcat-rust`, import `tailcat_rust`, use the host Tokio runtime. Node.js and Bun: install `tailcat-napi`, use the bundled TypeScript declarations. Swift: add `https://github.com/rcanoff/tailcat-rust.git` via SwiftPM, select `Tailcat`, client forwarding only. Do not substitute `tailcat` or assume a CLI is installed.
+2. Check installed versions against their own releases. Rust, Swift and npm version independently. Use the matching tagged docs, not an unreleased API from main.
+3. Choose an application protocol before writing code. For a first integration use the ping protocol in the [cross-language recipe](guide.md). Bound each read and set a deadline. Test a split response and EOF, not just connect success.
+4. Store one persistent identity per endpoint in secure storage. Authenticate public key exchange, allow only enrolled peers and protect PSK invitations like passwords. Never log invitations, private keys or payloads. Treat relay addresses as untrusted until matched against independent configuration.
+5. Start listening before handing out the invitation. Dial the same virtual port and check the peer identity. Authorize each operation. Swift loopback requires mutual TLS and a map-based invitation.
+6. Test an unregistered peer, a revoked peer and interrupted delivery using a private test relay. Verify no side effect is repeated after reconnect. Release streams and close endpoints. Report runtime, version, path and test results without secrets.

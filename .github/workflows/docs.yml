@@ -1,0 +1,41 @@
+name: Documentation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['README.md', 'docs/**', 'node/**', 'apple/Sources/**', 'Package.swift', '.github/workflows/docs.yml']
+  pull_request:
+    paths: ['README.md', 'docs/**', 'node/**', 'apple/Sources/**', 'Package.swift', '.github/workflows/docs.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: uv run docs/build.py
+      - run: |
+          cd node
+          npm ci --ignore-scripts
+          npx --yes --package=typedoc@0.28.14 --package=typescript@5.9.3 typedoc index.ts --out ../dist/site/typescript --readme none
+      - run: |
+          xcodebuild docbuild -scheme Tailcat -destination 'platform=macOS' -derivedDataPath dist/xcode OTHER_DOCC_FLAGS='--transform-for-static-hosting --hosting-base-path tailcat-rust/swift'
+          cp -R "$(find dist/xcode -name Tailcat.doccarchive -print -quit)" dist/site/swift
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/site
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: github-pages
+    permissions:
+      pages: write
+      id-token: write
+    concurrency: github-pages
+    steps:
+      - uses: actions/deploy-pages@v4

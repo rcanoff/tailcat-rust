@@ -1,8 +1,29 @@
-# tailcat-rust
+# Tailcat for Rust, Swift, Node.js and Bun
 
-Open an authenticated TCP byte stream between two applications without exposing a listening port to the Internet. This independent Rust library implements the **classic TCP transport** of [Tailcat Go v0.8.0](https://github.com/tailscale/tailcat/tree/v0.8.0). It is not a Tailscale client, daemon, CLI, application gateway or MCP server.
+[![crates.io](https://img.shields.io/crates/v/tailcat-rust)](https://crates.io/crates/tailcat-rust)
+[![npm](https://img.shields.io/npm/v/tailcat-napi)](https://www.npmjs.com/package/tailcat-napi)
+[![Rust API](https://docs.rs/tailcat-rust/badge.svg)](https://docs.rs/tailcat-rust/)
+[![CI](https://github.com/rcanoff/tailcat-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/rcanoff/tailcat-rust/actions/workflows/ci.yml)
+[![BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue)](https://github.com/rcanoff/tailcat-rust/blob/main/LICENSE)
 
-**[iOS and macOS quickstart](https://github.com/rcanoff/tailcat-rust/blob/main/docs/ios.md)**: Add the Swift client in Xcode, pair a device and forward a TCP service through the same Rust transport.
+**Connect two apps across networks without opening an inbound Internet port.** Embed encrypted, authenticated TCP streams in your app. No VPN setup, separate daemon or account required.
+
+Pair an iPhone with a service on your Mac, or stream data between two workers behind NAT. A relay carries encrypted traffic until a direct UDP path works and serves as a fallback. Your app controls pairing and authorizes each operation.
+
+## Choose your runtime
+
+| Runtime | Package | Client | Server | Supported targets |
+| --- | --- | --- | --- | --- |
+| Rust 1.100.1+ | `tailcat-rust` | Tokio stream | Yes | Linux, macOS, Windows |
+| Swift 6 | `Tailcat` | Loopback forwarding with application mTLS | No | iOS 16+, macOS 13+ |
+| Node.js 22.14+ | `tailcat-napi` | Duplex stream | Yes | macOS and Linux x64/arm64, Windows x64 |
+| Bun 1.4.2+ | `tailcat-napi` | Duplex stream | Yes | Same as Node.js |
+
+Linux add-ons require glibc 2.35+. Both JavaScript runtimes include TypeScript declarations. No browser support.
+
+[Run the Rust examples](https://github.com/rcanoff/tailcat-rust#pair-two-processes) · [Swift quickstart](https://github.com/rcanoff/tailcat-rust/blob/main/docs/ios.md) · [Node.js and Bun quickstart](https://github.com/rcanoff/tailcat-rust/tree/main/node#readme) · [Pair different runtimes](https://github.com/rcanoff/tailcat-rust/blob/main/docs/guide.md)
+
+This independent implementation targets the **classic TCP transport** of [Tailcat Go v0.8.0](https://github.com/tailscale/tailcat/tree/v0.8.0). It is not a Tailscale client, CLI or MCP server. Hybrid invitations are not supported.
 
 ## Installation
 
@@ -57,7 +78,22 @@ async fn listen(authorized: PeerKey) -> tailcat_rust::Result<()> {
 }
 ```
 
-- Parse invitations with `Address::parse` offline. Set `ClientConfig::new(address).identity` to the identity whose public key you registered. After `Client::connect`, use `client.dial(4433).await`. Both sides get a Tokio `AsyncRead + AsyncWrite` stream, not a message protocol. The examples show framing and bounded reads.
+On the other side, reuse the enrolled identity. This example accepts map-based invitations only; embedded relays remain blocked. Keep the client alive while using the stream.
+
+```no_run
+use tailcat_rust::{Address, Client, ClientConfig, Identity, Stream};
+
+async fn dial(invitation: &str, identity: Identity) -> tailcat_rust::Result<(Client, Stream)> {
+    let mut config = ClientConfig::new(Address::parse(invitation)?);
+    config.identity = identity;
+    let client = Client::connect(config).await?;
+    let stream = client.dial(4433).await?;
+    Ok((client, stream))
+}
+```
+
+Both sides get a Tokio `AsyncRead + AsyncWrite` stream, not a message protocol. The examples show framing and bounded reads.
+
 - `Client::connect` confirms a relay registration reply, **not** a matching PSK or an open service. Wait for a successful dial before sending application data. Endpoint lists and direct UDP probes wait for authenticated tunnel traffic. `client.disco_ping()` requests tunnel authentication without opening a service. Status and path snapshots can include private network addresses; keep them out of public logs.
 - Embedded relays are denied before DNS or dialing. Check **every** destination in `Address::embedded_region()` against independent policy before calling `ClientConfig::approve_embedded`. Do not approve a host, IP override or certificate pin just because an invitation contains it.
 - Endpoints generate fresh identities by default. For persistent pairing, store `Identity::export_secret()` securely and restore it with `Identity::from_secret`. Keep the server identity, PSK and region selection stable or issue a new invitation. Use `preshared_key: Some(secret_bytes.into())` for a stored 32-byte PSK. The library wipes owned `Identity` and `PresharedKey` values on drop; protect your own copies and invitation strings separately.
