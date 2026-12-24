@@ -1,7 +1,7 @@
 {
   "name": "tailcat-napi",
   "version": "0.0.0",
-  "releaseVersion": "0.3.1",
+  "releaseVersion": "0.3.2",
   "private": true,
   "description": "Native encrypted peer-to-peer TCP streams for Node.js and Bun with NAT traversal, relay fallback and classic Go Tailcat compatibility",
   "homepage": "https://rcanoff.github.io/tailcat-rust/javascript/",
