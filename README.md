@@ -60,7 +60,7 @@ Provide the same trusted DERP region independently to both sides. Use one JSON `
 
 An application can register a client key out of band, then accept the resulting stream on the server:
 
-```no_run
+```rust
 use tailcat_rust::{Admission, PeerKey, Server, ServerConfig};
 
 async fn listen(authorized: PeerKey) -> tailcat_rust::Result<()> {
@@ -80,7 +80,7 @@ async fn listen(authorized: PeerKey) -> tailcat_rust::Result<()> {
 
 On the other side, reuse the enrolled identity. This example accepts map-based invitations only; embedded relays remain blocked. Keep the client alive while using the stream.
 
-```no_run
+```rust
 use tailcat_rust::{Address, Client, ClientConfig, Identity, Stream};
 
 async fn dial(invitation: &str, identity: Identity) -> tailcat_rust::Result<(Client, Stream)> {
@@ -96,7 +96,7 @@ Both sides get a Tokio `AsyncRead + AsyncWrite` stream, not a message protocol. 
 
 - `Client::connect` confirms a relay registration reply, **not** a matching PSK or an open service. Wait for a successful dial before sending application data. Endpoint lists and direct UDP probes wait for authenticated tunnel traffic. `client.disco_ping()` requests tunnel authentication without opening a service. Status and path snapshots can include private network addresses; keep them out of public logs.
 - Embedded relays are denied before DNS or dialing. Check **every** destination in `Address::embedded_region()` against independent policy before calling `ClientConfig::approve_embedded`. Do not approve a host, IP override or certificate pin just because an invitation contains it.
-- Endpoints generate fresh identities by default. For persistent pairing, store `Identity::export_secret()` securely and restore it with `Identity::from_secret`. Keep the server identity, PSK and region selection stable or issue a new invitation. Use `preshared_key: Some(secret_bytes.into())` for a stored 32-byte PSK. The library wipes owned `Identity` and `PresharedKey` values on drop; protect your own copies and invitation strings separately.
+- Endpoints generate fresh identities by default. For persistent pairing, store `Identity::export_secret()` securely and restore it with `Identity::from_secret`. Set `ClientConfig::identity` on the client. On the server, set `ServerConfig` fields `key: Some(identity)` and `preshared_key: Some(secret_bytes.into())` for a stored 32-byte PSK. Keep the relay selection stable (a positive `region_id` for a map region) or issue a new invitation. The library wipes owned `Identity` and `PresharedKey` values on drop; protect your own copies and invitation strings separately.
 - Treat the server's public node key as unlisted, not as a password. No-PSK compatibility requires `disable_preshared_key` and `Address::parse_allowing_no_psk`. **Combining it with `Admission::Any` removes admission control for new identities.** Prefer the default PSK and an explicit allowlist.
 - Hybrid invitations return `Error::UnsupportedHybrid`, even when no PSK is required. Neither parser downgrades a hybrid invitation to classic mode.
 - Server admission defaults to an empty allowlist. `Admission::Any` is an explicit opt-in. `allow` admits future streams; `revoke` invalidates that peer's queued accepts, existing local streams and undelivered local data before returning. It cannot recall sent bytes, undo side effects or guarantee remote notification. Re-allowing a key does not resurrect streams. **Authorize each application operation separately.**
@@ -125,10 +125,10 @@ Each stream defaults to 1 MiB for sending and 1 MiB for receiving. To reduce mem
 ```rust
 use tailcat_rust::{ClientConfig, ServerConfig, TcpBufferSize};
 
-# fn configure(client: &mut ClientConfig, server: &mut ServerConfig) {
-client.tcp_buffer_size = TcpBufferSize::KiB256;
-server.tcp_buffer_size = TcpBufferSize::KiB128;
-# }
+fn configure(client: &mut ClientConfig, server: &mut ServerConfig) {
+    client.tcp_buffer_size = TcpBufferSize::KiB256;
+    server.tcp_buffer_size = TcpBufferSize::KiB128;
+}
 ```
 
 | Buffer size per direction | Maximum payload per stream | Maximum across 32 streams |
