@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Adapted from spullara/tailcat-rs b24e19b; see THIRD_PARTY_NOTICES.md.
 use super::{Identity, Node, Region, wire::*};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -11,13 +11,6 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-
-struct ReaderTask(JoinHandle<()>);
-impl Drop for ReaderTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 
 /// Loopback relay owned by a single test.
 pub struct LocalRelayGuard {
@@ -102,7 +95,7 @@ pub async fn start_local_relay() -> Result<(Region, LocalRelayGuard)> {
 type LocalClients =
     Arc<tokio::sync::Mutex<std::collections::HashMap<[u8; 32], mpsc::Sender<Packet>>>>;
 
-async fn local_relay_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+pub(super) async fn local_relay_client<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     key: Identity,
     clients: LocalClients,
@@ -126,39 +119,58 @@ async fn local_relay_client<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let result = async {
         write_frame(&mut stream, 3, &info).await?;
         let (mut reader, mut writer) = tokio::io::split(stream);
-        let (frames_tx, mut frames_rx) = mpsc::channel(64);
-        let _reader_task = ReaderTask(tokio::spawn(async move {
+        let (pongs_tx, mut pongs) = mpsc::channel(64);
+        let clients = &clients;
+        // Route each frame as soon as it is read, so a failed reply cannot discard it.
+        let read = async move {
             loop {
-                let frame = timeout(Duration::from_secs(125), read_frame(&mut reader)).await.context("local DERP read timeout").and_then(|r| r);
-                let failed = frame.is_err();
-                if frames_tx.send(frame).await.is_err() || failed { break; }
-            }
-        }));
-        let mut keepalive = tokio::time::interval(Duration::from_secs(30));
-        keepalive.tick().await;
-        loop {
-            tokio::select! {
-                packet = rx.recv() => {
-                    let Some((source, data)) = packet else { return Ok::<_, anyhow::Error>(()); };
-                    let mut body = source.to_vec(); body.extend(data);
-                    write_frame(&mut writer, 5, &body).await?;
-                }
-                frame = frames_rx.recv() => {
-                    let (kind, body) = frame.ok_or_else(|| anyhow!("local DERP reader stopped"))??;
-                    match kind {
-                        4 => {
-                            if body.len() < 32 || body.len() > 32 + MAX_PACKET { bail!("invalid local DERP packet"); }
-                            let destination: [u8; 32] = body[..32].try_into()?;
-                            if let Some(destination) = clients.lock().await.get(&destination) { let _ = destination.try_send((public, body[32..].to_vec())); }
-                        }
-                        0x12 if body.len() == 8 => write_frame(&mut writer, 0x13, &body).await?,
-                        _ => (),
+                let (kind, body) = tokio::select! {
+                    // A stopped writer ends reading, but frames that are ready go first.
+                    biased;
+                    frame = timeout(Duration::from_secs(125), read_frame(&mut reader)) => {
+                        frame.context("local DERP read timeout")??
                     }
+                    _ = pongs_tx.closed() => return Ok::<_, anyhow::Error>(()),
+                };
+                match kind {
+                    4 => {
+                        if body.len() < 32 || body.len() > 32 + MAX_PACKET {
+                            bail!("invalid local DERP packet");
+                        }
+                        let destination: [u8; 32] = body[..32].try_into()?;
+                        if let Some(destination) = clients.lock().await.get(&destination) {
+                            let _ = destination.try_send((public, body[32..].to_vec()));
+                        }
+                    }
+                    0x12 if body.len() == 8 => {
+                        // This only fails once the writer has stopped with its own error.
+                        let _ = pongs_tx.send(body).await;
+                    }
+                    _ => (),
                 }
-                _ = keepalive.tick() => write_frame(&mut writer, 6, &[]).await?,
             }
-        }
-    }.await;
+        };
+        let write = async move {
+            let mut keepalive = tokio::time::interval(Duration::from_secs(30));
+            keepalive.tick().await;
+            loop {
+                let (kind, body) = tokio::select! {
+                    Some((source, data)) = rx.recv() => (5, [&source[..], &data].concat()),
+                    pong = pongs.recv() => match pong {
+                        Some(body) => (0x13, body),
+                        // The reader has ended and every ping it accepted is answered.
+                        None => return Ok::<_, anyhow::Error>(()),
+                    },
+                    _ = keepalive.tick() => (6, Vec::new()),
+                };
+                write_frame(&mut writer, kind, &body).await?;
+            }
+        };
+        // Poll reads first, so ready input is routed before a reply can fail.
+        let (read, write) = tokio::join!(biased; read, write);
+        write.and(read)
+    }
+    .await;
     let mut clients = clients.lock().await;
     if clients
         .get(&public)
