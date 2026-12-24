@@ -3,30 +3,55 @@ name: CI
 on:
   push:
     branches: [main]
+    # A site deployment is not a successful release build for this SHA.
+    paths-ignore: ['docs/**', '.github/workflows/docs.yml']
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  native:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    # Keep Linux and Windows on their original runners. Ubuntu relays only the trusted Mac leg.
+  # Filtering the whole PR workflow leaves required checks pending. Compare
+  # the merge tree with its base; any non-site change needs the full suite.
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      site_only: ${{ steps.diff.outputs.site_only }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if git diff --quiet --no-renames "$BASE" HEAD -- . ':(exclude)docs/**' ':(exclude).github/workflows/docs.yml'; then
+            echo 'site_only=true' >> "$GITHUB_OUTPUT"
+          elif [ "$?" -ne 1 ]; then
+            exit 1
+          fi
+
+  # GitHub evaluates job conditions before expanding a matrix. Keep stable
+  # check names even when the native builds are skipped.
+  native_macos:
+    name: native (macos-latest)
+    needs: scope
+    if: &project_ci needs.scope.outputs.site_only != 'true'
     runs-on: >-
-      ${{ matrix.os == 'macos-latest' && github.repository_id == '1505837082' &&
+      ${{ github.repository_id == '1505837082' &&
           contains(fromJSON('["14339566","3098271"]'), github.actor_id) &&
           contains(fromJSON('["rcanoff","felipefdl"]'), github.triggering_actor) &&
           (github.event_name != 'pull_request' ||
            (github.event.pull_request.head.repo.id == github.event.repository.id &&
             contains(fromJSON('[14339566,3098271]'), github.event.pull_request.user.id))) &&
-          'ubuntu-24.04' || matrix.os }}
-    steps:
+          'ubuntu-24.04' || 'macos-latest' }}
+    steps: &native_steps
       # Fetch only the reviewed script. The credentials arrive in the next step.
       - name: Fetch and verify the relay script
-        if: matrix.os == 'macos-latest' && runner.os == 'Linux'
+        if: github.job == 'native_macos' && runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
           # The output of git hash-object for mini-relay.sh. Update it with the script.
@@ -37,7 +62,7 @@ jobs:
           test "$(git hash-object "$RUNNER_TEMP/mini-relay.sh")" = "$RELAY_BLOB"
       - name: Run native macOS CI on the Mini
         id: mini
-        if: matrix.os == 'macos-latest' && runner.os == 'Linux'
+        if: github.job == 'native_macos' && runner.os == 'Linux'
         env:
           MINI_CI_APP_ID: ${{ secrets.MINI_CI_APP_ID }}
           MINI_CI_APP_PRIVATE_KEY: ${{ secrets.MINI_CI_APP_PRIVATE_KEY }}
@@ -54,7 +79,23 @@ jobs:
       - run: just native
         if: steps.mini.outcome == 'skipped'
 
+  native_linux:
+    name: native (ubuntu-latest)
+    needs: scope
+    if: *project_ci
+    runs-on: ubuntu-latest
+    steps: *native_steps
+
+  native_windows:
+    name: native (windows-latest)
+    needs: scope
+    if: *project_ci
+    runs-on: windows-latest
+    steps: *native_steps
+
   package:
+    needs: scope
+    if: *project_ci
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -67,6 +108,8 @@ jobs:
         run: just package
 
   reference:
+    needs: scope
+    if: *project_ci
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -88,6 +131,8 @@ jobs:
         run: just reference
 
   apple:
+    needs: scope
+    if: *project_ci
     # Exercise the Intel slice too. The native matrix runs on Apple silicon.
     runs-on: macos-26-intel
     steps:
@@ -107,15 +152,17 @@ jobs:
         run: just apple-check
 
   node:
+    needs: scope
+    if: *project_ci
     uses: ./.github/workflows/node.yml
     secrets:
       MINI_CI_APP_ID: ${{ secrets.MINI_CI_APP_ID }}
       MINI_CI_APP_PRIVATE_KEY: ${{ secrets.MINI_CI_APP_PRIVATE_KEY }}
 
   release:
-    needs: [native, package, reference, apple, node]
-    # GitHub accepts a skipped required check, so always run and check the others here.
-    if: always()
+    needs: [scope, native_linux, native_macos, native_windows, package, reference, apple, node]
+    # Never turn a failed scope check or a failed product build into a pass.
+    if: always() && (needs.scope.result != 'success' || needs.scope.outputs.site_only != 'true')
     runs-on: ubuntu-latest
     steps:
       - name: Require every other job to succeed
