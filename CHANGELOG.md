@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## Rust 0.2.2
 
 - Pace large TCP writes when all streams use the relay. This reduces packet loss and long waits for retransmissions under load, at the cost of lower peak throughput on fast relays.
 - Fix a stall that could reset a stream after all bytes arrived but the peer was still waiting for end-of-stream during parallel transfers.
-- The Rust, Node.js and Bun interoperability tests now distinguish a slow reply from a shutdown timeout after the client received it. The [Node.js and Bun guide](node/README.md) explains how to choose a `drain()` timeout for large transfers and why a timeout alone doesn’t mean the transfer failed.
+- Distinguish a slow reply from a shutdown timeout after the client receives it in Rust interoperability tests.
+- Update the crates.io description and keywords, link the [cross-platform guide](https://rcanoff.github.io/tailcat-rust/) and expand the [Rust API documentation](https://docs.rs/tailcat-rust/0.2.2/tailcat_rust/).
 
 ## npm 0.3.2
 
