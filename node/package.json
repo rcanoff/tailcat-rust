@@ -3,8 +3,9 @@
   "version": "0.0.0",
   "releaseVersion": "0.3.1",
   "private": true,
-  "description": "Encrypted, authenticated TCP streams for Node.js and Bun, powered by Rust and compatible with Go Tailcat",
-  "keywords": ["tailcat", "wireguard", "derp", "nat-traversal", "p2p", "tcp", "streams", "node-api", "bun", "rust"],
+  "description": "Native encrypted peer-to-peer TCP streams for Node.js and Bun with NAT traversal, relay fallback and classic Go Tailcat compatibility",
+  "homepage": "https://rcanoff.github.io/tailcat-rust/javascript/",
+  "keywords": ["tailcat", "wireguard", "derp", "nat-traversal", "p2p", "tcp", "streams", "node-api", "bun", "rust", "typescript", "peer-to-peer"],
   "license": "BSD-3-Clause",
   "repository": {
     "type": "git",

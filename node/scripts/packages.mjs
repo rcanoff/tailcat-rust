@@ -38,7 +38,7 @@ function manifest(packageName) {
   const common = { name: packageName, version, license, repository, engines };
   if (packageName === name) {
     const optionalDependencies = Object.fromEntries(platforms.map((suffix) => [binaryName(suffix), version]));
-    return { ...common, description, keywords, type, exports, optionalDependencies };
+    return { ...common, description, homepage: source.homepage, keywords, type, exports, optionalDependencies };
   }
   const suffix = platforms.find((candidate) => binaryName(candidate) === packageName);
   return { ...common, description: `Native add-on of ${name} for ${suffix}`, ...targets[suffix] };
