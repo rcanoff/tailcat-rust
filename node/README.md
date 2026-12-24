@@ -40,7 +40,11 @@ const { Client, Identity, Server } = require('tailcat-napi');
 
 ## Example
 
-The client sends one JSON message and the server answers it. Both sides can use this module:
+This example pairs two JavaScript peers using an explicit relay region. The client sends one JSON message and the server answers it.
+
+**Pairing with Swift?** Use the [Node.js or Bun server for Swift clients](https://rcanoff.github.io/tailcat-rust/guide/#how-do-i-pair-a-nodejs-or-bun-server-with-a-swift-client) instead. Omit `region` from `Server.start({ identity, signal })` for the default map. Swift rejects embedded relay addresses. Require mutual TLS on the forwarded service.
+
+Both JavaScript peers can use this module:
 
 ```ts
 import { readFile, writeFile } from 'node:fs/promises';

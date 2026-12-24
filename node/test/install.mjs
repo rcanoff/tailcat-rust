@@ -427,6 +427,9 @@ const { [name]: root, [native]: binary } = packages;
 for (const [packageName, contents] of Object.entries(packages)) checkPackage(packageName, contents);
 assert(root.manifest.keywords?.includes('tailcat'), 'the main package is missing its Tailcat search keyword');
 assert.equal(binary.manifest.keywords, undefined, 'the add-on should not advertise the main package’s keywords');
+assert.equal(root.manifest.types, './dist/index.d.ts', 'npm must point to the bundled declarations');
+assert.equal(root.manifest.exports['.'].types, root.manifest.types);
+assert.equal(binary.manifest.types, undefined, 'the native add-on does not ship declarations');
 assert.deepEqual(
   root.manifest.optionalDependencies,
   Object.fromEntries(platforms.map((suffix) => [binaryName(suffix), version])),

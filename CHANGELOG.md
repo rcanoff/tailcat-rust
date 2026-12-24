@@ -6,6 +6,13 @@
 - Fix a stall that could reset a stream after all bytes arrived but the peer was still waiting for end-of-stream during parallel transfers.
 - The Rust, Node.js and Bun interoperability tests now distinguish a slow reply from a shutdown timeout after the client received it. The [Node.js and Bun guide](node/README.md) explains how to choose a `drain()` timeout for large transfers and why a timeout alone doesn’t mean the transfer failed.
 
+## npm 0.3.2
+
+- Link the npm listing to the [Node.js and Bun documentation](https://rcanoff.github.io/tailcat-rust/javascript/), update search keywords and expose the bundled TypeScript declarations in the package's `types` field.
+- Explain how to [pair a Node.js or Bun server with a Swift client](https://rcanoff.github.io/tailcat-rust/guide/#how-do-i-pair-a-nodejs-or-bun-server-with-a-swift-client) and choose a `drain()` timeout for large transfers.
+- Fix a stall while waiting for end-of-stream after parallel transfers.
+- Pace large writes when all streams use the relay. This reduces packet loss and retransmission delays under load, at the cost of lower peak throughput on fast relays.
+
 ## npm 0.3.1
 
 - Add npm search keywords to [`tailcat-napi`](https://www.npmjs.com/package/tailcat-napi). The API and transport are unchanged.
