@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix a stall that could reset a stream after all bytes arrived but the peer was still waiting for end-of-stream during parallel transfers.
+
 ## npm 0.3.1
 
 - Add npm search keywords to [`tailcat-napi`](https://www.npmjs.com/package/tailcat-napi). The API and transport are unchanged.
