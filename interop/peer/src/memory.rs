@@ -1,22 +1,11 @@
+use crate::wait_for;
 use crate::workload::{fill_payload, usage};
 use anyhow::{Result, ensure};
-use std::io;
 use tailcat::{RuntimeStatus, Stream, TcpBufferSize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) const STREAMS: usize = 32;
 const CHUNK: usize = 64 * 1024;
-
-// Keep the runtime driving TCP while the Go parent waits for both peers.
-async fn wait_for(command: &'static str) -> Result<()> {
-    tokio::task::spawn_blocking(move || {
-        let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
-        ensure!(line.trim() == command, "memory probe lost synchronization");
-        Ok(())
-    })
-    .await?
-}
 
 pub(crate) async fn measure(
     mut streams: Vec<Stream>,

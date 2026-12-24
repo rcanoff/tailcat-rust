@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,6 +47,9 @@ func TestBaseline(t *testing.T) {
 			}
 			client := startPeer(t, ctx, bin, pair[0], "client", addr)
 			client.finish(t)
+			if pair[1] == "Rust" {
+				server.replyVerified(t)
+			}
 			server.finish(t)
 			if n := relay.data.Load(); n < 2*size {
 				t.Fatalf("only %d DERP transport bytes", n)
@@ -79,6 +84,32 @@ type peer struct {
 	in  io.WriteCloser
 }
 
+// Matches fewer than 32 bytes, so a line cut to that length is never reported.
+var progressLine = regexp.MustCompile(`^# (?:start|registered|listening|connected|accepted|dialed|idle|request-sent|request-received|reply-sent|reply-received|reply-confirmed|drained|closed) [0-9]{1,7}$`)
+
+// progress collects a peer's fixed progress lines from stderr. Anything else
+// could quote a credential, so it is dropped without being reported.
+type progress struct {
+	line   []byte
+	stages []string
+}
+
+func (p *progress) Write(b []byte) (int, error) {
+	for _, c := range b {
+		if c != '\n' {
+			if len(p.line) < 32 {
+				p.line = append(p.line, c)
+			}
+			continue
+		}
+		if len(p.stages) < 32 && progressLine.Match(p.line) {
+			p.stages = append(p.stages, string(p.line[2:]))
+		}
+		p.line = p.line[:0]
+	}
+	return len(b), nil
+}
+
 func startPeer(t testing.TB, ctx context.Context, bin, language, role, input string) *peer {
 	t.Helper()
 	if language == "Go" {
@@ -95,6 +126,8 @@ func startPeer(t testing.TB, ctx context.Context, bin, language, role, input str
 	if err != nil {
 		t.Fatal(err)
 	}
+	var stderr progress
+	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +136,19 @@ func startPeer(t testing.TB, ctx context.Context, bin, language, role, input str
 			cmd.Process.Kill()
 			cmd.Wait()
 		}
+		// Benchmarks print every log line, so stay quiet unless asked.
+		if !t.Failed() && !testing.Verbose() {
+			return
+		}
+		status := cmd.ProcessState.String()
+		if status == "signal: killed" {
+			// Tell a passed deadline from a peer stopped because the case ended.
+			status += fmt.Sprintf(" (%v)", ctx.Err())
+		}
+		if len(stderr.stages) > 0 {
+			status += "; progress in ms: " + strings.Join(stderr.stages, ", ")
+		}
+		t.Logf("%s %s: %s", language, role, status)
 	})
 	if _, err := io.WriteString(in, input+"\n"); err != nil {
 		t.Fatal(err)
@@ -117,6 +163,14 @@ func (p *peer) line(t testing.TB) string {
 		t.Fatalf("peer stopped before completing the exchange: %v (%v)", err, p.out.Err())
 	}
 	return p.out.Text()
+}
+
+// Release the Rust server only after the client verified every byte and EOF.
+func (p *peer) replyVerified(t testing.TB) {
+	t.Helper()
+	if _, err := io.WriteString(p.in, "verified\n"); err != nil {
+		t.Fatalf("confirming the reply to the Rust server: %v", err)
+	}
 }
 
 func (p *peer) finish(t testing.TB) {
