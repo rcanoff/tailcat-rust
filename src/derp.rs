@@ -1234,4 +1234,49 @@ mod tests {
             (b.public(), b"world".to_vec())
         );
     }
+
+    /// Issue #84: a peer's last packet must outlive a failed reply to that peer.
+    /// The paused clock keeps the relay's own timeouts independent of host load.
+    #[tokio::test(start_paused = true)]
+    async fn relay_forwards_a_received_packet_when_a_reply_to_its_sender_fails() {
+        const PIPE: usize = 64;
+        let sender = Identity::generate();
+        let recipient = [2; 32];
+        let (forward, mut forwarded) = mpsc::channel(1);
+        let clients = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        clients.lock().await.insert(recipient, forward);
+        let (mut departing, stream) = tokio::io::duplex(PIPE);
+        let relay = tokio::spawn(super::local::local_relay_client(
+            stream,
+            Identity::generate(),
+            clients.clone(),
+        ));
+        authenticate(&mut departing, &sender, false).await.unwrap();
+
+        // The reply cannot fit in the pipe. Its first byte proves the relay is
+        // writing it, and leaving the rest unread keeps that write pending.
+        clients.lock().await[&sender.public()]
+            .try_send(([3; 32], vec![0; PIPE]))
+            .unwrap();
+        assert_eq!(departing.read_u8().await.unwrap(), 5);
+
+        // The relay ignores the second frame, which cannot fit in the pipe
+        // either. Finishing it proves the relay read past the whole packet.
+        let mut packet = recipient.to_vec();
+        packet.extend(b"final");
+        write_frame(&mut departing, 4, &packet).await.unwrap();
+        write_frame(&mut departing, 7, &[1; PIPE]).await.unwrap();
+
+        // Departure fails the pending reply. Only forwarding matters here, not
+        // how the relay reports the disconnect.
+        drop(departing);
+        let _ = relay.await.unwrap();
+        // No sender outlives the relay and this map, so recv cannot stall.
+        drop(clients);
+        let received = forwarded
+            .recv()
+            .await
+            .expect("the relay discarded a packet it had already received");
+        assert_eq!(received, (sender.public(), b"final".to_vec()));
+    }
 }
