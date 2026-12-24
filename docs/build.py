@@ -61,4 +61,6 @@ with tempfile.TemporaryDirectory() as tmp:
 <meta property="og:type" content="website"><meta property="og:url" content="{url}">
 <meta name="twitter:card" content="summary">
 <script type="application/ld+json">{json.dumps(schema)}</script>'''
+        if slug == 'index':
+            meta += '\n<meta name="google-site-verification" content="NJXvpuVpmWaTDbka51msgRPQGi_gmP-KipvgF6bsCfQ" />'
         path.write_text(path.read_text().replace('</head>', meta + '</head>'))
