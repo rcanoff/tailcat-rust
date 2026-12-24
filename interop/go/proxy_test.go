@@ -238,6 +238,7 @@ func TestProxy(t *testing.T) {
 			}
 			if mode == "server" {
 				startPeer(t, ctx, bin, "Go", "client", addr).finish(t)
+				server.replyVerified(t)
 			} else {
 				client := startPeer(t, ctx, bin, "Rust", "proxy-"+mode, p.addr+" "+addr)
 				if mode == "cancel" {

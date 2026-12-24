@@ -4,9 +4,9 @@ mod workload;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::{
-    io,
+    io::{self, Write},
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tailcat::{
     Address, Admission, Client, ClientConfig, Error, Identity, Server, ServerConfig, Stream,
@@ -123,12 +123,7 @@ fn main() -> Result<()> {
                             );
                             // Stay alive so process teardown cannot masquerade as cancellation.
                             println!("cancelled");
-                            let reply = tokio::task::spawn_blocking(|| {
-                                let mut line = String::new();
-                                io::stdin().read_line(&mut line).map(|_| line)
-                            })
-                            .await??;
-                            ensure!(reply.trim() == "observed");
+                            wait_for("observed").await?;
                         }
                         _ => bail!("unknown proxy role"),
                     }
@@ -268,7 +263,25 @@ async fn keep_alive_server(input: &str) -> Result<()> {
     Ok(())
 }
 
+// Keep driving TCP on the current-thread runtime while the parent coordinates peers.
+async fn wait_for(command: &'static str) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        ensure!(line.trim() == command, "peer lost synchronization");
+        Ok(())
+    })
+    .await?
+}
+
+/// Reports a fixed stage name only. Diagnostics must never fail the exchange.
+fn progress(started: Instant, stage: &'static str) {
+    let _ = writeln!(io::stderr(), "# {stage} {}", started.elapsed().as_millis());
+}
+
 async fn server(input: &str, http_proxy: Option<std::net::SocketAddr>) -> Result<()> {
+    let started = Instant::now();
+    progress(started, "start");
     let server = Server::start(ServerConfig {
         region: Some(serde_json::from_str(input)?),
         admission: Admission::Any,
@@ -276,15 +289,25 @@ async fn server(input: &str, http_proxy: Option<std::net::SocketAddr>) -> Result
         ..Default::default()
     })
     .await?;
+    progress(started, "registered");
     if http_proxy.is_some() {
         ensure!(server.status().await?.udp_port.is_none());
     }
     let mut listener = server.listen(1234).await?;
+    progress(started, "listening");
     println!("{}", server.address().encode());
     let mut stream = listener.accept().await?;
+    progress(started, "accepted");
     receive(&mut stream, 53).await?;
+    progress(started, "request-received");
     send(&mut stream, 167).await?;
+    progress(started, "reply-sent");
+    // Delivery can outlast the drain budget. Let the client verify the reply
+    // and EOF under the case deadline before starting the shutdown clock.
+    wait_for("verified").await?;
+    progress(started, "reply-confirmed");
     server.drain_tcp(Duration::from_secs(5)).await?;
+    progress(started, "drained");
     let direct = server
         .status()
         .await?
@@ -292,26 +315,35 @@ async fn server(input: &str, http_proxy: Option<std::net::SocketAddr>) -> Result
         .iter()
         .any(|p| p.direct_endpoint.is_some());
     server.close().await?;
+    progress(started, "closed");
     println!("{}", json!({"ok":true, "direct":direct}));
     Ok(())
 }
 
 async fn client(config: ClientConfig) -> Result<()> {
+    let started = Instant::now();
+    progress(started, "start");
     let proxied = config.http_proxy.is_some();
     let client = Client::connect(config).await?;
+    progress(started, "connected");
     if proxied {
         ensure!(client.status().await?.udp_port.is_none());
     }
     let mut stream = client.dial(1234).await?;
+    progress(started, "dialed");
     tokio::time::sleep(Duration::from_millis(250)).await;
     let start = usage()?.0;
     PARKS.store(0, Ordering::Relaxed);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let parks = PARKS.load(Ordering::Relaxed);
     let cpu = usage()?.0 - start;
+    progress(started, "idle");
     send(&mut stream, 53).await?;
+    progress(started, "request-sent");
     receive(&mut stream, 167).await?;
+    progress(started, "reply-received");
     client.drain_tcp(Duration::from_secs(5)).await?;
+    progress(started, "drained");
     let direct = client
         .status()
         .await?
@@ -319,6 +351,7 @@ async fn client(config: ClientConfig) -> Result<()> {
         .iter()
         .any(|p| p.direct_endpoint.is_some());
     client.close().await?;
+    progress(started, "closed");
     println!(
         "{}",
         json!({"ok":true, "direct":direct, "parks":parks, "CPUms":cpu, "PeakKiB":usage()?.1})
