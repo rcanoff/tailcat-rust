@@ -24,6 +24,14 @@ sed '/^    \.binaryTarget(name: "CTailcat",/c\
     xcodebuild -quiet -scheme Tailcat -destination "$destination" -derivedDataPath "$work/.derived" \
       CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES build
   done
+  if [[ -n ${2:-} ]]; then
+    xcodebuild -quiet docbuild -scheme Tailcat -destination 'platform=macOS' -derivedDataPath "$work/.derived" \
+      OTHER_DOCC_FLAGS='--transform-for-static-hosting --hosting-base-path tailcat-rust/swift'
+    docs="$work/.derived/Build/Products/Debug/Tailcat.doccarchive"
+    test -s "$docs/documentation/tailcat/index.html"
+    test -s "$docs/data/documentation/tailcat.json"
+    COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 --uname root --gname root -czf "$2" -C "$docs" .
+  fi
 )
 probe=$(swift build --package-path "$work" --show-bin-path)/AppleProbe
 cd interop/go

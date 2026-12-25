@@ -122,7 +122,7 @@ def revision_dates():
     if Path('.git').exists():
         history = subprocess.check_output([
             'git', 'log', '--format=@%cs', '--name-only', '--', 'docs', 'README.md',
-            'node/README.md', 'node/index.ts', 'node/native.d.ts', 'apple/Sources',
+            'node/README.md', 'node/index.ts', 'node/native.d.ts',
         ], text=True)
         for line in history.splitlines():
             if line.startswith('@'):
@@ -151,7 +151,8 @@ def write_sitemap(pages, api_dir):
         for index in ('swift/documentation/tailcat/index.html', 'typescript/index.html'):
             if not (output / index).is_file():
                 raise FileNotFoundError(f'Missing API reference: {index}')
-        swift = max((d for p, d in dates.items() if p.startswith('apple/Sources/')), default=None)
+        released = api_dir / 'swift.date'
+        swift = date.fromisoformat(released.read_text().strip()).isoformat() if released.exists() else None
         js = max((dates[p] for p in ('node/index.ts', 'node/native.d.ts') if p in dates), default=None)
         for doc in sorted((output / 'swift/documentation').rglob('index.html')):
             add(doc.parent.relative_to(output).as_posix() + '/', swift)
