@@ -49,8 +49,8 @@ codesign --verify --strict -R="$requirement" "$work/CTailcat.xcframework"
 bash apple/inputs.sh | diff -u - "$work/CTailcat.xcframework/Inputs.sha256" ||
   { echo 'The archive was built from other sources. Run `just apple-prepare` again.' >&2; exit 1; }
 
-if [[ $1 != verify ]]; then
-  # Exercise the actual ZIP against the Swift sources in this checkout, including
-  # any changes made between preparation and merge.
-  bash apple/test.sh "$work/CTailcat.xcframework"
-fi
+# Only publication needs DocC. Build it in the same private checkout as the tests.
+case $1 in
+  prepare) bash apple/test.sh "$work/CTailcat.xcframework" ;;
+  check) bash apple/test.sh "$work/CTailcat.xcframework" "$candidate/Tailcat.doccarchive.tar.gz" ;;
+esac

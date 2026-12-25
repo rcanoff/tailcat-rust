@@ -75,6 +75,17 @@ jobs:
       - name: Resolve and test the published Swift package
         run: swift test -Xswiftc -warnings-as-errors
 
+  # Dispatch on main so Pages uses current guides and the normal deployment permissions.
+  swift-docs:
+    needs: swift-verify
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - run: gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   rust-publish:
     needs: preflight
     if: needs.preflight.outputs.product == 'rust'

@@ -153,7 +153,11 @@ const template = join(scratch, 'template');
     if (existsSync(join(source, path))) write(path, readFileSync(join(source, path)));
   }
   // Stands in for the long Swift tests of the extracted archive.
-  write('apple/test.sh', 'set -eu\ntest -f "$1/Inputs.sha256"\neval "${DURING_TESTS:-}"\n');
+  write('apple/test.sh', `set -eu
+test -f "$1/Inputs.sha256"
+eval "\${DURING_TESTS:-}"
+if [[ -n \${2:-} ]]; then printf 'Swift reference' > "$2"; fi
+`);
   write('.gitignore', '/dist/\n');
   write('src/lib.rs', '');
   write('ffi/src/lib.rs', '');
@@ -225,7 +229,11 @@ test('swift releases the archive that was tested, even if another one replaces i
     title: 'Swift 0.4.0',
     latest: 'true',
     notes: '### Fixed\n\n- Swift notes.',
-    assets: { 'CTailcat.xcframework.zip': zip, 'CTailcat.xcframework.zip.sha256': sum },
+    assets: {
+      'CTailcat.xcframework.zip': zip,
+      'CTailcat.xcframework.zip.sha256': sum,
+      'Tailcat.doccarchive.tar.gz': 'Swift reference',
+    },
   });
 });
 
@@ -300,6 +308,7 @@ refuses('an archive built from other sources', 'swift', /apple-prepare/, ({ writ
   push();
 });
 refuses('Swift when its tests fail', 'swift', /tests failed/, undefined, { DURING_TESTS: 'echo tests failed >&2; exit 1' });
+refuses('Swift without a DocC archive', 'swift', /DocC/, undefined, { DURING_TESTS: 'exit 0' });
 refuses('a file changed during the Swift tests', 'swift', /clean main/, undefined, { DURING_TESTS: 'echo >> Package.swift' });
 const commit = 'git commit --quiet --allow-empty --message Later';
 refuses('notes changed during the CI lookup', 'rust', /clean main/, undefined, {

@@ -57,11 +57,13 @@ if [[ $product == swift ]]; then
     exit 1
   }
   bash apple/release.sh check "$work"
+  docs="$work/Tailcat.doccarchive.tar.gz"
+  [[ -s $docs ]] || { echo 'Missing Swift DocC archive.' >&2; exit 1; }
   # The Swift tests take long enough for main or the tags to change.
   selected=$tag
   select_tag
   [[ $tag == "$selected" ]] || { echo 'The selected tag changed during the release checks.' >&2; exit 1; }
-  assets=("$work/$archive" "$work/$archive.sha256")
+  assets=("$work/$archive" "$work/$archive.sha256" "$docs")
 fi
 
 # The lookups above take time. Publish only the commit and notes that they checked.

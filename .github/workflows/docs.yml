@@ -3,14 +3,14 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: &site_inputs ['README.md', 'docs/**', 'node/README.md', 'node/index.ts', 'node/native.d.ts', 'node/tsconfig.json', 'node/package*.json', 'apple/Sources/**', 'Package.swift', '.github/workflows/docs.yml']
+    paths: &site_inputs ['README.md', 'docs/**', 'node/README.md', 'node/index.ts', 'node/native.d.ts', 'node/tsconfig.json', 'node/package*.json', '.github/workflows/docs.yml']
   pull_request:
     paths: *site_inputs
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -24,9 +24,27 @@ jobs:
           cd node
           npm ci --ignore-scripts
           npx --yes --package=typedoc@0.28.14 --package=typescript@5.9.3 typedoc index.ts --out ../dist/api/typescript --readme none
-      - run: |
-          xcodebuild docbuild -scheme Tailcat -destination 'platform=macOS' -derivedDataPath dist/xcode OTHER_DOCC_FLAGS='--transform-for-static-hosting --hosting-base-path tailcat-rust/swift'
-          cp -R "$(find dist/xcode -name Tailcat.doccarchive -print -quit)" dist/api/swift
+      - name: Fetch the released Swift reference
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Only Swift releases get the latest mark (release/create.sh).
+          repo=rcanoff/tailcat-rust
+          release=$(gh api "repos/$repo/releases/latest")
+          tag=$(jq -er '.tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' <<< "$release")
+          if [[ $tag == v0.2.1 ]]; then
+            # This immutable release predates the DocC asset.
+            archive=docs/swift-v0.2.1.tar.gz
+          else
+            name=Tailcat.doccarchive.tar.gz
+            archive="$RUNNER_TEMP/$name"
+            digest=$(jq -er --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<< "$release")
+            gh release download "$tag" -R "$repo" -p "$name" -O "$archive"
+            echo "${digest#sha256:}  $archive" | shasum -a 256 -c -
+          fi
+          mkdir dist/api/swift
+          tar -xzf "$archive" -C dist/api/swift
+          jq -er '.published_at | fromdateiso8601 | strftime("%Y-%m-%d")' <<< "$release" > dist/api/swift.date
       - run: uv run docs/build.py --api-dir dist/api
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
