@@ -22,7 +22,7 @@ Follow [Connect Node.js and Rust without port forwarding or a VPN](node-rust-p2p
 
 ## How can my iPhone app securely connect to my desktop without a VPN?
 
-Follow the [iPhone and desktop walkthrough](iphone.md). Use a map-based invitation and require mutual TLS over the forwarded connection. A plaintext ping server is not a mutual TLS service.
+Follow the [iPhone and desktop walkthrough](iphone.md) or run the [Ollama chat example for SwiftUI and Node.js](iphone-ollama.md). Use a map-based invitation and require mutual TLS over the forwarded connection. A plaintext ping server is not a mutual TLS service.
 
 ## How do I pair a Node.js or Bun server with a Swift client?
 

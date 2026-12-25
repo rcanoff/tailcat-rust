@@ -18,6 +18,7 @@ Available for Rust, Swift, Node.js and Bun.
 - [Build a Tailcat client](client.md)
 - [Run a Tailcat service behind NAT](guide.md)
 - [Connect Node.js and Rust without port forwarding](node-rust-p2p.md)
+- [Chat with Ollama on your Mac from an iPhone](iphone-ollama.md)
 - [Connect an iPhone to a desktop](iphone.md)
 - [Connect different runtimes](interop.md)
 

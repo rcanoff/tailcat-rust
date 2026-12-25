@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import material
 import yaml
@@ -21,6 +22,7 @@ base = 'https://rcanoff.github.io/tailcat-rust/'
 repo = 'https://github.com/rcanoff/tailcat-rust'
 output = Path('dist/site').resolve()
 theme = Path('docs/theme').resolve()
+chat_files = [Path('docs/ollama') / name for name in ('ContentView.swift', 'serve.sh', 'chat.mjs')]
 
 # Only these documents enter navigation, search, Markdown and the sitemap.
 # Keep existing public paths even when the navigation labels change.
@@ -35,6 +37,7 @@ sections = {
     ],
     'Use Cases': [
         ('node-rust-p2p', 'Node.js to Rust behind NAT', 'Connect a Node.js client to a Rust server over P2P without port forwarding, a VPN or Go. Run both apps with tailcat-napi and tailcat-rust and check relay fallback.'),
+        ('iphone-ollama', 'Ollama on your iPhone', 'Chat with Ollama running on your Mac from an iPhone over cellular or Wi-Fi. Stream replies to SwiftUI through a private Node.js service without a VPN or port forwarding.'),
     ],
     'Guides': [
         ('client', 'Build a Tailcat client', 'Enroll a client identity, use an invitation and open an authenticated stream to a virtual port.'),
@@ -77,6 +80,8 @@ def article(slug, readme):
     if slug == 'javascript':
         sources.append(Path('node/README.md'))
         text += '\n\n## Install\n' + sources[-1].read_text().split('\n## Install\n', 1)[1]
+    if slug == 'iphone-ollama':
+        sources.extend(chat_files)
     if slug == 'interop':
         sources.append(Path('docs/node-rust-p2p.md'))
         client, = re.findall(r'^```js\n.*?^```$', sources[-1].read_text(), re.M | re.S)
@@ -185,6 +190,10 @@ def build(source, api_dir):
             if api_dir:
                 text = text.replace('](' + base, '](/tailcat-rust/')
             (source / f'{slug}.md').write_text('---\n' + yaml.safe_dump(meta) + '---\n\n' + text + '\n')
+    # Never package dependencies, invitations or keys from a local example run.
+    with ZipFile(source / 'iphone-ollama.zip', 'w', compression=ZIP_DEFLATED) as archive:
+        for path in chat_files:
+            archive.write(path, 'iphone-ollama/' + path.name)
     (source / 'llms.txt').write_text('\n'.join(links) + '\n')
     (source / 'llms-full.txt').write_text('\n\n'.join(articles.values()) + '\n')
     (source / 'robots.txt').write_text(f'User-agent: *\nAllow: /tailcat-rust/\nSitemap: {base}sitemap.xml\n')

@@ -4,6 +4,8 @@ Use `Tailcat` on iOS or macOS to reach a [Tailcat service](guide.md) running in 
 
 The Swift package includes the Rust transport in a signed XCFramework. Your app and its CI need Swift 6, not Rust or CMake.
 
+Start with the [SwiftUI app that streams replies from Ollama on a Mac](iphone-ollama.md), or add Tailcat to your own project below.
+
 ## Add the package
 
 In Xcode, choose **File > Add Package Dependencies**, enter `https://github.com/rcanoff/tailcat-rust.git` and add **Tailcat** to the app target. Choose a [published release](https://github.com/rcanoff/tailcat-rust/releases) starting at `0.2.0` with `CTailcat.xcframework.zip` attached. A branch or a tag without the asset cannot supply that binary.

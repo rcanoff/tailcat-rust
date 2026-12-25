@@ -9,4 +9,6 @@ Use this guide when adding authenticated TCP streams to an app, not for modifyin
 5. Start listening before handing out the invitation. Dial the same virtual port and check the peer identity. Authorize each operation. For a [Node.js or Bun server with a Swift client](guide.md), use `Server.start({ identity, signal })` without `region` and omit `relayMapURL` on Swift for the default map. Swift rejects embedded relays. Require mutual TLS through the loopback forward.
 6. Test an unregistered peer, a revoked peer and interrupted delivery. Use a private test relay where both peers support it. Node.js and Bun servers have no private map option for Swift clients; do not add `region` for this pairing. Replace the invitation after each JS server restart. Verify no side effect is repeated after reconnect. Release streams and close endpoints. Report runtime, version, path and test results without secrets.
 
+For a complete SwiftUI client and Node.js service with mutual TLS, use the [iPhone and Ollama example](iphone-ollama.md). It shows how to authenticate the Mac by service name, bound the request and detect a truncated stream.
+
 Use the [Context7 library ID](context7.md) for targeted retrieval or the [machine-readable documentation](machine-readable.md) for a direct Markdown index.
