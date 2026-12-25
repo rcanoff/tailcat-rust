@@ -10,6 +10,8 @@
 
 Pair an iPhone with a service on your Mac, or stream data between two workers behind NAT. A relay carries encrypted traffic until a direct UDP path works and serves as a fallback. Your app controls pairing and authorizes each operation.
 
+**Using Node.js and Rust together?** [Connect a Node.js client to a Rust server behind NAT](https://rcanoff.github.io/tailcat-rust/node-rust-p2p/) with `tailcat-napi` and `tailcat-rust`. Run both apps without Go, the Tailcat CLI or port forwarding.
+
 ## Choose your runtime
 
 | Runtime | Package | Client | Server | Supported targets |
