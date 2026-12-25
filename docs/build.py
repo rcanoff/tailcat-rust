@@ -28,7 +28,6 @@ with tempfile.TemporaryDirectory() as tmp:
     full = []
     for slug, (label, path) in pages.items():
         text = Path(path).read_text().replace('../README.md#', repo + '#').replace('../CONTRIBUTING.md#', repo + '/blob/main/CONTRIBUTING.md#')
-        text = text.replace('```no_run', '```rust').replace('# fn configure(', 'fn configure(').replace('\n# }\n```', '\n}\n```')
         if slug == 'index':
             text = text.replace(repo + '/blob/main/docs/ios.md', 'ios.md').replace(repo + '/tree/main/node#readme', 'javascript.md').replace(repo + '/blob/main/docs/guide.md', 'guide.md')
             text = text.replace('## Installation', '## API references\n\n[Tokio streams](https://docs.rs/tailcat-rust/) · [Swift DocC](/tailcat-rust/swift/documentation/tailcat/) · [TypeScript](/tailcat-rust/typescript/) · [Agent checklist](integrate.md)\n\n## Installation', 1)

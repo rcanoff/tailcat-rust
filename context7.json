@@ -1,0 +1,11 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "Tailcat for Rust, Swift, Node.js and Bun",
+  "description": "Encrypted peer-to-peer TCP streams with NAT traversal and relay fallback. Includes tailcat-rust for Tokio, tailcat-napi for Node.js and Bun with TypeScript declarations, and a Swift client for iOS and macOS. Compatible with the classic TCP transport of Go Tailcat v0.8.0.",
+  "folders": ["docs", "node"],
+  "excludeFiles": ["AGENTS.md", "BINDING_LICENSES.txt"],
+  "rules": [
+    "Use the tailcat-rust crate (tailcat_rust in code), the tailcat-napi npm package, or the Tailcat Swift package. They are versioned independently.",
+    "For a Node.js or Bun server and Swift client using the default relay map, omit region on the server and relayMapURL on the client. Swift rejects embedded relay addresses. Require mutual TLS through the forwarded port."
+  ]
+}
