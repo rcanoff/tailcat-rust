@@ -12,7 +12,9 @@ const api = path => JSON.parse(execFileSync('gh', ['api', `repos/${repo}/${path}
 export function checkEnvironment(env, policies) {
   assert.equal(env.can_admins_bypass, false, 'Disable administrator bypass');
   const rule = env.protection_rules.find(r => r.type === 'required_reviewers');
-  assert.deepEqual(rule?.reviewers.map(r => [r.type, r.reviewer.login]), [['User', 'rcanoff']], 'Require owner approval');
+  const expected = env.name === 'swift-publish' ? ['felipefdl', 'rcanoff'] : ['rcanoff'];
+  assert(rule?.reviewers.every(r => r.type === 'User'), 'Require individual reviewers');
+  assert.deepEqual(rule.reviewers.map(r => r.reviewer.login).sort(), expected, `Unexpected reviewers for ${env.name}`);
   assert.equal(env.deployment_branch_policy?.custom_branch_policies, true);
   assert.equal(policies.total_count, 1);
   assert.deepEqual(policies.branch_policies.map(p => [p.type, p.name]), [['branch', 'main']], 'Allow only the main branch');

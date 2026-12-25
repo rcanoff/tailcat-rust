@@ -186,7 +186,8 @@ Use **Actions → Swift SDK → Run workflow** on `main` twice. Neither a merge 
 
 #### One-time hosted setup
 
-- In **Settings → Environments**, create `swift-signing` and `swift-publish`. For each, require `rcanoff` as the only reviewer, allow self-review, disable administrator bypass and select **Selected branches and tags** with exactly one **branch** rule: `main`. Do not add a tag rule. The workflow checks both environments before requesting approval.
+- In **Settings → Environments**, require only `rcanoff` for `swift-signing`. For `swift-publish`, list exactly `rcanoff` and `felipefdl` as required reviewers. GitHub accepts approval from either one.
+- For both environments, allow self-review, disable administrator bypass and select **Selected branches and tags** with exactly one **branch** rule: `main`. Do not add a tag rule. The workflow checks both environments before requesting approval.
 - In `swift-signing` only, set `APPLE_CERTIFICATE` (base64 of the Apple Distribution `.p12` including its private key for team `ZGY97R7UU2`) and `APPLE_CERTIFICATE_PASSWORD`. Do not use the Developer ID Application certificate. Leave `swift-publish` empty.
 - Under **Settings → Actions → General → Workflow permissions**, allow GitHub Actions to create pull requests. Do not relax branch protection. The bot uses its own token, not a maintainer token.
 
