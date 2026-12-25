@@ -2,6 +2,8 @@
 
 Suppose a Swift app on your iPhone needs to fetch a document from your Mac. Embed a Tailcat server in the desktop app and expose only the document service. The phone needs no VPN profile, and the desktop does not need an inbound internet port.
 
+For a working example with streaming and mutual TLS, [chat with Ollama on your Mac from an iPhone](iphone-ollama.md).
+
 ## Prepare the desktop
 
 1. Run the [Swift enrollment step](ios.md#pair-the-device-once). Store the phone's private key in Keychain and verify its public key on the desktop.
