@@ -8,13 +8,14 @@ import { test } from 'node:test';
 import { checkEnvironment, prepareVersion, signedArtifact } from './swift.mjs';
 
 const environment = {
+  name: 'swift-signing',
   can_admins_bypass: false,
   deployment_branch_policy: { custom_branch_policies: true, protected_branches: false },
   protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User', reviewer: { login: 'rcanoff' } }] }],
 };
 const main = { total_count: 1, branch_policies: [{ type: 'branch', name: 'main' }] };
 
-test('only the owner can approve and only main can deploy', () => {
+test('only the owner can approve signing and only main can deploy', () => {
   checkEnvironment(environment, main);
   for (const change of [{ protection_rules: [] }, { can_admins_bypass: true }, { deployment_branch_policy: null },
     { protection_rules: [{ type: 'required_reviewers', reviewers: [{ type: 'User', reviewer: { login: 'other' } }] }] }]) {
@@ -23,6 +24,21 @@ test('only the owner can approve and only main can deploy', () => {
   for (const change of [{ total_count: 2 }, { branch_policies: [{ type: 'tag', name: 'main' }] },
     { branch_policies: [{ type: 'branch', name: '*' }] }]) {
     assert.throws(() => checkEnvironment(environment, { ...main, ...change }));
+  }
+});
+
+test('either release reviewer can approve publication, but not access signing keys', () => {
+  const owner = environment.protection_rules[0].reviewers[0];
+  const felipe = { type: 'User', reviewer: { login: 'felipefdl' } };
+  const publish = (...reviewers) => ({
+    ...environment, name: 'swift-publish', protection_rules: [{ type: 'required_reviewers', reviewers }],
+  });
+  checkEnvironment(publish(owner, felipe), main);
+  checkEnvironment(publish(felipe, owner), main);
+  assert.throws(() => checkEnvironment({ ...publish(owner, felipe), name: 'swift-signing' }, main));
+  for (const reviewers of [[owner], [felipe], [owner, { ...felipe, type: 'Team' }],
+    [owner, felipe, { type: 'User', reviewer: { login: 'other' } }]]) {
+    assert.throws(() => checkEnvironment(publish(...reviewers), main));
   }
 });
 
