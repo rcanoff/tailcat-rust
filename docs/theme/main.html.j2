@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+
+{% block htmltitle %}
+  {% if page and page.meta.heading %}
+    <title>{{ page.meta.heading | e }}{% if not page.is_homepage %} · Tailcat{% endif %}</title>
+  {% else %}{{ super() }}{% endif %}
+{% endblock %}
+
+{% block extrahead %}
+  {% if page and page.meta.heading %}
+    <meta property="og:title" content="{{ page.meta.heading | e }}">
+    <meta property="og:description" content="{{ page.meta.description | e }}">
+    <meta property="og:type" content="{{ 'website' if page.is_homepage else 'article' }}">
+    <meta property="og:url" content="{{ page.canonical_url }}">
+    <meta name="twitter:card" content="summary">
+    <link rel="alternate" type="text/markdown" href="{{ page.file.src_uri | url }}">
+    {% if page.is_homepage %}
+      <meta name="google-site-verification" content="NJXvpuVpmWaTDbka51msgRPQGi_gmP-KipvgF6bsCfQ">
+      <script type="application/ld+json">{{ {
+        '@context': 'https://schema.org', '@type': 'SoftwareSourceCode', 'name': page.meta.heading,
+        'description': page.meta.description, 'codeRepository': config.repo_url, 'url': config.site_url,
+        'programmingLanguage': ['Rust', 'Swift', 'JavaScript', 'TypeScript']
+      } | tojson }}</script>
+    {% endif %}
+  {% endif %}
+{% endblock %}
+
+{% block content %}
+  {% if page.is_homepage %}
+    <div class="landing">
+      {% include 'connection.svg' %}
+      {{ page.content }}
+    </div>
+  {% else %}
+    <div class="section-label">{{ page.parent.title }}</div>
+    {{ super() }}
+  {% endif %}
+  <nav class="article-files" aria-label="Machine-readable documentation">
+    <a href="{{ page.file.src_uri | url }}">Raw Markdown</a>
+    <a href="{{ 'llms.txt' | url }}">Agent index</a>
+    <a href="{{ 'llms-full.txt' | url }}">Full text</a>
+  </nav>
+{% endblock %}

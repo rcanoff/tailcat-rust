@@ -1,66 +1,225 @@
-# Run from the repository root: uv run docs/build.py
+# From the repository root: uv run docs/build.py [--api-dir dist/api]
 # /// script
 # dependencies = ["mkdocs-material==9.6.23", "mkdocs<2"]
 # ///
+import argparse
+from datetime import date
+import gzip
 import json
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import tempfile
+from urllib.parse import quote
+import xml.etree.ElementTree as ET
+
+import material
+import yaml
 
 base = 'https://rcanoff.github.io/tailcat-rust/'
 repo = 'https://github.com/rcanoff/tailcat-rust'
-title = 'Tailcat for Rust, Swift, Node.js and Bun'
-summary = 'Connect apps behind NAT with Tailcat client and server libraries for Rust, Node.js and Bun, or the Swift client for iOS and macOS.'
-# Explicit allowlist: never publish planning files or contributor instructions.
-pages = {
-    'index': ('Start here', 'README.md'),
-    'guide': ('Run a Tailcat service', 'docs/guide.md'),
-    'ios': ('Swift Tailcat client', 'docs/ios.md'),
-    'javascript': ('Node.js and Bun', 'node/README.md'),
-    'integrate': ('Coding agents', 'docs/integrate.md'),
-}
 output = Path('dist/site').resolve()
-with tempfile.TemporaryDirectory() as tmp:
-    root = Path(tmp)
-    source = root / 'pages'
-    source.mkdir()
-    links = [f'# {title}', f'> {summary}', '## Documentation']
-    full = []
-    for slug, (label, path) in pages.items():
-        text = Path(path).read_text().replace('../README.md#', repo + '#').replace('../CONTRIBUTING.md#', repo + '/blob/main/CONTRIBUTING.md#')
-        if slug == 'index':
-            text = text.replace(repo + '/blob/main/docs/ios.md', 'ios.md').replace(repo + '/tree/main/node#readme', 'javascript.md').replace(repo + '/blob/main/docs/guide.md', 'guide.md')
-            text = text.replace('## Choose your runtime', f'## Choose your runtime\n\n{summary}', 1)
-            text = text.replace('## Installation', '## API references\n\n[Tokio streams](https://docs.rs/tailcat-rust/) · [Swift DocC](/tailcat-rust/swift/documentation/tailcat/) · [TypeScript](/tailcat-rust/typescript/) · [Agent checklist](integrate.md)\n\n## Installation', 1)
-        raw = text.replace('](/tailcat-rust/', f']({base}')
-        for target in pages:
-            raw = raw.replace(f']({target}.md)', f']({base}{target}/)')
-        (source / f'{slug}.md').write_text(text + f'\n[Raw Markdown]({base}{slug}.md) · [Agent index]({base}llms.txt) · [Full text]({base}llms-full.txt)\n')
-        links.append(f'- [{label}]({base}{slug}.md)')
-        full.append(raw)
-    for name, body in [('llms', '\n\n'.join(links)), ('llms-full', '\n\n'.join(full))]:
-        (source / f'{name}.txt').write_text(body + '\n')
+theme = Path('docs/theme').resolve()
+
+# Only these documents enter navigation, search, Markdown and the sitemap.
+# Keep existing public paths even when the navigation labels change.
+sections = {
+    '': [
+        ('index', 'Home', 'Connect applications across networks with encrypted peer-to-peer TCP streams in Rust, Swift, Node.js and Bun. No VPN, account or port forwarding required.'),
+    ],
+    'Getting started': [
+        ('what-is-tailcat', 'What is Tailcat?', 'See when to embed Tailcat in an app, which peers can listen, and what your application must handle.'),
+        ('installation', 'Installation', 'Install tailcat-rust, the Tailcat Swift package or tailcat-napi. Check compiler, runtime and platform requirements.'),
+        ('first-connection', 'Your first connection', 'Pair the Rust examples in two terminals, exchange keys safely and verify a complete ping and pong.'),
+    ],
+    'Guides': [
+        ('client', 'Build a Tailcat client', 'Enroll a client identity, use an invitation and open an authenticated stream to a virtual port.'),
+        ('guide', 'Run a Tailcat service', 'Run a private service behind NAT with Rust, Node.js or Bun. Admit a device and issue a Swift-compatible invitation.'),
+        ('nat', 'Connect behind NAT', 'Check relay access, firewall requirements and virtual ports when connecting apps on different networks.'),
+        ('iphone', 'Connect an iPhone to a desktop', 'Pair an iOS app with a desktop service and protect requests over the Swift loopback forward with mutual TLS.'),
+        ('interop', 'Cross-language interoperability', 'Run a Node.js or Bun client against a Rust server and choose compatible message framing and relay settings.'),
+    ],
+    'Libraries': [
+        ('rust', 'Rust', 'Embed a Tokio client and server with tailcat-rust. Configure admission, stream buffers, timeouts and network recovery.'),
+        ('ios', 'Swift', 'Use the Tailcat Swift client on iOS and macOS. Add the signed Swift package, enroll a device and forward a TCP port.'),
+        ('node', 'Node.js', 'Install the Node.js native add-on, verify it offline and handle duplex streams, backpressure and shutdown.'),
+        ('bun', 'Bun', 'Install tailcat-napi with Bun, test the native binary and connect to Rust, JavaScript and Swift peers.'),
+    ],
+    'Concepts': [
+        ('how-it-works', 'How it works', 'Follow a request from peer enrollment and relay discovery to an authenticated TCP stream and an application reply.'),
+        ('security', 'Security and authentication', 'Protect invitations and device keys, authorize requests, secure Swift forwarding and revoke access.'),
+        ('relays', 'Direct connections and relay fallback', 'Understand DERP relays, direct UDP paths, relay-only connections and recovery after a network change.'),
+    ],
+    'Reference': [
+        ('api', 'API documentation', 'Find the Rust, Swift and TypeScript API references for clients, servers, listeners, streams and tunnels.'),
+        ('javascript', 'JavaScript streams and errors', 'Use the shared TypeScript client and server example and look up tailcat-napi stream behavior and error codes.'),
+        ('compatibility', 'Compatibility', 'Compare Tailcat implementations, supported runtimes, classic TCP compatibility and pairing constraints.'),
+        ('troubleshooting', 'Troubleshooting', 'Diagnose install failures, refused invitations, failed dials, relay-only paths and incomplete replies.'),
+        ('faq', 'FAQ', 'Answers about VPNs, hosting private services, browser support, relay choices and package versions.'),
+    ],
+    'AI agents': [
+        ('integrate', 'Integration guide', 'An integration checklist for coding agents: choose the correct package, secure pairing and test delivery.'),
+        ('context7', 'Context7', 'Look up /rcanoff/tailcat-rust in Context7 and ask for examples for a specific client and server pairing.'),
+        ('machine-readable', 'Machine-readable docs', 'Find the raw Markdown for each article, llms.txt, llms-full.txt and the XML sitemap.'),
+    ],
+}
+
+
+def article(slug, readme):
+    path = Path(f'docs/{slug}.md')
+    text = path.read_text().strip()
+    sources = [path]
+    # Ship the same examples tested by the packages, not independent website forks.
+    if slug == 'javascript':
+        sources.append(Path('node/README.md'))
+        text += '\n\n## Install\n' + sources[-1].read_text().split('\n## Install\n', 1)[1]
+    extras = {
+        'installation': ['Installation'],
+        'rust': ['Embed the library', 'Network and lifetime'],
+        'compatibility': ['Choose your runtime', 'Compatibility and measurements'],
+        'security': ['Security', 'License'],
+    }
+    if slug in extras:
+        sources.append(Path('README.md'))
+        for heading in extras[slug]:
+            body = readme[heading]
+            if heading == 'Installation':
+                text += '\n\n' + body.replace('### ', '## ')
+            else:
+                label = 'Report a vulnerability' if heading == 'Security' else heading
+                text += f'\n\n## {label}\n\n{body}'
+    links = {
+        '../README.md#embed-the-library': 'rust.md#embed-the-library',
+        '../CONTRIBUTING.md#': repo + '/blob/main/CONTRIBUTING.md#',
+        repo + '/blob/main/docs/ios.md': 'ios.md',
+        repo + '/blob/main/docs/guide.md': 'guide.md',
+        repo + '/tree/main/node#readme': 'javascript.md',
+        repo + '#pair-two-processes': 'first-connection.md',
+        repo + '#compatibility-and-measurements': 'compatibility.md#compatibility-and-measurements',
+        base + 'guide/#': 'guide.md#',
+    }
+    for old, new in links.items():
+        text = text.replace('](' + old, '](' + new)
+    return text.rstrip(), sources
+
+
+def revision_dates():
+    # Avoid stamping every page with today's date when only one article changed.
+    dates = {}
+    if Path('.git').exists():
+        history = subprocess.check_output([
+            'git', 'log', '--format=@%cs', '--name-only', '--', 'docs', 'README.md',
+            'node/README.md', 'node/index.ts', 'node/native.d.ts', 'apple/Sources',
+        ], text=True)
+        for line in history.splitlines():
+            if line.startswith('@'):
+                day = line[1:]
+            elif line:
+                dates.setdefault(line, day)
+    return dates
+
+
+def write_sitemap(pages, api_dir):
+    dates = revision_dates()
+    sitemap = ET.Element('urlset', xmlns='http://www.sitemaps.org/schemas/sitemap/0.9')
+
+    def add(path, changed):
+        item = ET.SubElement(sitemap, 'url')
+        ET.SubElement(item, 'loc').text = base + quote(path, safe='/:()')
+        if changed:
+            ET.SubElement(item, 'lastmod').text = changed
+
+    for slug, sources in pages.items():
+        changed = [dates.get(str(p)) or date.fromtimestamp(p.stat().st_mtime).isoformat() for p in sources]
+        add('' if slug == 'index' else f'{slug}/', max(changed) if dates else None)
+    if api_dir:
+        for name in ('swift', 'typescript'):
+            shutil.copytree(api_dir / name, output / name)
+        for index in ('swift/documentation/tailcat/index.html', 'typescript/index.html'):
+            if not (output / index).is_file():
+                raise FileNotFoundError(f'Missing API reference: {index}')
+        swift = max((d for p, d in dates.items() if p.startswith('apple/Sources/')), default=None)
+        js = max((dates[p] for p in ('node/index.ts', 'node/native.d.ts') if p in dates), default=None)
+        for doc in sorted((output / 'swift/documentation').rglob('index.html')):
+            add(doc.parent.relative_to(output).as_posix() + '/', swift)
+        for doc in sorted((output / 'typescript').rglob('*.html')):
+            add(doc.relative_to(output).as_posix().removesuffix('index.html'), js)
+    ET.indent(sitemap)
+    xml = ET.tostring(sitemap, encoding='utf-8', xml_declaration=True)
+    (output / 'sitemap.xml').write_bytes(xml)
+    (output / 'sitemap.xml.gz').write_bytes(gzip.compress(xml, mtime=0))
+
+
+def build(source, api_dir):
+    readme = {}
+    for part in Path('README.md').read_text().split('\n## ')[1:]:
+        heading, _, body = part.partition('\n')
+        readme[heading] = body.strip()
+    articles, sources, nav = {}, {}, []
+    links = []
+    for group, pages in sections.items():
+        items = [{label: slug + '.md'} for slug, label, _ in pages]
+        if group:
+            nav.append({group: items})
+            links.extend(['', '## ' + group, ''])
+        else:
+            nav.extend(items)
+        for slug, label, description in pages:
+            text, sources[slug] = article(slug, readme)
+            heading = text.splitlines()[0].removeprefix('# ')
+            meta = {'description': description, 'heading': heading}
+            if slug == 'index':
+                meta['hide'] = ['navigation', 'toc']
+                links.extend(['# ' + heading, '', '> ' + description, ''])
+            links.append(f'- [{label}]({base}{slug}.md): {description}')
+            articles[slug] = re.sub(r'\]\(([\w-]+)\.md(?=[#)])', rf']({base}\1/', text)
+            # Keep the private preview on its own host, including raw files and API links.
+            if api_dir:
+                text = text.replace('](' + base, '](/tailcat-rust/')
+            (source / f'{slug}.md').write_text('---\n' + yaml.safe_dump(meta) + '---\n\n' + text + '\n')
+    (source / 'llms.txt').write_text('\n'.join(links) + '\n')
+    (source / 'llms-full.txt').write_text('\n\n'.join(articles.values()) + '\n')
     (source / 'robots.txt').write_text(f'User-agent: *\nAllow: /tailcat-rust/\nSitemap: {base}sitemap.xml\n')
-    theme = {'name': 'material', 'font': False, 'features': ['content.code.copy'], 'palette': [
-        {'scheme': 'default', 'toggle': {'icon': 'material/weather-night', 'name': 'Dark mode'}},
-        {'scheme': 'slate', 'toggle': {'icon': 'material/weather-sunny', 'name': 'Light mode'}}]}
-    config = {'site_name': title, 'site_url': base, 'site_description': summary, 'repo_url': repo,
-              'docs_dir': 'pages', 'site_dir': str(output), 'theme': theme, 'plugins': ['search'],
-              'markdown_extensions': ['pymdownx.highlight', 'pymdownx.superfences'],
-              'nav': [{label: slug + '.md'} for slug, (label, _) in pages.items()]}
-    (root / 'mkdocs.yml').write_text(json.dumps(config))
-    subprocess.run(['mkdocs', 'build', '--strict', '-f', str(root / 'mkdocs.yml')], check=True)
-    for (slug, (label, _)), raw in zip(pages.items(), full):
-        (output / f'{slug}.md').write_text(raw)
-        path = output / ('' if slug == 'index' else slug) / 'index.html'
-        url = base if slug == 'index' else base + slug + '/'
-        schema = {'@context': 'https://schema.org', '@type': 'SoftwareSourceCode', 'name': title,
-                  'codeRepository': repo, 'url': base, 'programmingLanguage': ['Rust', 'Swift', 'TypeScript']}
-        meta = f'''<meta property="og:title" content="{label} · {title}">
-<meta property="og:description" content="{summary}">
-<meta property="og:type" content="website"><meta property="og:url" content="{url}">
-<meta name="twitter:card" content="summary">
-<script type="application/ld+json">{json.dumps(schema)}</script>'''
-        if slug == 'index':
-            meta += '\n<meta name="google-site-verification" content="NJXvpuVpmWaTDbka51msgRPQGi_gmP-KipvgF6bsCfQ" />'
-        path.write_text(path.read_text().replace('</head>', meta + '</head>'))
+    # Keep unrendered Jinja templates out of documentation indexes that ingest HTML.
+    overrides = shutil.copytree(theme, source.parent / 'overrides')
+    for template in overrides.rglob('*.html.j2'):
+        template.rename(template.with_suffix(''))
+    shutil.copy(theme / 'site.css', source)
+    icons = Path(material.__file__).parent / 'templates/.icons/simple'
+    for name in ('rust', 'swift', 'nodedotjs', 'bun'):
+        shutil.copy(icons / f'{name}.svg', source)
+    config = {
+        'site_name': 'Tailcat', 'site_url': base, 'repo_url': repo, 'nav': nav,
+        'copyright': (
+            'An independent implementation of <a href="https://github.com/tailscale/tailcat">Tailcat</a>. '
+            'Not affiliated with or endorsed by Tailscale.'
+        ),
+        'docs_dir': str(source), 'site_dir': str(output), 'extra_css': ['site.css'],
+        'plugins': ['search'], 'markdown_extensions': ['pymdownx.highlight', 'pymdownx.superfences'],
+        'theme': {
+            'name': 'material', 'custom_dir': str(overrides), 'font': False,
+            'icon': {'logo': 'material/transit-connection-variant'},
+            'features': ['navigation.tabs', 'navigation.sections', 'navigation.footer', 'content.code.copy'],
+            'palette': [
+                {'scheme': 'default', 'toggle': {'icon': 'material/weather-night', 'name': 'Dark mode'}},
+                {'scheme': 'slate', 'toggle': {'icon': 'material/weather-sunny', 'name': 'Light mode'}},
+            ],
+        },
+    }
+    config_path = source.parent / 'mkdocs.yml'
+    config_path.write_text(json.dumps(config))
+    subprocess.run(['mkdocs', 'build', '--strict', '-f', config_path], check=True)
+    for slug, raw in articles.items():
+        (output / f'{slug}.md').write_text(raw + '\n')
+    write_sitemap(sources, api_dir)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--api-dir', type=Path, help='Directory with swift/ (DocC) and typescript/ (TypeDoc) outputs')
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / 'pages'
+        source.mkdir()
+        build(source, args.api_dir)

@@ -15,18 +15,19 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - run: uv run docs/build.py
       - run: |
           cd node
           npm ci --ignore-scripts
-          npx --yes --package=typedoc@0.28.14 --package=typescript@5.9.3 typedoc index.ts --out ../dist/site/typescript --readme none
+          npx --yes --package=typedoc@0.28.14 --package=typescript@5.9.3 typedoc index.ts --out ../dist/api/typescript --readme none
       - run: |
           xcodebuild docbuild -scheme Tailcat -destination 'platform=macOS' -derivedDataPath dist/xcode OTHER_DOCC_FLAGS='--transform-for-static-hosting --hosting-base-path tailcat-rust/swift'
-          cp -R "$(find dist/xcode -name Tailcat.doccarchive -print -quit)" dist/site/swift
+          cp -R "$(find dist/xcode -name Tailcat.doccarchive -print -quit)" dist/api/swift
+      - run: uv run docs/build.py --api-dir dist/api
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: dist/site
