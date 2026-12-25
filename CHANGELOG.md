@@ -1,5 +1,9 @@
 # Changelog
 
+## Swift 0.2.2
+
+- Fix a stall while waiting for end-of-stream after parallel transfers. Pace large writes when all streams use the relay to reduce packet loss and retransmission delays under load, at the cost of lower peak throughput on fast relays.
+
 ## Rust 0.2.2
 
 - Pace large TCP writes when all streams use the relay. This reduces packet loss and long waits for retransmissions under load, at the cost of lower peak throughput on fast relays.
