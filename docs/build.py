@@ -33,6 +33,9 @@ sections = {
         ('installation', 'Installation', 'Install tailcat-rust, the Tailcat Swift package or tailcat-napi. Check compiler, runtime and platform requirements.'),
         ('first-connection', 'Your first connection', 'Pair the Rust examples in two terminals, exchange keys safely and verify a complete ping and pong.'),
     ],
+    'Use Cases': [
+        ('node-rust-p2p', 'Node.js to Rust behind NAT', 'Connect a Node.js client to a Rust server over P2P without port forwarding, a VPN or Go. Run both apps with tailcat-napi and tailcat-rust and check relay fallback.'),
+    ],
     'Guides': [
         ('client', 'Build a Tailcat client', 'Enroll a client identity, use an invitation and open an authenticated stream to a virtual port.'),
         ('guide', 'Run a Tailcat service', 'Run a private service behind NAT with Rust, Node.js or Bun. Admit a device and issue a Swift-compatible invitation.'),
@@ -74,6 +77,10 @@ def article(slug, readme):
     if slug == 'javascript':
         sources.append(Path('node/README.md'))
         text += '\n\n## Install\n' + sources[-1].read_text().split('\n## Install\n', 1)[1]
+    if slug == 'interop':
+        sources.append(Path('docs/node-rust-p2p.md'))
+        client, = re.findall(r'^```js\n.*?^```$', sources[-1].read_text(), re.M | re.S)
+        text += '\n\n' + client
     extras = {
         'installation': ['Installation'],
         'rust': ['Embed the library', 'Network and lifetime'],

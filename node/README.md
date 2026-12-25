@@ -1,6 +1,8 @@
 # tailcat-napi
 
-Encrypted, authenticated TCP streams between two Node.js or Bun applications, without a listening port on the Internet. A native add-on runs the Rust library [tailcat-rust](https://github.com/rcanoff/tailcat-rust), which is compatible with [Tailcat Go v0.8.0](https://github.com/tailscale/tailcat/tree/v0.8.0).
+Encrypted, authenticated TCP streams between Node.js, Bun and Rust applications, without a listening port on the Internet. A native add-on runs the Rust library [tailcat-rust](https://github.com/rcanoff/tailcat-rust), which is compatible with [Tailcat Go v0.8.0](https://github.com/tailscale/tailcat/tree/v0.8.0).
+
+[Connect Node.js to a Rust server behind NAT](https://rcanoff.github.io/tailcat-rust/node-rust-p2p/) with no Go installation, separate CLI or VPN. The tutorial includes both programs and explains when traffic uses a relay.
 
 ## Install
 
