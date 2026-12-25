@@ -20,8 +20,9 @@ check_manifest() {
 }
 
 case ${1:-} in
-  prepare)
-    bash apple/build.sh release "$tag"
+  prepare|pin)
+    # Hosted preparation has already sealed the ZIP and discarded its keychain.
+    if [[ $1 == prepare ]]; then bash apple/build.sh release "$tag"; fi
     # A concurrent prepare can replace dist/. Test one private copy.
     cp "$dist/$archive" "$dist/$archive.sha256" "$work/"
     ;;
@@ -37,7 +38,7 @@ case ${1:-} in
 esac
 
 checksum=$(swift package compute-checksum "$candidate/$archive")
-if [[ $1 == prepare ]]; then
+if [[ $1 == prepare || $1 == pin ]]; then
   sed -i '' -E "s/^let version = .*/let version = \"$version\"/; s/^let checksum = .*/let checksum = \"$checksum\"/" Package.swift
 fi
 check_manifest "$checksum"
@@ -47,10 +48,10 @@ ditto -x -k "$candidate/$archive" "$work"
 requirement='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.1] exists and certificate leaf[field.1.2.840.113635.100.6.1.4] exists and certificate leaf[subject.OU] = "ZGY97R7UU2"'
 codesign --verify --strict -R="$requirement" "$work/CTailcat.xcframework"
 bash apple/inputs.sh | diff -u - "$work/CTailcat.xcframework/Inputs.sha256" ||
-  { echo 'The archive was built from other sources. Run `just apple-prepare` again.' >&2; exit 1; }
+  { echo 'The archive was built from other sources. Prepare a new Swift SDK PR or rerun `just apple-prepare` locally.' >&2; exit 1; }
 
 # Only publication needs DocC. Build it in the same private checkout as the tests.
 case $1 in
-  prepare) bash apple/test.sh "$work/CTailcat.xcframework" ;;
+  prepare|pin) bash apple/test.sh "$work/CTailcat.xcframework" ;;
   check) bash apple/test.sh "$work/CTailcat.xcframework" "$candidate/Tailcat.doccarchive.tar.gz" ;;
 esac

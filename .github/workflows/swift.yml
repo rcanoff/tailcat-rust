@@ -1,0 +1,186 @@
+name: Swift SDK
+run-name: Swift ${{ inputs.stage }} v${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        type: choice
+        options: [prepare, publish]
+        required: true
+        description: Prepare a signed release PR or publish its merged archive
+      version:
+        required: true
+        description: Swift version (X.Y.Z)
+      notes:
+        description: Prepare only — one release note (edit in the PR as needed)
+      prepare_run:
+        description: Publish only — successful preparation run ID from the PR
+
+permissions: {}
+concurrency:
+  group: swift-sdk
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  STAGE: ${{ inputs.stage }}
+  PREPARE_RUN: ${{ inputs.prepare_run }}
+
+jobs:
+  guard:
+    if: github.repository == 'rcanoff/tailcat-rust' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact: ${{ steps.check.outputs.artifact }}
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - &current
+        name: Require the exact dispatched main commit
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == rcanoff/tailcat-rust ]] || exit 1
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]] || { echo 'Main advanced. Dispatch a new run.'; exit 1; }
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          package-manager-cache: false
+      - id: check
+        name: Require protected environments and validate the preparation run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: node release/swift.mjs guard >> "$GITHUB_OUTPUT"
+      - name: Require eligible merged version and green main CI before publication approval
+        if: inputs.stage == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ $(node release/plan.mjs tag swift) == "v$VERSION" ]] || exit 1
+          passed=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push \
+            --commit "$GITHUB_SHA" --status success --limit 1 --json headSha --jq '.[0].headSha')
+          [[ $passed == "$GITHUB_SHA" ]] || { echo 'Wait for successful main CI.'; exit 1; }
+
+  prepare:
+    needs: guard
+    if: inputs.stage == 'prepare'
+    runs-on: macos-26
+    environment: swift-signing
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      checksum: ${{ steps.pin.outputs.checksum }}
+    steps:
+      - *checkout
+      - *current
+      - *node
+      - &go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: interop/go/go.mod
+          cache: false
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: just@1.54.0
+          fallback: none
+      - &version
+        name: Prepare the Swift version and notes
+        env:
+          NOTES: ${{ inputs.notes }}
+        run: |
+          node release/swift.mjs prepare
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add ffi/Cargo.toml ffi/Cargo.lock docs/ios.md CHANGELOG.md
+          if ! git diff --cached --quiet; then git commit -m "Prepare Swift $VERSION"; fi
+          [[ $(node release/plan.mjs tag swift) == "v$VERSION" ]] || exit 1
+      - name: Build all five release slices before accessing the signing identity
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+          just notices
+          bash apple/build.sh unsigned "v$VERSION"
+      - name: Sign and timestamp in a temporary keychain
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: bash apple/hosted-sign.sh "v$VERSION"
+      - id: pin
+        name: Verify the signature and source inputs and test the signed ZIP
+        run: |
+          bash apple/release.sh pin
+          checksum=$(swift package compute-checksum "dist/v$VERSION/CTailcat.xcframework.zip")
+          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: swift-v${{ inputs.version }}-${{ github.run_attempt }}
+          path: |
+            dist/v${{ inputs.version }}/CTailcat.xcframework.zip
+            dist/v${{ inputs.version }}/CTailcat.xcframework.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  release-pr:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - *checkout
+      - *current
+      - *node
+      - *version
+      - name: Open a reviewable PR without signing credentials
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKSUM: ${{ needs.prepare.outputs.checksum }}
+        run: |
+          [[ $CHECKSUM =~ ^[0-9a-f]{64}$ ]] || exit 1
+          sed -i -E "s/^let version = .*/let version = \"$VERSION\"/; s/^let checksum = .*/let checksum = \"$CHECKSUM\"/" Package.swift
+          git commit -m "Pin the signed Swift $VERSION archive" -- Package.swift
+          branch="release/swift-$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base main --head "$branch" --title "Release Swift $VERSION" \
+            --body "Signed and tested in [preparation $GITHUB_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). After merge and green main CI, dispatch Swift SDK: publish, version $VERSION, preparation run $GITHUB_RUN_ID."
+
+  publish:
+    needs: guard
+    if: inputs.stage == 'publish'
+    runs-on: macos-26
+    environment: swift-publish
+    timeout-minutes: 45
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - *checkout
+      - *current
+      - *node
+      - *go
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.guard.outputs.artifact }}
+          run-id: ${{ inputs.prepare_run }}
+          github-token: ${{ github.token }}
+          path: dist/v${{ inputs.version }}
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Recheck main, CI, signed inputs and pinned checksum; publish without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash release/create.sh swift
+      - name: Start public verification on the new tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "v$VERSION"

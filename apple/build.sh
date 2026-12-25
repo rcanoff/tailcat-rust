@@ -2,16 +2,36 @@
 # Both profiles build the same five slices. Only release archives are signed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+framework=CTailcat.xcframework
+if [[ ${1:-} != check && ! ${2:-} =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo 'Expected a stable Swift release tag.' >&2
+  exit 2
+fi
+
+seal() {
+  local source=$1
+  : "${TAILCAT_SIGNING_IDENTITY:?Set a distribution signing identity from the keychain}"
+  [[ $TAILCAT_SIGNING_IDENTITY != - ]] || { echo 'Ad hoc signing is not a release signature.' >&2; exit 1; }
+  codesign --sign "$TAILCAT_SIGNING_IDENTITY" --timestamp "$source/$framework"
+  codesign --verify --strict "$source/$framework"
+  (cd "$source" && ditto -c -k --keepParent --norsrc "$framework" "$framework.zip" && \
+    shasum -a 256 "$framework.zip" > "$framework.zip.sha256")
+}
+
 case ${1:-} in
   check)
     profile=smoke
     output=target/apple/check ;;
-  release)
-    : "${TAILCAT_SIGNING_IDENTITY:?Set a distribution signing identity from the local keychain}"
-    [[ $TAILCAT_SIGNING_IDENTITY != - ]] || { echo 'Ad hoc signing is not a release signature.' >&2; exit 1; }
+  seal)
+    seal "dist/${2:?missing release tag}"
+    exit 0 ;;
+  release|unsigned)
+    if [[ $1 == release ]]; then
+      : "${TAILCAT_SIGNING_IDENTITY:?Set a distribution signing identity from the local keychain}"
+    fi
     profile=release
     output="dist/${2:?missing release tag}" ;;
-  *) echo 'Usage: bash apple/build.sh check | release <tag>' >&2; exit 2 ;;
+  *) echo 'Usage: bash apple/build.sh check | release|unsigned|seal <tag>' >&2; exit 2 ;;
 esac
 
 export IPHONEOS_DEPLOYMENT_TARGET=16.0 MACOSX_DEPLOYMENT_TARGET=13.0
@@ -35,7 +55,6 @@ xcrun lipo -create "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/$lib" "$CARGO_TARGET
   -output "$work/simulator/libCTailcat.a"
 xcrun lipo -create "$CARGO_TARGET_DIR/aarch64-apple-darwin/$lib" "$CARGO_TARGET_DIR/x86_64-apple-darwin/$lib" \
   -output "$work/macos/libCTailcat.a"
-framework=CTailcat.xcframework
 xcodebuild -create-xcframework \
   -library "$work/ios/libCTailcat.a" -headers "$PWD/ffi/include" \
   -library "$work/simulator/libCTailcat.a" -headers "$PWD/ffi/include" \
@@ -45,10 +64,7 @@ mkdir "$work/$framework/Notices"
 cp LICENSE THIRD_PARTY_NOTICES.md DEPENDENCY_LICENSES.txt ffi/BINDING_LICENSES.txt "$work/$framework/Notices/"
 bash apple/inputs.sh > "$work/$framework/Inputs.sha256"
 if [[ $1 == release ]]; then
-  codesign --sign "$TAILCAT_SIGNING_IDENTITY" --timestamp "$work/$framework"
-  codesign --verify --strict "$work/$framework"
-  (cd "$work" && ditto -c -k --keepParent --norsrc "$framework" "$framework.zip" && \
-    shasum -a 256 "$framework.zip" > "$framework.zip.sha256")
+  seal "$work"
   mv "$work/$framework.zip" "$work/$framework.zip.sha256" "$output/"
 else
   rm -rf "${output:?}/$framework"

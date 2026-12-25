@@ -144,17 +144,17 @@ Merging never releases anything. A maintainer releases one product at a time, wi
 | Product | Version | Tag | Changelog heading | Command | GitHub environment |
 |---|---|---|---|---|---|
 | Rust | `Cargo.toml` | `rust-vX.Y.Z` | `## Rust X.Y.Z` | `just release rust` | `crates-io` |
-| Swift | `ffi/Cargo.toml` | `vX.Y.Z` | `## Swift X.Y.Z` | `just release swift` | none; signed on a Mac |
+| Swift | `ffi/Cargo.toml` | `vX.Y.Z` | `## Swift X.Y.Z` | [Swift SDK](#swift) | `swift-signing`, `swift-publish` |
 | npm | `releaseVersion` in `node/package.json` | `npm-vX.Y.Z` | `## npm X.Y.Z` | `just release npm` | `npm` |
 
 - Bump only the product you are releasing. The three versions do not have to match.
 - Describe a shared change under each product that ships it. Leave the older shared changelog sections alone.
 - Never create or push a release tag by hand. SwiftPM offers a plain `vX.Y.Z` tag to apps at once, and a tag without a GitHub release does not start the workflow.
 - Never move a published tag or replace a release asset.
-- Both environments must require a reviewer. `crates-io` must allow only `rust-v*` tags and `npm` only `npm-v*` tags. Check this before a release.
-- Keep registry tokens and the Apple private key out of the repository and GitHub.
+- All release environments must require review. `crates-io` must allow only `rust-v*` tags and `npm` only `npm-v*` tags.
+- Keep registry tokens off GitHub. The only hosted location for the Apple signing key is the protected `swift-signing` environment, never a repository secret.
 
-`just release <product>` needs Cargo, Node.js, an authenticated `gh` and a clean, up-to-date `main` whose CI has passed. Swift also needs `jq` and the signing Mac. The command fetches the release tags, checks that the product is due and takes the notes from its changelog section. It then creates the GitHub release, and that starts `release.yml` for that product only.
+For local commands, `just release <product>` needs Cargo, Node.js, an authenticated `gh` and a clean, up-to-date `main` whose CI has passed. The local Swift fallback also needs `jq` and the signing Mac. The command checks eligibility, takes notes from the changelog and creates the GitHub release. Hosted Swift publication uses the same checks and explicitly starts verification because releases created by `GITHUB_TOKEN` do not start another workflow automatically.
 
 ### Rust
 
@@ -176,6 +176,21 @@ Merging never releases anything. A maintainer releases one product at a time, wi
 4. Check that crates.io shows the new version.
 
 ### Swift
+
+Use **Actions → Swift SDK → Run workflow** on `main` twice. Neither a merge nor signing approval publishes a release.
+
+1. **Prepare:** enter `prepare`, the new Swift version `X.Y.Z` and a one-line release note. Leave the run ID blank. Review the commit and approve `swift-signing`. A hosted Mac builds all five slices, signs and timestamps the XCFramework, checks its signature and tests the ZIP. The job retains the ZIP and checksum for 30 days. A separate job opens a PR with the Swift version, lockfile, app guide, changelog and `Package.swift` checksum.
+2. **Review:** on the PR, select **Approve workflows to run** if GitHub requests it. Edit the release notes as needed. Review and merge, then wait for green CI on `main`. If native inputs change or the artifact expires, prepare again and merge the new checksum. Repreparing the same unreleased version keeps the existing changelog section.
+3. **Publish:** enter `publish`, the same version and the preparation run ID linked in the PR. Review the exact `main` commit and approve `swift-publish`. This job has no signing credentials. It verifies the artifact digest, manifest checksum, team signature and native inputs, reruns the Swift tests and builds DocC. It publishes the original signed ZIP, checksum and reference together.
+4. Watch **Release** on the new tag, then **Documentation** on `main`. If the release exists but dispatch failed, run **Release** manually on that Swift tag. Do not publish again.
+
+#### One-time hosted setup
+
+- In **Settings → Environments**, create `swift-signing` and `swift-publish`. For each, require `rcanoff` as the only reviewer, allow self-review, disable administrator bypass and select **Selected branches and tags** with exactly one **branch** rule: `main`. Do not add a tag rule. The workflow checks both environments before requesting approval.
+- In `swift-signing` only, set `APPLE_CERTIFICATE` (base64 of the Apple Distribution `.p12` including its private key for team `ZGY97R7UU2`) and `APPLE_CERTIFICATE_PASSWORD`. Do not use the Developer ID Application certificate. Leave `swift-publish` empty.
+- Under **Settings → Actions → General → Workflow permissions**, allow GitHub Actions to create pull requests. Do not relax branch protection. The bot uses its own token, not a maintainer token.
+
+#### Local fallback
 
 1. In the release PR, set the version in `ffi/Cargo.toml` and in the `exact:` example in `docs/ios.md`, and add the changelog section. Then update that workspace's own lockfile:
 
