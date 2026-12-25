@@ -3,6 +3,8 @@ name: Release
 on:
   release:
     types: [published]
+  # GITHUB_TOKEN does not fire release:published. Hosted Swift explicitly dispatches on the tag.
+  workflow_dispatch:
 
 permissions: {}
 
@@ -18,7 +20,7 @@ jobs:
       actions: read
       contents: read
     env:
-      TAG: ${{ github.event.release.tag_name }}
+      TAG: ${{ github.event.release.tag_name || github.ref_name }}
     outputs:
       product: ${{ steps.plan.outputs.product }}
     steps:
@@ -29,6 +31,14 @@ jobs:
             echo '::error::This event is not for a release tag of rcanoff/tailcat-rust.'
             exit 1
           fi
+      - name: Allow manual verification only for a published Swift release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" |
+            jq -e --arg tag "$TAG" '.tag_name == $tag and .draft == false and .prerelease == false'
       # Keep this before the checkout. Nothing from an untested commit may run.
       - name: Require successful main CI for the release commit
         env:
