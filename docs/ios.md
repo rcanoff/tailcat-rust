@@ -1,6 +1,8 @@
-# Connect an iOS or macOS app to a Tailcat service
+# Connect a Swift Tailcat client to a private service
 
-The `Tailcat` Swift client forwards a local TCP port to one service on a paired peer. It uses the Rust transport in a signed XCFramework. Your app and its CI need Swift 6, not Rust, CMake or a second transport implementation.
+Use `Tailcat` on iOS or macOS to reach a [Tailcat service](guide.md) running in a Rust, Node.js or Bun app. The Swift client forwards a local TCP port to the paired service. Require mutual TLS over that connection because other local processes can reach the port.
+
+The Swift package includes the Rust transport in a signed XCFramework. Your app and its CI need Swift 6, not Rust or CMake.
 
 ## Add the package
 
