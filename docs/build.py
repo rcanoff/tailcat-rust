@@ -10,12 +10,12 @@ import tempfile
 base = 'https://rcanoff.github.io/tailcat-rust/'
 repo = 'https://github.com/rcanoff/tailcat-rust'
 title = 'Tailcat for Rust, Swift, Node.js and Bun'
-summary = 'Embed encrypted peer-to-peer TCP streams without a VPN, account or inbound Internet port.'
+summary = 'Connect apps behind NAT with Tailcat client and server libraries for Rust, Node.js and Bun, or the Swift client for iOS and macOS.'
 # Explicit allowlist: never publish planning files or contributor instructions.
 pages = {
     'index': ('Start here', 'README.md'),
-    'guide': ('Connect different runtimes', 'docs/guide.md'),
-    'ios': ('Swift client', 'docs/ios.md'),
+    'guide': ('Run a Tailcat service', 'docs/guide.md'),
+    'ios': ('Swift Tailcat client', 'docs/ios.md'),
     'javascript': ('Node.js and Bun', 'node/README.md'),
     'integrate': ('Coding agents', 'docs/integrate.md'),
 }
@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory() as tmp:
         text = Path(path).read_text().replace('../README.md#', repo + '#').replace('../CONTRIBUTING.md#', repo + '/blob/main/CONTRIBUTING.md#')
         if slug == 'index':
             text = text.replace(repo + '/blob/main/docs/ios.md', 'ios.md').replace(repo + '/tree/main/node#readme', 'javascript.md').replace(repo + '/blob/main/docs/guide.md', 'guide.md')
+            text = text.replace('## Choose your runtime', f'## Choose your runtime\n\n{summary}', 1)
             text = text.replace('## Installation', '## API references\n\n[Tokio streams](https://docs.rs/tailcat-rust/) · [Swift DocC](/tailcat-rust/swift/documentation/tailcat/) · [TypeScript](/tailcat-rust/typescript/) · [Agent checklist](integrate.md)\n\n## Installation', 1)
         raw = text.replace('](/tailcat-rust/', f']({base}')
         for target in pages:

@@ -1,4 +1,12 @@
-# Connect apps across networks
+# How do I run a Tailcat service behind NAT?
+
+Run the Tailcat server inside your Rust, Node.js or Bun app. Both peers need outbound access to a DERP relay. You don't need to forward a port on your router or run a separate daemon.
+
+1. Verify the Tailcat client's 32-byte public key over an authenticated channel. Allow only that key on the server.
+2. Listen on a virtual TCP port such as `4433`. This does not open port `4433` on the host. Once the listener is ready, send the invitation privately over an authenticated channel. It contains a preshared key.
+3. Connect the client with the invitation and dial the same virtual port. Accept the stream in your app and authorize each request.
+
+For a [Swift client](ios.md), issue an invitation with a relay map region ID. Forward the virtual port to loopback and require mutual TLS between the app and the service.
 
 ## How do I connect two Rust applications behind NAT?
 
