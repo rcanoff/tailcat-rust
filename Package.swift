@@ -2,8 +2,8 @@
 import PackageDescription
 
 // `just apple-prepare` pins the final signed archive before the release is tagged.
-let version = "0.2.1"
-let checksum = "35f700ab3702c0427964b8b1c202563dc74dfaa257df77ab1223cd0d5a6ac5e1"
+let version = "0.2.2"
+let checksum = "b7838b6888ad093a10533edbca2745dd48086c228baadd4813b9591df124c0e4"
 let download = "https://github.com/rcanoff/tailcat-rust/releases/download/v\(version)"
 
 let package = Package(

@@ -14,7 +14,7 @@ Alternatively, use these `Package.swift` fragments once the matching release is 
 
 ```text
 // Package dependencies
-.package(url: "https://github.com/rcanoff/tailcat-rust.git", exact: "0.2.1")
+.package(url: "https://github.com/rcanoff/tailcat-rust.git", exact: "0.2.2")
 
 // App target dependencies
 .product(name: "Tailcat", package: "tailcat-rust", condition: .when(platforms: [.iOS, .macOS]))
