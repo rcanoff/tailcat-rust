@@ -19,4 +19,4 @@ Expect `32`, the public key length. This check is offline and does not print the
 - **File transfer:** use `pipeline` from `node:stream/promises` or wait for `drain` when `write()` returns `false`. A local write is not a delivery receipt.
 - **Shutdown:** attach an `error` listener to every stream, cancel pending calls with an `AbortSignal`, finish active writes and await `drain()` before `close()`.
 
-Start with the [TypeScript client and server](javascript.md#example), [pair with Swift](guide.md#how-do-i-pair-a-nodejs-or-bun-server-with-a-swift-client), or [dial a Rust service](interop.md).
+Start with the [TypeScript client and server](javascript.md#example), [pair with Swift](guide.md#how-do-i-pair-a-nodejs-or-bun-server-with-a-swift-client), or [connect Node.js to a Rust service behind NAT](node-rust-p2p.md).

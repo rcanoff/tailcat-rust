@@ -18,7 +18,7 @@ Yes. `tailcat-napi` runs inside your app. Check the native add-on with [Node.js]
 
 ## Try Node.js or Bun against Rust
 
-Use the [cross-language recipe](interop.md#try-nodejs-or-bun-against-rust) to exchange `ping` and `pong` with a Rust server. Both processes must agree on message framing.
+Follow [Connect Node.js and Rust without port forwarding or a VPN](node-rust-p2p.md) to run both apps, or use the [Bun-compatible client](interop.md#try-nodejs-or-bun-against-rust) with the Rust `server` example. Both processes must agree on message framing.
 
 ## How can my iPhone app securely connect to my desktop without a VPN?
 
