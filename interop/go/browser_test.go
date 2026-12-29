@@ -165,14 +165,23 @@ func TestBrowserTransport(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			server := startPeer(t, ctx, bin, "Rust", "browser-server", string(region))
-			addr := server.line(t)
-			info, err := tailcat.ParseAddr(tailcat.Addr(addr))
-			if err != nil || info.Hybrid || info.PresharedKey.IsZero() || len(info.Region) != 1 || len(info.Region[0].Nodes) != 1 || info.Region[0].Nodes[0].DERPPort != f.region.Nodes[0].DERPPort {
-				t.Fatal("invalid invitation")
+			startService := func() (*peer, []byte) {
+				server := startPeer(t, ctx, bin, "Rust", "browser-server", string(region))
+				info, err := tailcat.ParseAddr(tailcat.Addr(server.line(t)))
+				if err != nil || info.Hybrid || info.PresharedKey.IsZero() || len(info.Region) != 1 || len(info.Region[0].Nodes) != 1 || info.Region[0].Nodes[0].DERPPort != f.region.Nodes[0].DERPPort {
+					t.Fatal("invalid invitation")
+				}
+				remote := info.ServerPublic.Raw32()
+				return server, append(remote[:], info.PresharedKey[:]...)
 			}
-			remote := info.ServerPublic.Raw32()
-			offer := append(remote[:], info.PresharedKey[:]...)
+			server, offer := startService()
+			finishService := func() {
+				server.replyVerified(t)
+				if server.line(t) != fmt.Sprint(tc.ops) {
+					t.Fatal("wrong application operation count")
+				}
+				server.finish(t)
+			}
 			upstream := &url.URL{Scheme: "https", Host: f.upstream}
 			proxy := httputil.NewSingleHostReverseProxy(upstream)
 			roots := x509.NewCertPool()
@@ -376,6 +385,12 @@ func TestBrowserTransport(t *testing.T) {
 					t.Fatal("wrong first session relay evidence")
 				}
 				first := f.data.Load()
+				finishService()
+				previous := offer
+				server, offer = startService()
+				if bytes.Equal(previous, offer) {
+					t.Fatal("fresh service reused invitation")
+				}
 				ack <- true
 				second := next()
 				if len(second.Key) != 32 || slices.Equal(e.Key, second.Key) {
@@ -385,7 +400,7 @@ func TestBrowserTransport(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				pair("fresh", "1")
+				pair("fresh", "")
 				result = next()
 				if result.Mode != "fresh" || result.Result != "complete" || f.data.Load() <= first {
 					t.Fatal("second fresh exchange failed")
@@ -393,13 +408,8 @@ func TestBrowserTransport(t *testing.T) {
 			}
 			checkDisposed()
 			ack <- true
-			server.replyVerified(t)
-			count := server.line(t)
+			finishService()
 			expected := tc.ops
-			if count != fmt.Sprint(expected) {
-				t.Fatal("wrong application operation count")
-			}
-			server.finish(t)
 			want := int32(1)
 			switch tc.mode {
 			case "denied", "fresh":

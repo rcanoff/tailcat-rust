@@ -74,13 +74,15 @@ const probe = Probe.begin();
 await new Promise(resolve => setTimeout(resolve, 100));
 if (!probe.finish()) throw Error('preflight');
 let identity = Identity.generate();
-const {mode, offer, wrong} = await step({key:[...identity.public()]});
+let {mode, offer, wrong} = await step({key:[...identity.public()]});
 const trusted = `wss://${location.host}/derp`;
 const tests = mode === 'denied' ? [mode,'control'] : mode === 'fresh' ? [mode,mode] : [mode];
 for (const test of tests) {
     if (!identity) {
         identity = Identity.generate();
-        await step({key:[...identity.public()]});
+        const fresh = await step({key:[...identity.public()]});
+        if (fresh.offer === offer) throw Error('reused invitation');
+        offer = fresh.offer;
     }
     let observation;
     const session = identity.start(Uint8Array.from(atob(offer), c => c.charCodeAt(0)));
