@@ -18,6 +18,14 @@ fn address(key: &[u8; 32]) -> Ipv6Addr {
     ip.into()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Role {
+    /// The fixed ping/pong exchange with the native receiver.
+    Proof,
+    Dial,
+    Listen,
+}
+
 pub struct Connection {
     device: Packets,
     iface: Interface,
@@ -25,13 +33,14 @@ pub struct Connection {
     handle: SocketHandle,
     local: Ipv6Addr,
     remote: Ipv6Addr,
+    role: Role,
     sent: bool,
     pub received: usize,
     pub reads: usize,
     pub done: bool,
 }
 impl Connection {
-    pub fn new(node: &[u8; 32], peer: &[u8; 32]) -> Check<Self> {
+    pub fn new(node: &[u8; 32], peer: &[u8; 32], role: Role) -> Check<Self> {
         let local = address(node);
         let remote = address(peer);
         let mut device = Packets::default();
@@ -43,18 +52,23 @@ impl Connection {
             .routes_mut()
             .add_default_ipv6_route(local)
             .map_err(|_| "route")?;
-        let buffer = || tcp::SocketBuffer::new(vec![0; 4096]);
+        let size = if role == Role::Proof { 4096 } else { 32768 };
+        let buffer = || tcp::SocketBuffer::new(vec![0; size]);
         let mut socket = tcp::Socket::new(buffer(), buffer());
         socket.set_ack_delay(None);
         socket.set_nagle_enabled(false);
         socket.set_congestion_control(tcp::CongestionControl::Cubic);
-        socket
-            .connect(
-                iface.context(),
-                (remote, 4433),
-                (local, rand::random::<u16>() | 0x8000),
-            )
-            .map_err(|_| "connect")?;
+        if role == Role::Listen {
+            socket.listen((local, 4433)).map_err(|_| "listen")?;
+        } else {
+            socket
+                .connect(
+                    iface.context(),
+                    (remote, 4433),
+                    (local, rand::random::<u16>() | 0x8000),
+                )
+                .map_err(|_| "connect")?;
+        }
         let mut sockets = SocketSet::new(vec![]);
         let handle = sockets.add(socket);
         Ok(Self {
@@ -64,6 +78,7 @@ impl Connection {
             handle,
             local,
             remote,
+            role,
             sent: false,
             received: 0,
             reads: 0,
@@ -79,15 +94,18 @@ impl Connection {
         {
             return Err("packet");
         }
-        if self.device.input.is_some() {
-            return Err("capacity");
+        // A full window is 27 packets. Past the bound, drop whole packets: TCP resends them.
+        if self.device.input.len() < 32 {
+            self.device.input.push_back(data.to_vec());
         }
-        self.device.input = Some(data.to_vec());
         Ok(())
     }
     pub fn poll(&mut self, millis: i64) -> Check<()> {
         let now = Instant::from_millis(millis);
         self.iface.poll(now, &mut self.device, &mut self.sockets);
+        if self.role != Role::Proof {
+            return Ok(());
+        }
         let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
         if socket.state() == State::Closed {
             return Err("reset");
@@ -121,6 +139,38 @@ impl Connection {
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         Ok(())
     }
+    fn opening(&self) -> bool {
+        matches!(
+            self.sockets.get::<tcp::Socket>(self.handle).state(),
+            State::Listen | State::SynSent | State::SynReceived
+        )
+    }
+    pub fn connected(&self) -> bool {
+        self.sockets.get::<tcp::Socket>(self.handle).may_send()
+    }
+    pub fn write(&mut self, data: &[u8]) -> Check<usize> {
+        if self.opening() {
+            return Ok(0);
+        }
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
+        socket.send_slice(data).map_err(|_| "closed")
+    }
+    pub fn read(&mut self) -> Check<Option<Vec<u8>>> {
+        if self.opening() {
+            return Ok(None);
+        }
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
+        if socket.can_recv() {
+            return socket
+                .recv(|data| (data.len(), Some(data.to_vec())))
+                .map_err(|_| "closed");
+        }
+        if socket.may_recv() {
+            Ok(None)
+        } else {
+            Err("closed")
+        }
+    }
     pub fn output(&mut self) -> Option<Vec<u8>> {
         self.device.output.pop_front()
     }
@@ -128,7 +178,7 @@ impl Connection {
 
 #[derive(Default)]
 struct Packets {
-    input: Option<Vec<u8>>,
+    input: VecDeque<Vec<u8>>,
     output: VecDeque<Vec<u8>>,
 }
 struct Rx(Vec<u8>);
@@ -153,7 +203,9 @@ impl Device for Packets {
         if self.output.len() >= 8 {
             return None;
         }
-        self.input.take().map(|p| (Rx(p), Tx(&mut self.output)))
+        self.input
+            .pop_front()
+            .map(|p| (Rx(p), Tx(&mut self.output)))
     }
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
         (self.output.len() < 8).then_some(Tx(&mut self.output))
@@ -162,7 +214,6 @@ impl Device for Packets {
         let mut c = DeviceCapabilities::default();
         c.medium = Medium::Ip;
         c.max_transmission_unit = 1280;
-        c.max_burst_size = Some(8);
         c
     }
 }
