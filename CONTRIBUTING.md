@@ -9,9 +9,11 @@ Pick an open child of [the transport epic](https://github.com/rcanoff/tailcat-ru
 Use rustup: the checkout selects Rust 1.100.1, the library's minimum supported version, with rustfmt and Clippy. From the repository root on macOS or Linux with `jq` installed:
 
 ```sh
-cargo install --locked just@1.54.0 cargo-deny@0.22.3
+cargo install --locked just@1.54.0 cargo-deny@0.22.3 cargo-nextest@0.9.154
 just check
 ```
+
+On macOS and Linux, `just check` finishes with a UTC nextest inventory of the Rust workspace and a separate doctest run.
 
 `just check` runs the same native, dependency, package and reference checks as CI. It does not cover [`node/`](#nodejs-and-bun-package). It inspects local edits; `just package` requires a clean checkout. Only CI runs the release dry run. On Windows `just check` runs the native checks; the private process probes need Unix. Run a single group with `just native`, `just policy`, `just package` or `just reference`. The library forbids unsafe code, requires public documentation and rejects leftover debugging macros, `todo!` and `unimplemented!`. Clippy and rustdoc warnings fail CI.
 
