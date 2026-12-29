@@ -150,7 +150,7 @@ func TestBrowserTransport(t *testing.T) {
 	if chrome == "" {
 		t.Fatal("TAILCAT_CHROME required")
 	}
-	cmd := exec.CommandContext(t.Context(), "sh", "../../wasm/build.sh")
+	cmd := exec.CommandContext(t.Context(), "sh", "../../wasm/build.sh", "proof")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("wasm build: %v: %s", err, out)
 	}
@@ -174,8 +174,11 @@ func TestBrowserTransport(t *testing.T) {
 		{"stall", "deadline", 0},
 		{"queue", "capacity", 0},
 		{"fresh", "complete", 1},
+		{"consumer", "complete", 1},
+		{"consumer-close", "closed", 1},
+		{"consumer-abort", "cancelled", 1},
 	}
-	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof interrupt cancel cancel-read stall queue fresh")
+	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof interrupt cancel cancel-read stall queue fresh consumer consumer-close consumer-abort")
 	completed := make(map[string]int)
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -196,6 +199,10 @@ func TestBrowserTransport(t *testing.T) {
 				t.Fatal(err)
 			}
 			port := 4433
+			consumer := strings.HasPrefix(tc.mode, "consumer")
+			if consumer {
+				port = 9031
+			}
 			if tc.mode == "binary" {
 				port = 8443
 			}
@@ -287,15 +294,27 @@ func TestBrowserTransport(t *testing.T) {
 				}
 				return nil
 			}
-			for _, file := range []string{"index.html", "adapter.js", "pairing.js", "browser_check.js", "browser_check_bg.wasm"} {
-				path := "/" + file
-				if file == "index.html" {
-					path = "/{$}"
-				}
+			serve := func(path, file string) {
 				mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Cache-Control", "no-store")
-					http.ServeFile(w, r, filepath.Join("../../wasm/target/site", file))
+					http.ServeFile(w, r, filepath.Join("../../wasm", file))
 				})
+			}
+			endpoint := "/step"
+			if consumer {
+				endpoint = "/enroll"
+				serve("/{$}", "consumer.html")
+			} else {
+				serve("/{$}", "index.html")
+				serve("/adapter.js", "adapter.js")
+				serve("/probe.js", "target/site/probe.js")
+				serve("/probe_bg.wasm", "target/site/probe_bg.wasm")
+			}
+			for _, file := range []string{"client.js", "pairing.js", "browser_check.js", "browser_check_bg.wasm"} {
+				serve("/assets/local/"+file, "target/bundle/"+file)
+				if consumer && !strings.HasSuffix(file, ".wasm") {
+					serve("/missing/"+file, "target/bundle/"+file)
+				}
 			}
 			type event struct {
 				RejectedPairings        int
@@ -308,7 +327,7 @@ func TestBrowserTransport(t *testing.T) {
 			}
 			events := make(chan event, 1)
 			ack := make(chan bool, 1)
-			mux.HandleFunc("POST /step", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("POST "+endpoint, func(w http.ResponseWriter, r *http.Request) {
 				var e event
 				if r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&e) != nil {
 					http.Error(w, "invalid", 400)

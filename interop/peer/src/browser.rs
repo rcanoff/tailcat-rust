@@ -51,12 +51,15 @@ pub async fn run(region: &str) -> Result<()> {
                             ensure!(*byte == (i * 37 + (i >> 8)) as u8, "binary mismatch");
                             *byte = !*byte;
                         }
+                    } else if mode.starts_with("consumer") {
+                        ensure!(request == [0, 255, 17, 128, 42], "binary mismatch");
+                        request.reverse();
                     } else {
                         ensure!(request == b"ping\n", "unexpected request");
                     }
                     operations += 1;
                     match mode {
-                        "binary" => stream.write_all(&request).await?,
+                        "binary" | "consumer" | "consumer-close" | "consumer-abort" => stream.write_all(&request).await?,
                         "split" => {
                             stream.write_all(b"po").await?;
                             stream.flush().await?;
@@ -66,7 +69,7 @@ pub async fn run(region: &str) -> Result<()> {
                         "truncated" | "interrupt" => stream.write_all(b"po").await?,
                         _ => stream.write_all(b"pong\n").await?,
                     }
-                    if matches!(mode,"missing-eof" | "interrupt" | "cancel-read") {
+                    if matches!(mode,"missing-eof" | "interrupt" | "cancel-read" | "consumer-close" | "consumer-abort") {
                         stream.flush().await?;
                         held = Some(stream);
                     } else { stream.shutdown().await?; }

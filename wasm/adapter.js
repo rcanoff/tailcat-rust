@@ -1,5 +1,6 @@
-import init, { Identity, Probe } from './browser_check.js';
-import { pair } from './pairing.js';
+import { createIdentity } from './assets/local/client.js';
+import init from './assets/local/browser_check.js';
+import preflight, { Probe } from './probe.js';
 
 const step = async data => {
     const response = await fetch('/step', {
@@ -10,70 +11,13 @@ const step = async data => {
     if (response.status !== 204) return response.json();
 };
 
-// Browser WebSocket messages need not coincide with DERP frames.
-function exchange(session, relay, signal, budget, drive) {
-    return new Promise(resolve => {
-        const ws = new WebSocket(relay, 'derp');
-        ws.binaryType = 'arraybuffer';
-        let pending = new Uint8Array(0), tick, closeTimer, result, opened = false;
-        const abort = () => finish(signal.reason);
-        function finish(reason) {
-            if (result) return;
-            result = reason;
-            clearInterval(tick);
-            signal.removeEventListener('abort', abort);
-            closeTimer = setTimeout(() => resolve('close-timeout'), 500);
-            ws.close();
-        }
-        function run(action) {
-            if (result) return;
-            try { action(); } catch (e) { finish(typeof e === 'string' ? e : 'exception'); }
-        }
-        function pump() {
-            session.tick();
-            for (let frame; (frame = session.drain());) {
-                if (frame.length + ws.bufferedAmount > budget) return finish('capacity');
-                ws.send(frame);
-            }
-            if (drive()) finish('complete');
-        }
-        ws.onopen = () => run(() => {
-            opened = true;
-            if (ws.protocol !== 'derp') return finish('protocol');
-            tick = setInterval(() => run(pump), 10);
-        });
-        ws.onmessage = ({data}) => run(() => {
-            if (!(data instanceof ArrayBuffer) || data.byteLength + pending.length > 131146) return finish('capacity');
-            const bytes = new Uint8Array(pending.length + data.byteLength);
-            bytes.set(pending); bytes.set(new Uint8Array(data), pending.length);
-            let offset = 0;
-            while (bytes.length - offset >= 5) {
-                const size = new DataView(bytes.buffer,offset+1,4).getUint32(0);
-                if (size > 65568) return finish('capacity');
-                if (bytes.length - offset < size + 5) break;
-                session.frame(bytes[offset], bytes.subarray(offset+5,offset+5+size));
-                offset += size+5;
-                pump();
-                if (result) return;
-            }
-            pending = bytes.slice(offset);
-        });
-        ws.onclose = () => {
-            if (!result) finish(opened ? 'interrupted' : 'handshake');
-            clearTimeout(closeTimer);
-            resolve(result);
-        };
-        signal.addEventListener('abort', abort, {once:true});
-        if (signal.aborted) abort();
-    });
-}
-
-const wasm = await init();
+await preflight();
 const probe = Probe.begin();
 await new Promise(resolve => setTimeout(resolve, 100));
 if (!probe.finish()) throw Error('preflight');
-let identity = Identity.generate();
-let pairing = await step({key:[...identity.public()]});
+let identity = await createIdentity();
+const wasm = await init();
+let pairing = await step({key:[...identity.publicKey]});
 const {mode, wrong} = pairing;
 const trusted = `wss://${location.host}/derp`;
 
@@ -100,7 +44,7 @@ function rejectedPairings() {
         {port:0}, {port:65536}, {port:1.5},
     ];
     for (const variant of variants) {
-        try { pair(identity, {...pairing, ...variant}, wrong, wrong).free(); }
+        try { identity.open({...pairing, ...variant, relay:wrong, approved:wrong, timeoutMs:3500}).close(); }
         catch (error) { if (error === 'policy') continue; throw error; }
         throw Error('accepted invalid pairing');
     }
@@ -109,8 +53,8 @@ function rejectedPairings() {
 const tests = mode === 'denied' ? [mode,'control'] : mode === 'fresh' ? [mode,mode] : [mode];
 for (const test of tests) {
     if (!identity) {
-        identity = Identity.generate();
-        const fresh = await step({key:[...identity.public()]});
+        identity = await createIdentity();
+        const fresh = await step({key:[...identity.publicKey]});
         if (fresh.offer === pairing.offer) throw Error('reused invitation');
         pairing = fresh;
     }
@@ -118,62 +62,55 @@ for (const test of tests) {
     const relay = wrong || trusted;
     let session;
     const controller = new AbortController();
-    const cancel = test === 'cancel';
-    const timeout = setTimeout(() => controller.abort(cancel ? 'cancelled' : 'deadline'),cancel ? 300 : 3500);
+    const timeout = test === 'cancel' && setTimeout(() => controller.abort(), 300);
     try {
-        session = pair(identity, pairing, relay, test === 'untrusted' ? wrong : trusted);
+        session = identity.open({...pairing, relay, approved:test === 'untrusted' ? wrong : trusted,
+            signal:controller.signal, timeoutMs:3500, budget:test === 'queue' ? 32 : 65536});
         const binary = test === 'binary';
         const request = binary ? Uint8Array.from({length:8193}, (_, i) => (i * 37 + (i >> 8)) & 255)
             : new TextEncoder().encode('ping\n');
         const reply = binary ? request.map(byte => byte ^ 255) : new TextEncoder().encode('pong\n');
         const buffer = new Uint8Array(4096);
         let sent = 0, received = 0, reads = 0, partial = false, rejected = false;
-        let cutting = false;
-        const result = await exchange(session, relay,
-            controller.signal, test === 'queue' ? 32 : 65536, () => {
-                if (sent < request.length) {
-                    const chunk = request.subarray(sent, sent + 4097);
-                    const n = session.write(chunk);
-                    partial ||= n > 0 && n < chunk.length;
-                    sent += n;
-                    if (sent === request.length) {
-                        session.finish_writing();
-                        if (binary) {
-                            try { session.write(request.subarray(0, 1)); }
-                            catch (error) {
-                                if (error !== 'finished') throw error;
-                                rejected = true;
-                            }
-                        }
-                    }
-                }
-                const n = session.read(buffer);
-                if (n === undefined) return false;
-                if (n === 0) {
-                    if (sent !== request.length || received !== reply.length) throw 'incomplete';
-                    return true;
+        let result;
+        try {
+            while (sent < request.length) {
+                const chunk = request.subarray(sent, sent + 4097);
+                const n = await session.write(chunk);
+                partial ||= n < chunk.length;
+                sent += n;
+            }
+            await session.finishWriting();
+            if (binary) {
+                try { await session.write(request.subarray(0, 1)); }
+                catch (error) { if (error !== 'finished') throw error; rejected = true; }
+            }
+            for (;;) {
+                const n = await session.read(buffer);
+                if (!n) {
+                    result = received === reply.length ? 'complete' : 'incomplete';
+                    break;
                 }
                 for (let i = 0; i < n; i++) {
                     if (buffer[i] !== reply[received + i]) throw 'unexpected';
                 }
                 received += n;
                 reads++;
-                if (test === 'cancel-read' && received === 5) controller.abort('cancelled');
-                if (test === 'interrupt' && received === 2 && !cutting) {
-                    cutting = true;
-                    step({stage:'cut',received}).catch(() => controller.abort('fixture'));
-                }
-            });
-        observation = {mode:test, result, stage:session.stage(), received, reads,
+                if (test === 'cancel-read' && received === 5) controller.abort();
+                if (test === 'interrupt' && received === 2) await step({stage:'cut',received});
+            }
+        } catch (error) { result = error; }
+        if (await session.close() === 'close-timeout') result = 'close-timeout';
+        observation = {mode:test, result, stage:session.stage, received, reads,
             partial, rejected, memory:wasm.memory.buffer.byteLength};
     } catch (error) {
         if (error !== 'policy' || test !== 'unapproved') throw error;
         observation = {mode:test, result:error, rejectedPairings:rejectedPairings(),
             memory:wasm.memory.buffer.byteLength};
-    } finally { clearTimeout(timeout); session?.free(); }
+    } finally { clearTimeout(timeout); await session?.close(); }
     await step(observation);
     if (test !== 'denied') {
-        identity.free();
+        await identity.close();
         identity = null;
         await step({stage:'disposed'});
     }
