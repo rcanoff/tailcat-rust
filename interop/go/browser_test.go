@@ -3,6 +3,8 @@
 package interop
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -24,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -31,6 +34,7 @@ import (
 	"time"
 
 	"github.com/tailscale/tailcat"
+	"tailscale.com/derp"
 )
 
 // Only the disposable browser sees this freshly generated loopback SPKI.
@@ -61,6 +65,57 @@ func browserTLS(t *testing.T, h http.Handler, contacts *atomic.Int32) *httptest.
 	return s
 }
 
+func TestBrowserEvidence(t *testing.T) {
+	if deniedEvidence("register", 0) {
+		t.Fatal("queued but dropped ping passed denial")
+	}
+	if cleanupEvidence("complete", 0) || cleanupEvidence("disposed", 1) {
+		t.Fatal("missing disposal or live relay passed cleanup")
+	}
+}
+
+func deniedEvidence(stage string, delivered int32) bool {
+	return stage == "register" && delivered == 1
+}
+
+func cleanupEvidence(stage string, active int32) bool {
+	return stage == "disposed" && active == 0
+}
+
+// Inspect only native-bound DERP registration metadata, after forwarding
+// the HTTP upgrade. Count a matching ping only after the native write.
+func observeRegistration(dst io.Writer, src io.Reader, key *atomic.Pointer[[32]byte], delivered *atomic.Int32) {
+	r := bufio.NewReader(src)
+	for {
+		line, err := r.ReadSlice('\n')
+		if err != nil {
+			return
+		}
+		if _, err := dst.Write(line); err != nil {
+			return
+		}
+		if bytes.Equal(line, []byte("\r\n")) {
+			break
+		}
+	}
+	w := bufio.NewWriter(dst)
+	buf := make([]byte, 128<<10)
+	for {
+		kind, n, err := derp.ReadFrameHeader(r)
+		if err != nil || n > uint32(len(buf)) {
+			return
+		}
+		body := buf[:n]
+		if _, err := io.ReadFull(r, body); err != nil || derp.WriteFrame(w, kind, body) != nil {
+			return
+		}
+		if k := key.Load(); k != nil && kind == derp.FrameRecvPacket && n == 101 &&
+			bytes.Equal(body[:32], k[:]) && bytes.Equal(body[32:37], []byte("meow\x01")) && bytes.Equal(body[37:69], k[:]) {
+			delivered.Add(1)
+		}
+	}
+}
+
 func TestBrowserTransport(t *testing.T) {
 	chrome := os.Getenv("TAILCAT_CHROME")
 	if chrome == "" {
@@ -88,15 +143,24 @@ func TestBrowserTransport(t *testing.T) {
 		{"cancel-read", "cancelled", 1},
 		{"stall", "deadline", 0},
 		{"queue", "capacity", 0},
-		{"fresh-1", "complete", 1},
-		{"fresh-2", "complete", 1},
+		{"fresh", "complete", 1},
 	}
-	completed := 0
+	required := strings.Fields("control denied unapproved untrusted protocol split truncated missing-eof interrupt cancel cancel-read stall queue fresh")
+	completed := make(map[string]int)
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 18*time.Second)
 			defer cancel()
 			f := localRelay(t)
+			var deniedKey atomic.Pointer[[32]byte]
+			var delivered atomic.Int32
+			if tc.mode == "denied" {
+				f.mu.Lock()
+				f.receive = func(dst io.Writer, src io.Reader) {
+					observeRegistration(dst, src, &deniedKey, &delivered)
+				}
+				f.mu.Unlock()
+			}
 			region, err := json.Marshal(f.region)
 			if err != nil {
 				t.Fatal(err)
@@ -238,16 +302,26 @@ func TestBrowserTransport(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pair := func(mode string) {
+			if tc.mode == "denied" {
+				var key [32]byte
+				for i, v := range e.Key {
+					key[i] = byte(v)
+				}
+				deniedKey.Store(&key)
+			}
+			pair := func(mode string, previous string) {
 				if _, err := fmt.Fprintf(server.in, "%s %s\n", mode, pub); err != nil {
 					t.Fatal(err)
+				}
+				if previous != "" && server.line(t) != previous {
+					t.Fatal("wrong first session operation count")
 				}
 				if server.line(t) != "ready" {
 					t.Fatal("native not ready")
 				}
 				ack <- true
 			}
-			pair(tc.mode)
+			pair(tc.mode, "")
 			if tc.mode == "interrupt" {
 				partial := next()
 				if partial.Stage != "cut" || partial.Received != 2 {
@@ -262,6 +336,9 @@ func TestBrowserTransport(t *testing.T) {
 				ack <- true
 			}
 			result := next()
+			if result.Result == "close-timeout" {
+				t.Fatal("browser WebSocket close grace expired")
+			}
 			if result.Result != tc.want || result.Mode != tc.mode {
 				t.Fatalf("unexpected browser outcome for %s", tc.mode)
 			}
@@ -277,16 +354,44 @@ func TestBrowserTransport(t *testing.T) {
 			if tc.mode == "queue" && result.Stage != "auth" {
 				t.Fatal("send budget not exercised during authentication")
 			}
-			if tc.mode == "denied" {
-				if result.Stage != "register" {
-					t.Fatal("denial did not reach registration")
+			checkDisposed := func() {
+				ack <- true
+				if !cleanupEvidence(next().Stage, active.Load()) {
+					t.Fatal("missing disposal or active browser relay")
 				}
-				pair("control")
+			}
+			if tc.mode == "denied" {
+				if !deniedEvidence(result.Stage, delivered.Load()) || active.Load() != 0 {
+					t.Fatal("missing native registration or live denied relay")
+				}
+				pair("control", "0")
 				result = next()
 				if result.Result != "complete" || result.Mode != "control" {
 					t.Fatal("same-invitation enrollment failed")
 				}
 			}
+			if tc.mode == "fresh" {
+				checkDisposed()
+				if upgrades.Load() != 1 || negotiated.Load() != 1 || f.data.Load() == 0 {
+					t.Fatal("wrong first session relay evidence")
+				}
+				first := f.data.Load()
+				ack <- true
+				second := next()
+				if len(second.Key) != 32 || slices.Equal(e.Key, second.Key) {
+					t.Fatal("missing fresh identity")
+				}
+				pub, err = json.Marshal(second.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pair("fresh", "1")
+				result = next()
+				if result.Mode != "fresh" || result.Result != "complete" || f.data.Load() <= first {
+					t.Fatal("second fresh exchange failed")
+				}
+			}
+			checkDisposed()
 			ack <- true
 			server.replyVerified(t)
 			count := server.line(t)
@@ -297,7 +402,7 @@ func TestBrowserTransport(t *testing.T) {
 			server.finish(t)
 			want := int32(1)
 			switch tc.mode {
-			case "denied":
+			case "denied", "fresh":
 				want = 2
 			case "unapproved", "untrusted":
 				want = 0
@@ -318,10 +423,15 @@ func TestBrowserTransport(t *testing.T) {
 				t.Fatal("upstream negotiation count mismatch")
 			}
 			t.Logf("Wasm linear memory: %d bytes; receiver CPU: %s", result.Memory, server.cmd.ProcessState.UserTime()+server.cmd.ProcessState.SystemTime())
-			completed++
+			completed[tc.mode]++
 		})
 	}
-	if completed != 15 {
-		t.Fatalf("completed %d/15 browser cases", completed)
+	for _, name := range required {
+		if completed[name] != 1 {
+			t.Errorf("browser case %s completed %d times", name, completed[name])
+		}
+	}
+	if len(completed) != len(required) {
+		t.Fatal("browser case set mismatch")
 	}
 }

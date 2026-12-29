@@ -15,13 +15,14 @@ function exchange(session, relay, approved, signal, budget, onProgress) {
     return new Promise(resolve => {
         const ws = new WebSocket(relay, 'derp');
         ws.binaryType = 'arraybuffer';
-        let pending = new Uint8Array(0), tick, result, opened = false;
+        let pending = new Uint8Array(0), tick, closeTimer, result, opened = false;
         const abort = () => finish(signal.reason);
         function finish(reason) {
             if (result) return;
             result = reason;
             clearInterval(tick);
             signal.removeEventListener('abort', abort);
+            closeTimer = setTimeout(() => resolve('close-timeout'), 500);
             ws.close();
         }
         function run(action) {
@@ -60,6 +61,7 @@ function exchange(session, relay, approved, signal, budget, onProgress) {
         });
         ws.onclose = () => {
             if (!result) finish(opened ? 'interrupted' : 'handshake');
+            clearTimeout(closeTimer);
             resolve(result);
         };
         signal.addEventListener('abort', abort, {once:true});
@@ -71,10 +73,16 @@ const wasm = await init();
 const probe = Probe.begin();
 await new Promise(resolve => setTimeout(resolve, 100));
 if (!probe.finish()) throw Error('preflight');
-const identity = Identity.generate();
+let identity = Identity.generate();
 const {mode, offer, wrong} = await step({key:[...identity.public()]});
 const trusted = `wss://${location.host}/derp`;
-for (const test of mode === 'denied' ? [mode,'control'] : [mode]) {
+const tests = mode === 'denied' ? [mode,'control'] : mode === 'fresh' ? [mode,mode] : [mode];
+for (const test of tests) {
+    if (!identity) {
+        identity = Identity.generate();
+        await step({key:[...identity.public()]});
+    }
+    let observation;
     const session = identity.start(Uint8Array.from(atob(offer), c => c.charCodeAt(0)));
     const controller = new AbortController();
     const cancel = test === 'cancel';
@@ -89,8 +97,13 @@ for (const test of mode === 'denied' ? [mode,'control'] : [mode]) {
                     step({stage:'cut',received}).catch(() => controller.abort('fixture'));
                 }
             });
-        await step({mode:test, result, stage:session.stage(), received:session.received(),
-            reads:session.reads(), memory:wasm.memory.buffer.byteLength});
+        observation = {mode:test, result, stage:session.stage(), received:session.received(),
+            reads:session.reads(), memory:wasm.memory.buffer.byteLength};
     } finally { clearTimeout(timeout); session.free(); }
+    await step(observation);
+    if (test !== 'denied') {
+        identity.free();
+        identity = null;
+        await step({stage:'disposed'});
+    }
 }
-identity.free();

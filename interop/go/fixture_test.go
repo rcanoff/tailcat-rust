@@ -31,6 +31,7 @@ type fixture struct {
 	upstream    string
 	active      map[net.Conn]bool
 	allowDisco  func(destination []byte) bool
+	receive     func(io.Writer, io.Reader)
 }
 
 // Terminate TLS on loopback and forward the upgraded connection to the real
@@ -69,7 +70,17 @@ func relayWithDelay(t testing.TB, oneWay time.Duration) *fixture {
 		if err := r.Write(back); err != nil {
 			return
 		}
-		go func() { io.Copy(conn, back); conn.Close() }()
+		f.mu.Lock()
+		receive := f.receive
+		f.mu.Unlock()
+		go func() {
+			defer conn.Close()
+			if receive != nil {
+				receive(conn, back)
+			} else {
+				io.Copy(conn, back)
+			}
+		}()
 		var dst io.Writer = back
 		if oneWay > 0 {
 			delayed := newDelayWriter(back, oneWay)

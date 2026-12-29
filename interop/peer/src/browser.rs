@@ -22,8 +22,8 @@ pub async fn run(region: &str) -> Result<()> {
     let mut listener = server.listen(4433).await?;
     println!("{}", server.address().encode());
     let mut line = command().await?;
-    let mut operations = 0;
     loop {
+        let mut operations = 0;
         let (mode, key) = line.trim().split_once(' ').context("missing enrollment")?;
         let key = PeerKey::from_bytes(serde_json::from_str(key)?)?;
         if mode != "denied" {
@@ -62,12 +62,12 @@ pub async fn run(region: &str) -> Result<()> {
             }
         };
         drop(held);
+        println!("{operations}");
         if line.trim() == "verified" {
             break;
         }
     }
     server.close().await?;
-    println!("{operations}");
     println!("{{\"ok\":true}}");
     Ok(())
 }
