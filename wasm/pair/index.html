@@ -27,8 +27,13 @@
         <div class="bar"><h2 id="feedTitle">Inbox</h2><button class="subtle" id="clear" hidden>Clear</button></div>
         <form id="send" hidden>
           <label for="text">Message</label><textarea id="text" rows="4" placeholder="Type a message…" maxlength="65536"></textarea>
+          <div class="bar" id="attachment" hidden>
+            <img id="preview" alt="Selected photo" width="72" height="72" hidden>
+            <strong id="filename"></strong>
+            <button type="button" class="subtle" id="remove">Remove</button>
+          </div>
           <div class="bar actions"><label class="pick" for="file">Choose file<input id="file" type="file"></label><button id="submit" disabled>Send</button></div>
-          <p id="selection">Text or one file up to 1 MiB</p><p id="result" role="status"></p>
+          <p id="selection" role="status"></p><p id="result" role="status"></p>
         </form>
         <div id="empty"><svg width="94" height="80" viewBox="0 0 94 80" aria-hidden="true"><circle cx="47" cy="40" r="39" fill="#e9f4e3"/><g stroke="#204b3d" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"><path d="M23 45l8-15h32l8 15v15H23z" fill="#fff"/><path d="M23 45h15c1 10 17 10 18 0h15v15H23Z" fill="#c7ef93"/><path d="M47 13v23m-8-8 8 8 8-8" fill="none"/></g></svg>
           <h3>Nothing received yet</h3><p>Messages and files will appear here.</p>

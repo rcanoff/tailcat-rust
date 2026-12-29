@@ -1,6 +1,6 @@
 // One ordered stream. Frames: body length (u32), kind (u8), sequence (u32),
 // filename length (u16), UTF-8 filename, bytes. All integers are big-endian.
-export const limit = 1024 * 1024;
+export const limit = 16 * 1024 * 1024;
 const TEXT = 1, FILE = 2, RECEIPT = 3, HEADER = 11;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -54,7 +54,7 @@ export function connect(session, server, events) {
       const view = new DataView(incoming.buffer);
       const size = view.getUint32(0) + 4, kind = incoming[4], id = view.getUint32(5);
       const namesize = view.getUint16(9), length = size - HEADER - namesize;
-      if (id !== sequence || length < 0 || length > limit || namesize > 255 ||
+      if (id !== sequence || length < 0 || length > (kind === TEXT ? 256 * 1024 : limit) || namesize > 255 ||
           (server ? ![TEXT, FILE].includes(kind) || (kind === FILE) !== (namesize > 0)
                   : kind !== RECEIPT || size !== HEADER || !waiting)) throw Error('frame');
       if (size > incoming.length) {

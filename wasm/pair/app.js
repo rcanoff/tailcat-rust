@@ -9,9 +9,14 @@ const startHash = location.hash;
 history.replaceState(null, '', '/');
 let server, current, invite, online, busy;
 const urls = new Map();
+let retained = 0;
 function removeItem(item) {
-  if (urls.has(item)) URL.revokeObjectURL(urls.get(item));
-  urls.delete(item);
+  if (urls.has(item)) {
+    const {url, size} = urls.get(item);
+    URL.revokeObjectURL(url);
+    retained -= size;
+    urls.delete(item);
+  }
   item.remove();
 }
 function clear() {
@@ -25,7 +30,8 @@ function receive({name, file, text}) {
     const link = document.createElement('a');
     link.download = name;
     link.href = URL.createObjectURL(file);
-    urls.set(item, link.href);
+    urls.set(item, {url: link.href, size: file.size});
+    retained += file.size;
     link.textContent = `Save ${name} · ${file.size.toLocaleString()} bytes`;
     item.append(link);
   } else item.textContent = text;
@@ -33,13 +39,14 @@ function receive({name, file, text}) {
   time.textContent = 'Received · ' + new Date().toLocaleTimeString();
   item.append(time);
   $('items').prepend(item);
-  if ($('items').childElementCount > 10) removeItem($('items').lastChild);
+  while ($('items').childElementCount > 10 || retained > 2 * limit) removeItem($('items').lastChild);
   $('empty').hidden = true;
   $('clear').hidden = false;
 }
 function controls() {
   $('text').disabled = !online || busy || !!$('file').files.length;
   $('file').disabled = !online || busy;
+  $('remove').disabled = busy;
   $('submit').disabled = !online || busy || (!$('file').files.length && !$('text').value.trim());
 }
 function show(status, title, hint, panel, kind = '') {
@@ -53,6 +60,7 @@ function show(status, title, hint, panel, kind = '') {
   controls();
 }
 function stop() {
+  resetFile();
   const previous = current;
   current = null;
   clearInterval(previous?.countdown);
@@ -79,7 +87,6 @@ function role(isServer, hash) {
   $('send').reset();
   $('join').reset();
   $('result').textContent = '';
-  $('selection').textContent = 'Text or one file up to 1 MiB';
   $('copy').textContent = 'Copy link';
   clear();
   if (!server && !hash) {
@@ -116,13 +123,13 @@ function role(isServer, hash) {
         clearTimeout(state.timeout);
         online = true;
         $('reset').textContent = 'Disconnect';
-        show('Connected',server ? 'Ready to receive' : 'Ready to send',server ? 'Only this paired browser can send. The latest 10 items stay in this tab.' : 'Wait for a receipt before leaving this page.', 'reset','on');
+        show('Connected',server ? 'Ready to receive' : 'Ready to send',server ? 'Only this paired browser can send. Save files before they leave the inbox (10 items or 32 MiB).' : 'Wait for a receipt before leaving this page.', 'reset','on');
       },
       error, receive,
       delivered() {
         busy = false;
         $('send').reset();
-        $('selection').textContent = 'Text or one file up to 1 MiB';
+        resetFile();
         $('result').textContent = 'Received by the other browser.';
         controls();
       }
@@ -189,15 +196,41 @@ $('join').onsubmit = event => {
   if (url.origin !== location.origin || url.pathname !== '/' || !url.hash) return error('Use a pairing link from this site.');
   role(false, url.hash);
 };
+function resetFile() {
+  const preview = $('preview');
+  if (preview.src) URL.revokeObjectURL(preview.src);
+  preview.removeAttribute('src');
+  preview.hidden = $('attachment').hidden = true;
+  $('file').value = '';
+  $('filename').textContent = '';
+  $('selection').dataset.error = 'false';
+  $('selection').textContent = `Text or one file up to ${limit / 1048576} MiB`;
+}
+$('remove').onclick = () => { resetFile(); controls(); };
+$('preview').onerror = () => { $('preview').hidden = true; };
 $('file').onchange = () => {
   const file = $('file').files[0];
-  if (file?.size > limit) {
-    $('file').value = '';
-    $('selection').textContent = 'File too large. Choose a file up to 1 MiB.';
-  } else $('selection').textContent = file ? file.name : 'Text or one file up to 1 MiB';
+  $('result').textContent = '';
+  if (!file || file.size > limit) {
+    resetFile();
+    if (file) {
+      $('selection').dataset.error = 'true';
+      $('selection').textContent = `File too large (${(file.size / 1048576).toFixed(1)} MiB). Choose a file up to ${limit / 1048576} MiB.`;
+    }
+  } else {
+    const preview = $('preview');
+    if (preview.src) URL.revokeObjectURL(preview.src);
+    preview.hidden = !/^image[/](jpeg|png|webp|heic|heif|avif)$/i.test(file.type);
+    if (!preview.hidden) preview.src = URL.createObjectURL(file);
+    else preview.removeAttribute('src');
+    $('filename').textContent = `${file.name} · ${file.size.toLocaleString()} bytes`;
+    $('attachment').hidden = false;
+    $('selection').dataset.error = 'false';
+    $('selection').textContent = online ? 'Ready. Tap Send to transfer the original file.' : 'Disconnected. Pair again before sending.';
+  }
   controls();
 };
-$('text').oninput = controls;
+$('text').oninput = () => { $('result').textContent = ''; controls(); };
 $('send').onsubmit = async event => {
   event.preventDefault();
   if (!online || busy) return;
