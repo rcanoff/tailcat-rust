@@ -16,4 +16,4 @@ sh prepare.sh
 cargo=$(rustup which cargo --toolchain 1.100.1)
 "$cargo" build --frozen --target-dir target/browser --release --target wasm32-unknown-unknown
 wasm-bindgen --target web --out-dir target/site target/browser/wasm32-unknown-unknown/release/browser_check.wasm
-cp adapter.js index.html target/site/
+cp adapter.js pairing.js index.html target/site/

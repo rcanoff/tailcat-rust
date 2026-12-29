@@ -31,8 +31,8 @@ impl Identity {
     pub fn public(&self) -> Vec<u8> {
         PublicKey::from(&self.0).as_bytes().to_vec()
     }
-    pub fn start(&self, offer: &[u8]) -> Check<Session> {
-        if offer.len() != 64 {
+    pub fn start(&self, offer: &[u8], port: u16) -> Check<Session> {
+        if offer.len() != 64 || port == 0 {
             return Err("offer");
         }
         let peer: [u8; 32] = offer[..32].try_into().unwrap();
@@ -49,6 +49,7 @@ impl Identity {
             node: PublicKey::from(&self.0).to_bytes(),
             disco: PublicKey::from(&disco).to_bytes(),
             peer,
+            port,
             tunnel: Tunn::new(
                 self.0.clone(),
                 peer.into(),
@@ -77,6 +78,7 @@ pub struct Session {
     node: [u8; 32],
     disco: [u8; 32],
     peer: [u8; 32],
+    port: u16,
     tunnel: Tunn,
     phase: Phase,
     output: VecDeque<Vec<u8>>,
@@ -107,7 +109,7 @@ impl Session {
         let packet = &packet[32..];
         if matches!(self.phase, Phase::Register) {
             if packet == b"meow\x02" {
-                self.tcp = Some(Connection::new(&self.node, &self.peer)?);
+                self.tcp = Some(Connection::new(&self.node, &self.peer, self.port)?);
                 self.phase = Phase::Connected;
             }
             return Ok(());

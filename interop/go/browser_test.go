@@ -33,7 +33,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tailscale/tailcat"
 	"tailscale.com/derp"
 )
 
@@ -166,16 +165,19 @@ func TestBrowserTransport(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			startService := func() (*peer, []byte) {
-				server := startPeer(t, ctx, bin, "Rust", "browser-server", string(region))
-				info, err := tailcat.ParseAddr(tailcat.Addr(server.line(t)))
-				if err != nil || info.Hybrid || info.PresharedKey.IsZero() || len(info.Region) != 1 || len(info.Region[0].Nodes) != 1 || info.Region[0].Nodes[0].DERPPort != f.region.Nodes[0].DERPPort {
-					t.Fatal("invalid invitation")
-				}
-				remote := info.ServerPublic.Raw32()
-				return server, append(remote[:], info.PresharedKey[:]...)
+			port := 4433
+			if tc.mode == "binary" {
+				port = 8443
 			}
-			server, offer := startService()
+			startService := func() (*peer, string, []int) {
+				server := startPeer(t, ctx, bin, "Rust", "browser-server", fmt.Sprintf("%d %s", port, region))
+				var expected []int
+				if json.Unmarshal([]byte(server.line(t)), &expected) != nil || len(expected) != 32 {
+					t.Fatal("invalid service identity")
+				}
+				return server, server.line(t), expected
+			}
+			server, offer, expectedKey := startService()
 			finishService := func() {
 				server.replyVerified(t)
 				if server.line(t) != fmt.Sprint(tc.ops) {
@@ -239,7 +241,7 @@ func TestBrowserTransport(t *testing.T) {
 				}
 				return nil
 			}
-			for _, file := range []string{"index.html", "adapter.js", "browser_check.js", "browser_check_bg.wasm"} {
+			for _, file := range []string{"index.html", "adapter.js", "pairing.js", "browser_check.js", "browser_check_bg.wasm"} {
 				path := "/" + file
 				if file == "index.html" {
 					path = "/{$}"
@@ -250,6 +252,7 @@ func TestBrowserTransport(t *testing.T) {
 				})
 			}
 			type event struct {
+				RejectedPairings        int
 				Mode                    string
 				Key                     []int
 				Result                  string
@@ -280,7 +283,14 @@ func TestBrowserTransport(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-				json.NewEncoder(w).Encode(map[string]any{"offer": offer, "mode": tc.mode, "wrong": wrong})
+				node := f.region.Nodes[0]
+				json.NewEncoder(w).Encode(map[string]any{
+					"offer": offer, "mode": tc.mode, "wrong": wrong, "expected": expectedKey, "port": port,
+					"native": map[string]any{
+						"h": node.HostName, "t": node.CertName, "4": node.IPv4, "6": node.IPv6,
+						"s": node.STUNPort, "d": node.DERPPort,
+					},
+				})
 			})
 			pin := sha256.Sum256(site.Certificate().RawSubjectPublicKeyInfo)
 			browser := exec.CommandContext(ctx, chrome, "--user-data-dir="+t.TempDir(), "--disable-background-networking", "--disable-component-update", "--no-first-run", "--no-proxy-server", "--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(pin[:]), origin+"/")
@@ -350,6 +360,9 @@ func TestBrowserTransport(t *testing.T) {
 			if result.Result == "close-timeout" {
 				t.Fatal("browser WebSocket close grace expired")
 			}
+			if tc.mode == "unapproved" && result.RejectedPairings != 16 {
+				t.Fatal("missing offline pairing rejections")
+			}
 			if result.Result != tc.want || result.Mode != tc.mode {
 				t.Fatalf("unexpected browser outcome for %s", tc.mode)
 			}
@@ -392,8 +405,8 @@ func TestBrowserTransport(t *testing.T) {
 				first := f.data.Load()
 				finishService()
 				previous := offer
-				server, offer = startService()
-				if bytes.Equal(previous, offer) {
+				server, offer, expectedKey = startService()
+				if previous == offer {
 					t.Fatal("fresh service reused invitation")
 				}
 				ack <- true

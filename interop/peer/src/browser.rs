@@ -13,13 +13,16 @@ async fn command() -> Result<String> {
 }
 
 pub async fn run(region: &str) -> Result<()> {
+    let (port, region) = region.split_once(' ').context("missing service port")?;
     let server = Server::start(ServerConfig {
         region: Some(serde_json::from_str(region)?),
         udp: UdpMode::Disabled,
         ..Default::default()
     })
     .await?;
-    let mut listener = server.listen(4433).await?;
+    let mut listener = server.listen(port.parse()?).await?;
+    let public = server.public_key().to_bytes();
+    println!("{}", serde_json::to_string(&public)?);
     println!("{}", server.address().encode());
     let mut line = command().await?;
     loop {

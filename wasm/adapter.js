@@ -1,4 +1,5 @@
 import init, { Identity, Probe } from './browser_check.js';
+import { pair } from './pairing.js';
 
 const step = async data => {
     const response = await fetch('/step', {
@@ -10,8 +11,7 @@ const step = async data => {
 };
 
 // Browser WebSocket messages need not coincide with DERP frames.
-function exchange(session, relay, approved, signal, budget, drive) {
-    if (relay !== approved || !/^wss:\/\/127\.0\.0\.1:\d+\/derp$/.test(relay)) return 'policy';
+function exchange(session, relay, signal, budget, drive) {
     return new Promise(resolve => {
         const ws = new WebSocket(relay, 'derp');
         ws.binaryType = 'arraybuffer';
@@ -73,22 +73,55 @@ const probe = Probe.begin();
 await new Promise(resolve => setTimeout(resolve, 100));
 if (!probe.finish()) throw Error('preflight');
 let identity = Identity.generate();
-let {mode, offer, wrong} = await step({key:[...identity.public()]});
+let pairing = await step({key:[...identity.public()]});
+const {mode, wrong} = pairing;
 const trusted = `wss://${location.host}/derp`;
+
+// Mutate the native compact p,k,q,r fixture, never the trusted service.
+function rejectedPairings() {
+    const encoding = {alphabet:'base64url', omitPadding:true};
+    const bytes = Uint8Array.fromBase64(pairing.offer.slice(2), encoding);
+    const changed = edit => {
+        const copy = [...bytes];
+        edit(copy);
+        return {offer:'tc' + Uint8Array.from(copy).toBase64(encoding)};
+    };
+    const variants = [
+        {offer:'invalid'}, {offer:pairing.offer + '='}, {offer:'tc' + 'A'.repeat(87383)},
+        changed(b => b.push(0)), changed(b => b.pop()),
+        changed(b => { b[0]++; b.push(0x61, 121, 0xf5); }), // hybrid
+        changed(b => { b[0]--; b.splice(73, 36); }), // absent q
+        changed(b => b.fill(0, 77, 109)),
+        changed(b => { b[76]--; b.splice(77, 1); }),
+        changed(b => { b[74] = 112; }), // duplicate p
+        changed(b => b.copyWithin(41, 5, 37)), // discovery equals server
+        {expected:pairing.expected.map(b => b ^ 1)},
+        {native:{...pairing.native, d:pairing.native.d ^ 1}},
+        {port:0}, {port:65536}, {port:1.5},
+    ];
+    for (const variant of variants) {
+        try { pair(identity, {...pairing, ...variant}, wrong, wrong).free(); }
+        catch (error) { if (error === 'policy') continue; throw error; }
+        throw Error('accepted invalid pairing');
+    }
+    return variants.length;
+}
 const tests = mode === 'denied' ? [mode,'control'] : mode === 'fresh' ? [mode,mode] : [mode];
 for (const test of tests) {
     if (!identity) {
         identity = Identity.generate();
         const fresh = await step({key:[...identity.public()]});
-        if (fresh.offer === offer) throw Error('reused invitation');
-        offer = fresh.offer;
+        if (fresh.offer === pairing.offer) throw Error('reused invitation');
+        pairing = fresh;
     }
     let observation;
-    const session = identity.start(Uint8Array.from(atob(offer), c => c.charCodeAt(0)));
+    const relay = wrong || trusted;
+    let session;
     const controller = new AbortController();
     const cancel = test === 'cancel';
     const timeout = setTimeout(() => controller.abort(cancel ? 'cancelled' : 'deadline'),cancel ? 300 : 3500);
     try {
+        session = pair(identity, pairing, relay, test === 'untrusted' ? wrong : trusted);
         const binary = test === 'binary';
         const request = binary ? Uint8Array.from({length:8193}, (_, i) => (i * 37 + (i >> 8)) & 255)
             : new TextEncoder().encode('ping\n');
@@ -96,7 +129,7 @@ for (const test of tests) {
         const buffer = new Uint8Array(4096);
         let sent = 0, received = 0, reads = 0, partial = false, rejected = false;
         let cutting = false;
-        const result = await exchange(session, wrong || trusted, test === 'untrusted' ? wrong : trusted,
+        const result = await exchange(session, relay,
             controller.signal, test === 'queue' ? 32 : 65536, () => {
                 if (sent < request.length) {
                     const chunk = request.subarray(sent, sent + 4097);
@@ -133,7 +166,11 @@ for (const test of tests) {
             });
         observation = {mode:test, result, stage:session.stage(), received, reads,
             partial, rejected, memory:wasm.memory.buffer.byteLength};
-    } finally { clearTimeout(timeout); session.free(); }
+    } catch (error) {
+        if (error !== 'policy' || test !== 'unapproved') throw error;
+        observation = {mode:test, result:error, rejectedPairings:rejectedPairings(),
+            memory:wasm.memory.buffer.byteLength};
+    } finally { clearTimeout(timeout); session?.free(); }
     await step(observation);
     if (test !== 'denied') {
         identity.free();

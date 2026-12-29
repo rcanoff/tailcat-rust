@@ -28,7 +28,7 @@ pub struct Connection {
     graceful_close: bool,
 }
 impl Connection {
-    pub fn new(node: &[u8; 32], peer: &[u8; 32]) -> Check<Self> {
+    pub fn new(node: &[u8; 32], peer: &[u8; 32], port: u16) -> Check<Self> {
         let local = address(node);
         let remote = address(peer);
         let mut device = Packets::default();
@@ -48,7 +48,7 @@ impl Connection {
         socket
             .connect(
                 iface.context(),
-                (remote, 4433),
+                (remote, port),
                 (local, rand::random::<u16>() | 0x8000),
             )
             .map_err(|_| "connect")?;
@@ -188,8 +188,8 @@ mod tests {
     }
 
     fn peer_first() -> (Connection, Connection) {
-        let mut client = Connection::new(&[1; 32], &[2; 32]).unwrap();
-        let mut peer = Connection::new(&[2; 32], &[1; 32]).unwrap();
+        let mut client = Connection::new(&[1; 32], &[2; 32], 4433).unwrap();
+        let mut peer = Connection::new(&[2; 32], &[1; 32], 4433).unwrap();
         let socket = peer.sockets.get_mut::<tcp::Socket>(peer.handle);
         socket.abort();
         socket.listen(4433).unwrap();
