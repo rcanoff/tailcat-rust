@@ -25,10 +25,6 @@ pub struct Connection {
     handle: SocketHandle,
     local: Ipv6Addr,
     remote: Ipv6Addr,
-    sent: bool,
-    pub received: usize,
-    pub reads: usize,
-    pub done: bool,
 }
 impl Connection {
     pub fn new(node: &[u8; 32], peer: &[u8; 32]) -> Check<Self> {
@@ -64,10 +60,6 @@ impl Connection {
             handle,
             local,
             remote,
-            sent: false,
-            received: 0,
-            reads: 0,
-            done: false,
         })
     }
     pub fn input(&mut self, data: &[u8]) -> Check<()> {
@@ -92,34 +84,36 @@ impl Connection {
         if socket.state() == State::Closed {
             return Err("reset");
         }
-        if !self.sent && socket.can_send() {
-            if socket.send_slice(b"ping\n").map_err(|_| "send")? != 5 {
-                return Err("send");
-            }
-            socket.close();
-            self.sent = true;
+        Ok(())
+    }
+    pub fn write(&mut self, data: &[u8]) -> Check<usize> {
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
+        match socket.state() {
+            State::SynSent => Ok(0),
+            State::Established | State::CloseWait => socket.send_slice(data).map_err(|_| "send"),
+            _ => Err("finished"),
+        }
+    }
+    pub fn finish(&mut self) -> Check<()> {
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
+        if !matches!(socket.state(), State::Established | State::CloseWait) {
+            return Err("not-writable");
+        }
+        socket.close();
+        Ok(())
+    }
+    pub fn read(&mut self, buf: &mut [u8]) -> Check<Option<usize>> {
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
+        if buf.is_empty() {
+            return Err("empty-buffer");
         }
         if socket.can_recv() {
-            let mut chunk = [0; 6];
-            let n = socket.recv_slice(&mut chunk).map_err(|_| "receive")?;
-            if b"pong\n".get(self.received..self.received + n) != Some(&chunk[..n]) {
-                return Err("unexpected");
-            }
-            self.received += n;
-            self.reads += 1;
+            return socket.recv_slice(buf).map(Some).map_err(|_| "receive");
         }
-        if matches!(
-            socket.state(),
-            State::Closing | State::TimeWait | State::CloseWait | State::LastAck
-        ) && !socket.can_recv()
-        {
-            if !self.sent || self.received != 5 {
-                return Err("incomplete");
-            }
-            self.done = true;
+        match socket.state() {
+            State::Closing | State::TimeWait | State::CloseWait | State::LastAck => Ok(Some(0)),
+            _ => Ok(None),
         }
-        self.iface.poll(now, &mut self.device, &mut self.sockets);
-        Ok(())
     }
     pub fn output(&mut self) -> Option<Vec<u8>> {
         self.device.output.pop_front()

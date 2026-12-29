@@ -30,7 +30,9 @@ wc -c wasm/target/site/browser_check_bg.wasm
 (cd interop/go && go test -tags browser -count=1 -run '^TestBrowserEvidence$' .)
 ```
 
-The `browser` tag keeps native gates independent of local browser tooling. Require the parent and each of the 14 named subtests exactly once; `fresh` runs two exchanges. The initial Go acceptance run failed with `../../wasm/build.sh: No such file or directory`. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
+The `browser` tag keeps native gates independent of local browser tooling. Require the parent and each of the 15 named subtests exactly once; `fresh` runs two exchanges. The initial Go acceptance run failed with `../../wasm/build.sh: No such file or directory`. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
+
+The private driver supplies framing. It advances writes only by the accepted count (zero means pending), then calls `finish_writing`. Reads return `undefined` while pending and zero at EOF after buffered bytes drain. The `binary` case offers up to 4097 bytes at once to force partial progress through 4096-byte sockets. The native test peer checks all 8193 bytes and EOF before returning their bitwise complement. The browser checks rejection of a subsequent write, every reply byte and EOF. Only observations, not stream bytes, go through `/step`.
 
 ## What the proof measures
 

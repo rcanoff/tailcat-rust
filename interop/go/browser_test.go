@@ -136,6 +136,7 @@ func TestBrowserTransport(t *testing.T) {
 		{"untrusted", "handshake", 0},
 		{"protocol", "handshake", 0},
 		{"split", "complete", 1},
+		{"binary", "complete", 1},
 		{"truncated", "incomplete", 1},
 		{"missing-eof", "deadline", 1},
 		{"interrupt", "interrupted", 1},
@@ -145,7 +146,7 @@ func TestBrowserTransport(t *testing.T) {
 		{"queue", "capacity", 0},
 		{"fresh", "complete", 1},
 	}
-	required := strings.Fields("control denied unapproved untrusted protocol split truncated missing-eof interrupt cancel cancel-read stall queue fresh")
+	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof interrupt cancel cancel-read stall queue fresh")
 	completed := make(map[string]int)
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -254,6 +255,7 @@ func TestBrowserTransport(t *testing.T) {
 				Result                  string
 				Stage                   string
 				Received, Reads, Memory int
+				Partial, Rejected       bool
 			}
 			events := make(chan event, 1)
 			ack := make(chan bool, 1)
@@ -350,6 +352,9 @@ func TestBrowserTransport(t *testing.T) {
 			}
 			if result.Result != tc.want || result.Mode != tc.mode {
 				t.Fatalf("unexpected browser outcome for %s", tc.mode)
+			}
+			if tc.mode == "binary" && (!result.Partial || !result.Rejected || result.Reads < 2 || result.Received != 8193) {
+				t.Fatal("missing binary progress, write rejection or full reply")
 			}
 			if tc.mode == "split" && result.Reads < 2 {
 				t.Fatal("response was not split")

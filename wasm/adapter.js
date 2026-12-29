@@ -10,7 +10,7 @@ const step = async data => {
 };
 
 // Browser WebSocket messages need not coincide with DERP frames.
-function exchange(session, relay, approved, signal, budget, onProgress) {
+function exchange(session, relay, approved, signal, budget, drive) {
     if (relay !== approved || !/^wss:\/\/127\.0\.0\.1:\d+\/derp$/.test(relay)) return 'policy';
     return new Promise(resolve => {
         const ws = new WebSocket(relay, 'derp');
@@ -35,8 +35,7 @@ function exchange(session, relay, approved, signal, budget, onProgress) {
                 if (frame.length + ws.bufferedAmount > budget) return finish('capacity');
                 ws.send(frame);
             }
-            onProgress(session.received());
-            if (session.done()) finish('complete');
+            if (drive()) finish('complete');
         }
         ws.onopen = () => run(() => {
             opened = true;
@@ -90,17 +89,50 @@ for (const test of tests) {
     const cancel = test === 'cancel';
     const timeout = setTimeout(() => controller.abort(cancel ? 'cancelled' : 'deadline'),cancel ? 300 : 3500);
     try {
+        const binary = test === 'binary';
+        const request = binary ? Uint8Array.from({length:8193}, (_, i) => (i * 37 + (i >> 8)) & 255)
+            : new TextEncoder().encode('ping\n');
+        const reply = binary ? request.map(byte => byte ^ 255) : new TextEncoder().encode('pong\n');
+        const buffer = new Uint8Array(4096);
+        let sent = 0, received = 0, reads = 0, partial = false, rejected = false;
         let cutting = false;
         const result = await exchange(session, wrong || trusted, test === 'untrusted' ? wrong : trusted,
-            controller.signal, test === 'queue' ? 32 : 65536, received => {
+            controller.signal, test === 'queue' ? 32 : 65536, () => {
+                if (sent < request.length) {
+                    const chunk = request.subarray(sent, sent + 4097);
+                    const n = session.write(chunk);
+                    partial ||= n > 0 && n < chunk.length;
+                    sent += n;
+                    if (sent === request.length) {
+                        session.finish_writing();
+                        if (binary) {
+                            try { session.write(request.subarray(0, 1)); }
+                            catch (error) {
+                                if (error !== 'finished') throw error;
+                                rejected = true;
+                            }
+                        }
+                    }
+                }
+                const n = session.read(buffer);
+                if (n === undefined) return false;
+                if (n === 0) {
+                    if (sent !== request.length || received !== reply.length) throw 'incomplete';
+                    return true;
+                }
+                for (let i = 0; i < n; i++) {
+                    if (buffer[i] !== reply[received + i]) throw 'unexpected';
+                }
+                received += n;
+                reads++;
                 if (test === 'cancel-read' && received === 5) controller.abort('cancelled');
                 if (test === 'interrupt' && received === 2 && !cutting) {
                     cutting = true;
                     step({stage:'cut',received}).catch(() => controller.abort('fixture'));
                 }
             });
-        observation = {mode:test, result, stage:session.stage(), received:session.received(),
-            reads:session.reads(), memory:wasm.memory.buffer.byteLength};
+        observation = {mode:test, result, stage:session.stage(), received, reads,
+            partial, rejected, memory:wasm.memory.buffer.byteLength};
     } finally { clearTimeout(timeout); session.free(); }
     await step(observation);
     if (test !== 'denied') {

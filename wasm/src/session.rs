@@ -208,13 +208,13 @@ impl Session {
         }
         .into()
     }
-    pub fn received(&self) -> usize {
-        self.tcp.as_ref().map_or(0, |t| t.received)
+    pub fn write(&mut self, data: &[u8]) -> Check<usize> {
+        self.tcp.as_mut().map_or(Ok(0), |tcp| tcp.write(data))
     }
-    pub fn reads(&self) -> usize {
-        self.tcp.as_ref().map_or(0, |t| t.reads)
+    pub fn finish_writing(&mut self) -> Check<()> {
+        self.tcp.as_mut().ok_or("not-writable")?.finish()
     }
-    pub fn done(&self) -> bool {
-        self.tcp.as_ref().is_some_and(|t| t.done)
+    pub fn read(&mut self, buf: &mut [u8]) -> Check<Option<usize>> {
+        self.tcp.as_mut().map_or(Ok(None), |tcp| tcp.read(buf))
     }
 }

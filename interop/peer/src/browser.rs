@@ -39,11 +39,21 @@ pub async fn run(region: &str) -> Result<()> {
                 incoming = listener.accept() => {
                     let mut stream = incoming?;
                     ensure!(mode != "denied" && operations == 0 && stream.peer_key() == key, "unexpected stream");
-                    let mut request = Vec::with_capacity(6);
-                    (&mut stream).take(6).read_to_end(&mut request).await?;
-                    ensure!(request == b"ping\n", "expected one complete request and EOF");
+                    let len = if mode == "binary" { 8193 } else { 5 };
+                    let mut request = Vec::with_capacity(len + 1);
+                    (&mut stream).take((len + 1) as u64).read_to_end(&mut request).await?;
+                    ensure!(request.len() == len, "expected one complete request and EOF");
+                    if mode == "binary" {
+                        for (i, byte) in request.iter_mut().enumerate() {
+                            ensure!(*byte == (i * 37 + (i >> 8)) as u8, "binary mismatch");
+                            *byte = !*byte;
+                        }
+                    } else {
+                        ensure!(request == b"ping\n", "unexpected request");
+                    }
                     operations += 1;
                     match mode {
+                        "binary" => stream.write_all(&request).await?,
                         "split" => {
                             stream.write_all(b"po").await?;
                             stream.flush().await?;
