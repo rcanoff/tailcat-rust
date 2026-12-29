@@ -43,11 +43,15 @@ TCP port 1–65535. `open` validates synchronously; I/O waits for connection.
 One active stream per identity, one pending read and one write or finish.
 Use nonempty Uint8Array views up to 65536 bytes, unchanged until settlement.
 Writes return accepted bytes, reads return bytes filled or zero at EOF.
-Check application completeness separately. `finishWriting()` ends only output.
+`finishWriting()` ends only output and waits under the stream deadline for
+TCP acknowledgement of accepted bytes and FIN, even after peer EOF. This
+does not prove the peer application consumed the data. Await finish before
+closing; `close()` cancels pending work rather than flushing it.
 `budget` can lower the 65536-byte WebSocket send ceiling. The required integer
 `timeoutMs` (1–2147483647) covers the entire stream, not loading or enrollment.
 AbortSignal cancellation or `close()` rejects pending I/O; await stream close
-for the terminal status (`closed` normally, `close-timeout` after 500 ms).
+for the terminal status (`closed` normally, `cancelled` on abort, or
+`close-timeout` if WebSocket closure takes more than 500 ms).
 Identity close also closes its stream. No reconnect or replay. Use a fresh
 identity for a new enrollment. Errors are short strings: check MIME/path for
 `wasm-load`, pins and invitation for `policy`, TLS/subprotocol for `handshake`,
@@ -55,8 +59,9 @@ operation ordering for `busy`/`finished`, sizes for `capacity`. Treat `deadline`
 `cancelled`, `interrupted` and transport errors as terminal; delivery may be partial.
 
 `consumer.html` is a separate executable consumer in the Go test below.
-It checks missing Wasm, a binary reversal on 9031, EOF and pending read
-settlement on close and abort. The service counts operations to reject replay.
+It checks missing Wasm, a binary reversal on 9031, a final binary write after
+peer EOF, pending read settlement and terminal close/abort status. The native
+service verifies the final bytes and EOF and counts operations to reject replay.
 
 ## Reproduce locally
 
@@ -86,7 +91,7 @@ wc -c wasm/target/bundle/browser_check_bg.wasm
 (cd interop/go && go test -tags browser -count=1 -run '^TestBrowserEvidence$' .)
 ```
 
-The `browser` tag keeps native gates independent of local browser tooling. Require the parent and each of the 15 original and three consumer subtests exactly once; `fresh` runs two exchanges. The initial Go acceptance run failed with `../../wasm/build.sh: No such file or directory`; the consumer import initially failed with `ERR_MODULE_NOT_FOUND`. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
+The `browser` tag keeps native gates independent of local browser tooling. Require the parent and each of the 15 original and four consumer subtests exactly once; `fresh` runs two exchanges. The initial Go acceptance run failed with `../../wasm/build.sh: No such file or directory`; the consumer import initially failed with `ERR_MODULE_NOT_FOUND`. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
 
 The private driver supplies framing. It advances writes only by the accepted count, then awaits `finishWriting()`. Reads resolve to zero at EOF after buffered bytes drain. The `binary` case offers up to 4097 bytes at once to force partial progress through 4096-byte sockets. The native test peer checks all 8193 bytes and EOF before returning their bitwise complement. The browser checks rejection of a subsequent write, every reply byte and EOF. Only observations, not stream bytes, go through `/step`.
 

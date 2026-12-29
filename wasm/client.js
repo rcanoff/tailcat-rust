@@ -68,9 +68,9 @@ function connect(session, relay, timeoutMs, signal, budget, release) {
             if (writer.bytes) {
                 const n = session.write(writer.bytes);
                 if (n) { writer.resolve(n); writer = undefined; }
-            } else {
-                try { session.finish_writing(); writer.resolve(); writer = undefined; }
-                catch (e) { if (e !== 'not-writable') throw e; }
+            } else if (session.finish_writing()) {
+                writer.resolve();
+                writer = undefined;
             }
         }
         if (reader) {

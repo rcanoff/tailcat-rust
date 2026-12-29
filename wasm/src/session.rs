@@ -213,8 +213,8 @@ impl Session {
     pub fn write(&mut self, data: &[u8]) -> Check<usize> {
         self.tcp.as_mut().map_or(Ok(0), |tcp| tcp.write(data))
     }
-    pub fn finish_writing(&mut self) -> Check<()> {
-        self.tcp.as_mut().ok_or("not-writable")?.finish()
+    pub fn finish_writing(&mut self) -> bool {
+        self.tcp.as_mut().is_some_and(Connection::finish)
     }
     pub fn read(&mut self, buf: &mut [u8]) -> Check<Option<usize>> {
         self.tcp.as_mut().map_or(Ok(None), |tcp| tcp.read(buf))

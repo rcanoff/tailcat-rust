@@ -25,10 +25,12 @@ const stream = id.open({offer, expected, native, port:9031, relay, approved:rela
 const request = Uint8Array.of(0, 255, 17, 128, 42);
 const buf = new Uint8Array(2);
 await expect(stream.write(new Uint8Array(65537)), 'capacity');
+const peerFirst = mode === 'consumer-peer-first';
+if (peerFirst && await stream.read(buf) !== 0) throw Error('expected peer EOF');
 for (let n = 0; n < request.length;) n += await stream.write(request.subarray(n));
 await stream.finishWriting();
 let received = 0;
-while (received < request.length) {
+while (!peerFirst && received < request.length) {
     const n = await stream.read(buf);
     if (!n) throw Error('early EOF');
     for (const byte of buf.subarray(0,n)) {
@@ -37,7 +39,7 @@ while (received < request.length) {
 }
 const pending = stream.read(buf);
 let result = 'complete';
-if (mode === 'consumer') {
+if (mode === 'consumer' || peerFirst) {
     if (await pending !== 0) throw Error('expected EOF');
 } else {
     await expect(stream.read(buf), 'busy');
@@ -46,7 +48,10 @@ if (mode === 'consumer') {
     await expect(pending, result);
     await expect(stream.write(request), result);
 }
-await stream.close();
+const status = await stream.close();
+if (status !== (mode === 'consumer-abort' ? 'cancelled' : 'closed')) {
+    result = status === 'close-timeout' ? status : 'unexpected-close';
+}
 id.close();
 await post({mode, result});
 await post({stage:'disposed'});

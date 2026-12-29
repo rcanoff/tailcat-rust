@@ -175,10 +175,11 @@ func TestBrowserTransport(t *testing.T) {
 		{"queue", "capacity", 0},
 		{"fresh", "complete", 1},
 		{"consumer", "complete", 1},
+		{"consumer-peer-first", "complete", 1},
 		{"consumer-close", "closed", 1},
 		{"consumer-abort", "cancelled", 1},
 	}
-	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof interrupt cancel cancel-read stall queue fresh consumer consumer-close consumer-abort")
+	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof interrupt cancel cancel-read stall queue fresh consumer consumer-peer-first consumer-close consumer-abort")
 	completed := make(map[string]int)
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {

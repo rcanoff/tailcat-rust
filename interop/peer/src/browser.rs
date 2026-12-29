@@ -42,6 +42,9 @@ pub async fn run(region: &str) -> Result<()> {
                 incoming = listener.accept() => {
                     let mut stream = incoming?;
                     ensure!(mode != "denied" && operations == 0 && stream.peer_key() == key, "unexpected stream");
+                    if mode == "consumer-peer-first" {
+                        stream.shutdown().await?;
+                    }
                     let len = if mode == "binary" { 8193 } else { 5 };
                     let mut request = Vec::with_capacity(len + 1);
                     (&mut stream).take((len + 1) as u64).read_to_end(&mut request).await?;
@@ -58,6 +61,9 @@ pub async fn run(region: &str) -> Result<()> {
                         ensure!(request == b"ping\n", "unexpected request");
                     }
                     operations += 1;
+                    if mode == "consumer-peer-first" {
+                        continue;
+                    }
                     match mode {
                         "binary" | "consumer" | "consumer-close" | "consumer-abort" => stream.write_all(&request).await?,
                         "split" => {

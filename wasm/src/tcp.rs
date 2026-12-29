@@ -107,13 +107,15 @@ impl Connection {
             _ => Err("finished"),
         }
     }
-    pub fn finish(&mut self) -> Check<()> {
+    pub fn finish(&mut self) -> bool {
         let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
-        if !matches!(socket.state(), State::Established | State::CloseWait) {
-            return Err("not-writable");
+        match socket.state() {
+            State::Established | State::CloseWait => socket.close(),
+            State::FinWait2 | State::TimeWait => return true,
+            State::Closed => return self.graceful_close,
+            _ => {}
         }
-        socket.close();
-        Ok(())
+        false
     }
     pub fn read(&mut self, buf: &mut [u8]) -> Check<Option<usize>> {
         let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
@@ -198,11 +200,12 @@ mod tests {
         transfer(&mut peer, &mut client).unwrap();
         transfer(&mut client, &mut peer).unwrap();
         assert_eq!(peer.write(b"reply"), Ok(5));
-        peer.finish().unwrap();
+        assert!(!peer.finish());
         peer.poll(0).unwrap();
         transfer(&mut peer, &mut client).unwrap();
         transfer(&mut client, &mut peer).unwrap();
-        client.finish().unwrap();
+        assert!(peer.finish());
+        assert!(!client.finish());
         assert_eq!(
             client.sockets.get::<tcp::Socket>(client.handle).state(),
             State::LastAck
@@ -214,8 +217,10 @@ mod tests {
     fn drain_after_final_ack() {
         let (mut client, mut peer) = peer_first();
         client.poll(0).unwrap();
+        assert!(!client.finish());
         transfer(&mut client, &mut peer).unwrap();
         transfer(&mut peer, &mut client).unwrap();
+        assert!(client.finish());
         assert_eq!(
             client.sockets.get::<tcp::Socket>(client.handle).state(),
             State::Closed
