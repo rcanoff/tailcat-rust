@@ -29,9 +29,12 @@ export function connect(session, server, events) {
   const ws = socket('/derp', 'derp');
   ws.binaryType = 'arraybuffer';
   let closed = false, started = false, online = false, timer;
-  let rest = new Uint8Array(), outgoing, waiting = false, sequence = 1;
+  let rest = new Uint8Array(), sendID = 1, receiveID = 1;
+  // Never splice a receipt into a partially written message.
+  const queue = [];
   let incoming = new Uint8Array(HEADER), filled = 0;
   let deadline = performance.now() + 20000;
+  let readDeadline = 0, sendDeadline = 0;
   function close() {
     if (closed) return;
     closed = true;
@@ -54,35 +57,41 @@ export function connect(session, server, events) {
       const view = new DataView(incoming.buffer);
       const size = view.getUint32(0) + 4, kind = incoming[4], id = view.getUint32(5);
       const namesize = view.getUint16(9), length = size - HEADER - namesize;
-      if (id !== sequence || length < 0 || length > (kind === TEXT ? 256 * 1024 : limit) || namesize > 255 ||
-          (server ? ![TEXT, FILE].includes(kind) || (kind === FILE) !== (namesize > 0)
-                  : kind !== RECEIPT || size !== HEADER || !waiting)) throw Error('frame');
+      if (kind === RECEIPT) {
+        if (!sendDeadline || id !== sendID || size !== HEADER || namesize || queue.some(item => item.data)) throw Error('receipt');
+      } else if (id !== receiveID || length < 0 || length > (kind === TEXT ? 256 * 1024 : limit) ||
+                 namesize > 255 || ![TEXT, FILE].includes(kind) || (kind === FILE) !== (namesize > 0)) {
+        throw Error('frame');
+      }
       if (size > incoming.length) {
         const body = new Uint8Array(size);
         body.set(incoming);
         incoming = body;
-        deadline = performance.now() + 90000;
+        readDeadline = performance.now() + 90000;
         continue;
       }
-      if (server) {
-        if (outgoing) throw Error('busy');
+      if (kind !== RECEIPT) {
+        if (queue.some(item => !item.data)) throw Error('busy');
         const name = decoder.decode(incoming.subarray(HEADER, HEADER + namesize));
         const payload = incoming.subarray(HEADER + namesize);
         if (kind === FILE && (!name || /[\x00-\x1f/\\]/.test(name))) throw Error('name');
         events.receive(kind === FILE ? {name, file: new Blob([payload])} : {text: decoder.decode(payload)});
-        outgoing = frame(RECEIPT, id, '', new Uint8Array());
+        queue.push({bytes:frame(RECEIPT, id, '', new Uint8Array()), offset:0, data:false});
+        receiveID++;
       } else {
-        waiting = false;
+        sendDeadline = 0;
+        sendID++;
         events.delivered();
       }
-      sequence++;
       incoming = new Uint8Array(HEADER);
       filled = 0;
-      deadline = 0;
+      readDeadline = 0;
     }
   }
   function pump() {
-    if (deadline && performance.now() > deadline) return fail('Timed out. No automatic retry was made.');
+    const now = performance.now();
+    if ((deadline && now > deadline) || (readDeadline && now > readDeadline) ||
+        (sendDeadline && now > sendDeadline)) return fail('Timed out. No automatic retry was made.');
     session.tick();
     if (server && !started && session.ready()) {
       started = true;
@@ -95,9 +104,12 @@ export function connect(session, server, events) {
     }
     if (online) {
       for (let chunk; (chunk = session.read())?.length;) receive(chunk);
-      if (outgoing && ws.bufferedAmount < 65536) {
-        const n = session.write(outgoing.subarray(0, 8192));
-        outgoing = n < outgoing.length ? outgoing.subarray(n) : null;
+      const item = queue[0];
+      if (item && ws.bufferedAmount < 65536) {
+        const n = session.write(item.bytes.subarray(item.offset, item.offset + 8192));
+        item.offset += n;
+        if (item.data && n) events.progress(Math.min(99, Math.floor(100 * item.offset / item.bytes.length)));
+        if (item.offset === item.bytes.length) queue.shift();
       }
     }
     for (let packet; (packet = session.drain());) {
@@ -136,9 +148,8 @@ export function connect(session, server, events) {
   });
   ws.onclose = () => fail('The relay disconnected. Pair again to reconnect.');
   return {close, send(data, name = '') {
-    if (!online || closed || waiting || outgoing) throw Error('Not ready to send.');
-    outgoing = frame(name ? FILE : TEXT, sequence, name, data);
-    waiting = true;
-    deadline = performance.now() + 90000;
+    if (!online || closed || sendDeadline) throw Error('Not ready to send.');
+    queue.push({bytes:frame(name ? FILE : TEXT, sendID, name, data), offset:0, data:true});
+    sendDeadline = performance.now() + 90000;
   }};
 }

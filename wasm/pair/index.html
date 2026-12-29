@@ -1,46 +1,45 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="referrer" content="no-referrer"><title>Tailcat · Browser transfer</title>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer"><title>Tailcat · Private chat</title>
   <link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
 </head>
 <body>
-  <header><div class="wrap bar">
-    <div class="brand"><svg viewBox="0 0 42 42" width="38" height="38" aria-hidden="true"><rect width="42" height="42" rx="13" fill="#193c32"/><path fill="#d5fa96" d="M9 10l8 5a18 18 0 018 0l8-5v14c0 11-24 11-24 0Z"/><path d="M16 21v3m10-3v3" stroke="#193c32" stroke-width="2.6" stroke-linecap="round"/></svg>Tailcat</div>
-    <span class="tag">WebAssembly demo</span>
-  </div></header>
-  <main class="wrap">
-    <div class="top"><h1>Browser transfer</h1><div class="switch" role="group" aria-label="Browser role"><button id="server" aria-pressed="true">Server</button><button id="client" aria-pressed="false">Client</button></div></div>
-    <div class="grid">
-      <section class="card pairing">
-        <p id="status" role="status">Starting…</p>
-        <h2 id="title">Pair a device</h2><p id="hint"></p>
-        <div id="invite" hidden><canvas id="qr" aria-label="One-time pairing QR code"></canvas>
-          <div class="row"><button id="copy" class="subtle">Copy link</button><button id="refresh" class="subtle">New QR</button></div><small id="expiry"></small>
+  <main>
+    <header class="bar">
+      <div class="brand"><svg viewBox="0 0 42 42" width="36" height="36" aria-hidden="true"><rect width="42" height="42" rx="13" fill="#193c32"/><path fill="#d5fa96" d="M9 10l8 5a18 18 0 018 0l8-5v14c0 11-24 11-24 0Z"/><path d="M16 21v3m10-3v3" stroke="#193c32" stroke-width="2.6" stroke-linecap="round"/></svg>Tailcat</div>
+      <p id="status" role="status">Starting…</p>
+      <button id="reset" class="secondary" hidden>Disconnect</button>
+    </header>
+    <section id="pairing">
+      <h1>Private chat</h1>
+      <div class="switch" role="group" aria-label="Browser role"><button id="server" aria-pressed="true">Server</button><button id="client" aria-pressed="false">Client</button></div>
+      <h2 id="title">Pair a device</h2><p id="hint"></p>
+      <div id="invite" hidden><canvas id="qr" aria-label="One-time pairing QR code"></canvas>
+        <div><button id="copy" class="subtle">Copy link</button><button id="refresh" class="subtle">New QR</button></div><small id="expiry"></small>
+      </div>
+      <form id="join" hidden><label for="link">Pairing link</label><input id="link" type="url" autocomplete="off" required placeholder="Paste the server link"><button>Request pairing</button></form>
+      <div id="check" hidden><output id="code"></output><div id="decision"><button id="reject" class="secondary">Decline</button> <button id="approve">Allow</button></div></div>
+    </section>
+    <section id="chat" hidden>
+      <div class="bar chat-head"><h1 id="peer"></h1><small id="self"></small><button class="subtle" id="clear" hidden>Clear</button></div>
+      <div id="items" role="log" aria-label="Messages" aria-live="polite"></div>
+      <form id="send">
+        <div class="bar" id="attachment" hidden>
+          <img id="preview" alt="Selected photo" width="60" height="60">
+          <strong id="filename"></strong><button type="button" class="subtle" id="remove">Remove</button>
         </div>
-        <form id="join" hidden><label for="link">Pairing link</label><input id="link" type="url" autocomplete="off" required placeholder="Paste the server link"><button>Request pairing</button></form>
-        <div id="check" hidden><output id="code"></output><div class="row" id="decision"><button id="reject" class="secondary">Decline</button><button id="approve">Allow</button></div></div>
-        <button id="reset" class="secondary" hidden>Disconnect</button>
-      </section>
-      <section class="card feed">
-        <div class="bar"><h2 id="feedTitle">Inbox</h2><button class="subtle" id="clear" hidden>Clear</button></div>
-        <form id="send" hidden>
-          <label for="text">Message</label><textarea id="text" rows="4" placeholder="Type a message…" maxlength="65536"></textarea>
-          <div class="bar" id="attachment" hidden>
-            <img id="preview" alt="Selected photo" width="72" height="72" hidden>
-            <strong id="filename"></strong>
-            <button type="button" class="subtle" id="remove">Remove</button>
-          </div>
-          <div class="bar actions"><label class="pick" for="file">Choose file<input id="file" type="file"></label><button id="submit" disabled>Send</button></div>
-          <p id="selection" role="status"></p><p id="result" role="status"></p>
-        </form>
-        <div id="empty"><svg width="94" height="80" viewBox="0 0 94 80" aria-hidden="true"><circle cx="47" cy="40" r="39" fill="#e9f4e3"/><g stroke="#204b3d" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"><path d="M23 45l8-15h32l8 15v15H23z" fill="#fff"/><path d="M23 45h15c1 10 17 10 18 0h15v15H23Z" fill="#c7ef93"/><path d="M47 13v23m-8-8 8 8 8-8" fill="none"/></g></svg>
-          <h3>Nothing received yet</h3><p>Messages and files will appear here.</p>
+        <div id="transfer" hidden><progress id="progress" aria-label="Transfer progress" max="100" value="0"></progress><span id="percent"></span></div>
+        <p id="result" role="status"></p>
+        <div class="bar composer">
+          <label class="pick" title="Upload photo" for="file"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="M4 18l5-5 3 3 4-5 5 6"/></svg><input id="file" aria-label="Upload photo" type="file" accept="image/*"></label>
+          <label class="pick" title="Take photo" for="camera"><svg viewBox="0 0 24 24"><path d="M3 7h4l2-3h6l2 3h4a1 1 0 011 1v11a1 1 0 01-1 1H3a1 1 0 01-1-1V8a1 1 0 011-1Z"/><circle cx="12" cy="13" r="4"/></svg><input id="camera" aria-label="Take photo" type="file" accept="image/*" capture="environment"></label>
+          <textarea id="text" rows="1" placeholder="Message" maxlength="65536" aria-label="Message"></textarea>
+          <button id="submit" disabled>Send</button>
         </div>
-        <div id="items" aria-live="polite"></div>
-      </section>
-    </div>
-    <footer><span>End-to-end encrypted with Tailcat</span><span>Keep both pages open during transfer.</span></footer>
+      </form>
+    </section>
+    <footer>End-to-end encrypted · This session only</footer>
   </main>
 </body></html>

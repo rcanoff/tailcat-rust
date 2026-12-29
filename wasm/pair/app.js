@@ -7,7 +7,7 @@ const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).joi
 const unhex = s => Uint8Array.from(s.match(/../g), v => parseInt(v, 16));
 const startHash = location.hash;
 history.replaceState(null, '', '/');
-let server, current, invite, online, busy;
+let server, current, invite, online, busy, pending, selected, preparing, hideProgress;
 const urls = new Map();
 let retained = 0;
 function removeItem(item) {
@@ -21,33 +21,60 @@ function removeItem(item) {
 }
 function clear() {
   while ($('items').lastChild) removeItem($('items').lastChild);
-  $('empty').hidden = !server;
+  $('items').scrollTop = 0;
   $('clear').hidden = true;
 }
-function receive({name, file, text}) {
+function bubble({name, file, text}, mine) {
   const item = document.createElement('article');
+  if (mine) item.className = 'mine';
+  const author = document.createElement('strong');
+  author.textContent = mine === server ? 'Server' : 'Client';
+  item.append(author);
   if (file) {
     const link = document.createElement('a');
     link.download = name;
     link.href = URL.createObjectURL(file);
     urls.set(item, {url: link.href, size: file.size});
     retained += file.size;
-    link.textContent = `Save ${name} · ${file.size.toLocaleString()} bytes`;
+    const image = new Image();
+    image.alt = name;
+    image.onload = () => { if (item === $('items').lastChild) scrollChat(); };
+    image.onerror = () => image.remove();
+    image.src = link.href;
+    link.append(image, `Save photo · ${sizeLabel(file.size)}`);
     item.append(link);
-  } else item.textContent = text;
-  const time = document.createElement('small');
-  time.textContent = 'Received · ' + new Date().toLocaleTimeString();
-  item.append(time);
-  $('items').prepend(item);
-  while ($('items').childElementCount > 10 || retained > 2 * limit) removeItem($('items').lastChild);
-  $('empty').hidden = true;
+  } else {
+    const message = document.createElement('div');
+    message.textContent = text;
+    item.append(message);
+  }
+  const meta = document.createElement('small');
+  const delivery = document.createElement('span');
+  meta.append(new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}));
+  if (mine) {
+    delivery.textContent = 'Sending…';
+    meta.append(' · ', delivery);
+  }
+  item.append(meta);
+  const items = $('items');
+  items.append(item);
+  while (items.childElementCount > 80 || retained > 2 * limit) removeItem(items.firstChild);
+  scrollChat();
   $('clear').hidden = false;
+  return delivery;
+}
+function scrollChat() {
+  $('items').scrollTop = $('items').scrollHeight;
+}
+function sizeLabel(size) {
+  return size >= 1048576 ? `${(size / 1048576).toFixed(1)} MiB` : `${Math.ceil(size / 1024)} KiB`;
 }
 function controls() {
-  $('text').disabled = !online || busy || !!$('file').files.length;
-  $('file').disabled = !online || busy;
-  $('remove').disabled = busy;
-  $('submit').disabled = !online || busy || (!$('file').files.length && !$('text').value.trim());
+  const locked = !online || busy || !!preparing;
+  $('text').disabled = !!selected || locked;
+  $('file').disabled = $('camera').disabled = locked;
+  $('clear').disabled = $('remove').disabled = busy;
+  $('submit').disabled = locked || (!selected && !$('text').value.trim());
 }
 function show(status, title, hint, panel, kind = '') {
   $('status').textContent = status;
@@ -57,10 +84,16 @@ function show(status, title, hint, panel, kind = '') {
   for (const id of ['invite','join','check','reset']) $(id).hidden = panel !== id;
   $('decision').hidden = !server;
   document.body.dataset.connected = String(online);
+  $('pairing').hidden = online;
+  $('chat').hidden = !online;
   controls();
 }
 function stop() {
   resetFile();
+  clearTimeout(hideProgress);
+  $('transfer').hidden = true;
+  pending = null;
+  clear();
   const previous = current;
   current = null;
   clearInterval(previous?.countdown);
@@ -72,7 +105,7 @@ function stop() {
   invite = '';
 }
 function error(message) {
-  if (busy) $('result').textContent = 'Receipt not confirmed.';
+  if (pending) message += ' Delivery was not confirmed.';
   stop();
   $('reset').textContent = server ? 'Create new QR' : 'Try another link';
   show('Disconnected', 'Pair again', message, 'reset', 'error');
@@ -82,13 +115,12 @@ function role(isServer, hash) {
   server = isServer;
   $('server').setAttribute('aria-pressed', server);
   $('client').setAttribute('aria-pressed', !server);
-  $('feedTitle').textContent = server ? 'Inbox' : 'Send data';
-  $('send').hidden = server;
+  $('peer').textContent = server ? 'Client' : 'Server';
+  $('self').textContent = server ? 'You’re Server' : 'You’re Client';
   $('send').reset();
   $('join').reset();
   $('result').textContent = '';
   $('copy').textContent = 'Copy link';
-  clear();
   if (!server && !hash) {
     show('Not paired','Join a server','Scan its QR with your camera, or paste its one-time link here.', 'join');
     return;
@@ -123,14 +155,17 @@ function role(isServer, hash) {
         clearTimeout(state.timeout);
         online = true;
         $('reset').textContent = 'Disconnect';
-        show('Connected',server ? 'Ready to receive' : 'Ready to send',server ? 'Only this paired browser can send. Save files before they leave the inbox (10 items or 32 MiB).' : 'Wait for a receipt before leaving this page.', 'reset','on');
+        show('Connected', '', '', 'reset', 'on');
       },
-      error, receive,
+      error,
+      receive(message) { bubble(message, false); },
+      progress,
       delivered() {
         busy = false;
-        $('send').reset();
-        resetFile();
-        $('result').textContent = 'Received by the other browser.';
+        pending.textContent = 'Delivered';
+        pending = null;
+        progress(100);
+        hideProgress = setTimeout(() => { $('transfer').hidden = true; }, 1200);
         controls();
       }
     });
@@ -197,54 +232,111 @@ $('join').onsubmit = event => {
   role(false, url.hash);
 };
 function resetFile() {
+  preparing = selected = null;
   const preview = $('preview');
   if (preview.src) URL.revokeObjectURL(preview.src);
   preview.removeAttribute('src');
-  preview.hidden = $('attachment').hidden = true;
-  $('file').value = '';
+  $('attachment').hidden = true;
+  $('file').value = $('camera').value = '';
   $('filename').textContent = '';
-  $('selection').dataset.error = 'false';
-  $('selection').textContent = `Text or one file up to ${limit / 1048576} MiB`;
+  $('result').textContent = '';
+  $('result').dataset.error = 'false';
+}
+function progress(value) {
+  if (value === $('progress').value && !$('transfer').hidden) return;
+  $('transfer').hidden = false;
+  $('progress').value = value;
+  $('percent').textContent = value === 99 ? '99% · Awaiting receipt' : `${value}%`;
+}
+function warn(message) {
+  $('result').textContent = message;
+  $('result').dataset.error = 'true';
+}
+async function compress(file) {
+  const image = new Image();
+  image.src = URL.createObjectURL(file);
+  try {
+    await image.decode();
+    const scale = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext('2d');
+    context.fillStyle = 'white';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const jpeg = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.8));
+    canvas.width = canvas.height = 0;
+    if (!jpeg) throw Error('encode');
+    if (jpeg.size >= file.size) return file;
+    return new File([jpeg], 'photo.jpg', {type:'image/jpeg'});
+  } finally {
+    URL.revokeObjectURL(image.src);
+  }
 }
 $('remove').onclick = () => { resetFile(); controls(); };
-$('preview').onerror = () => { $('preview').hidden = true; };
-$('file').onchange = () => {
-  const file = $('file').files[0];
-  $('result').textContent = '';
-  if (!file || file.size > limit) {
-    resetFile();
-    if (file) {
-      $('selection').dataset.error = 'true';
-      $('selection').textContent = `File too large (${(file.size / 1048576).toFixed(1)} MiB). Choose a file up to ${limit / 1048576} MiB.`;
-    }
-  } else {
-    const preview = $('preview');
-    if (preview.src) URL.revokeObjectURL(preview.src);
-    preview.hidden = !/^image[/](jpeg|png|webp|heic|heif|avif)$/i.test(file.type);
-    if (!preview.hidden) preview.src = URL.createObjectURL(file);
-    else preview.removeAttribute('src');
-    $('filename').textContent = `${file.name} · ${file.size.toLocaleString()} bytes`;
-    $('attachment').hidden = false;
-    $('selection').dataset.error = 'false';
-    $('selection').textContent = online ? 'Ready. Tap Send to transfer the original file.' : 'Disconnected. Pair again before sending.';
+$('camera').onchange = $('file').onchange = async event => {
+  const file = event.target.files[0];
+  if (!file || !online || busy) return;
+  resetFile();
+  if (!/^image[/](jpeg|png|webp|heic|heif|avif)$/i.test(file.type) || file.size > 48 * 1048576) {
+    warn('Choose a supported photo up to 48 MiB.');
+    controls();
+    return;
   }
+  preparing = file;
+  $('result').textContent = 'Preparing photo on this device…';
+  controls();
+  try {
+    const photo = await compress(file);
+    if (preparing !== file) return;
+    if (photo.size > limit) throw Error('size');
+    selected = photo;
+    $('preview').src = URL.createObjectURL(photo);
+    $('filename').textContent = photo.size < file.size
+      ? `Photo ready\n${sizeLabel(file.size)} → ${sizeLabel(photo.size)}`
+      : `Photo ready · ${sizeLabel(photo.size)}`;
+    $('attachment').hidden = false;
+    $('result').textContent = '';
+  } catch {
+    if (preparing === file) warn('Could not prepare this photo. Try a smaller JPEG or PNG.');
+  } finally {
+    if (preparing === file) {
+      preparing = null;
+      controls();
+    }
+  }
+};
+$('text').oninput = () => {
+  $('result').textContent = '';
   controls();
 };
-$('text').oninput = () => { $('result').textContent = ''; controls(); };
+$('text').onkeydown = event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (!$('submit').disabled) $('send').requestSubmit();
+  }
+};
 $('send').onsubmit = async event => {
   event.preventDefault();
-  if (!online || busy) return;
-  const state = current, file = $('file').files[0];
+  if ($('submit').disabled) return;
+  const state = current, file = selected, text = $('text').value;
   busy = true;
+  clearTimeout(hideProgress);
+  $('transfer').hidden = true;
   controls();
-  $('result').textContent = 'Waiting for receipt…';
   try {
-    const bytes = file ? new Uint8Array(await file.arrayBuffer()) : new TextEncoder().encode($('text').value);
-    if (current === state) state.stream.send(bytes, file?.name);
+    const bytes = file ? new Uint8Array(await file.arrayBuffer()) : new TextEncoder().encode(text);
+    if (state !== current) return;
+    state.stream.send(bytes, file?.name);
+    pending = bubble(file ? {file, name:file.name} : {text}, true);
+    if (!file) $('text').value = '';
+    resetFile();
+    progress(0);
   } catch {
     if (current !== state) return;
     busy = false;
-    $('result').textContent = 'Could not send. Check the size and file name.';
+    warn('Could not send this message. Try again.');
     controls();
   }
 };
