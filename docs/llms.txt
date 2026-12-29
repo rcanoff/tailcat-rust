@@ -1,0 +1,69 @@
+# Tailcat Client and Server Libraries
+
+> Tailcat lets two apps open an authenticated, encrypted TCP stream across networks.
+> Embed it in Rust, Swift, Node.js or Bun without a VPN, a Tailscale account or router port forwarding.
+
+For example, an iPhone on cellular can stream answers from Ollama on a Mac at home.
+A Node.js service on the Mac accepts prompts from the paired phone. Ollama stays on
+localhost, and the phone gets access to that one operation, not the Mac's network.
+
+This site documents `rcanoff/tailcat-rust`, an independent implementation of the
+classic TCP transport in Go Tailcat v0.8.0. The libraries run inside your apps.
+You don't need the Go CLI, a separate daemon or a Go runtime.
+
+## Choose a library for each end
+
+- [Rust](rust.md): Use `tailcat-rust` (import `tailcat_rust`) to listen or dial on your existing Tokio runtime.
+- [Swift](ios.md): Add `Tailcat` with SwiftPM on iOS or macOS. Client only: forward a remote service to a local TCP port.
+- [Node.js](node.md): Use `tailcat-napi` for clients and servers with duplex streams and TypeScript types. It runs in a native process, not a browser.
+- [Bun](bun.md): Use the same `tailcat-napi` package to listen or dial. Check the native binary before pairing.
+- [Installation](installation.md): Check platform and toolchain requirements. Rust, Swift and npm releases are versioned independently.
+
+## Run a complete example
+
+- [Rust client and server](first-connection.md): Pair two processes in separate terminals. Verify `ping`, `pong` and EOF, even if the connection stays relayed.
+- [Node.js client and Rust server](node-rust-p2p.md): Run the two apps behind NAT, then move them to different networks and check the route.
+- [SwiftUI client and Node.js service](iphone-ollama.md): Download the iPhone and Mac example, pair the devices and stream a local model's reply over mutual TLS.
+
+## Connect your own apps
+
+1. Verify the client's public key and allow it on the server. Keep each endpoint's private key on that device.
+2. Listen on a virtual port inside the server app. Send the invitation privately over an authenticated channel. It contains a preshared key; never put it in logs or prompts.
+3. Dial the same virtual port from the client. Tailcat authenticates the peer; your service must still authorize each request.
+4. Agree on message boundaries, size limits, deadlines and replies. A successful write doesn't prove the operation completed. Tailcat doesn't replay interrupted requests.
+
+- [Run a service](guide.md): Admit a device, start a listener and issue an invitation. After a Node.js or Bun server restarts, replace the invitation.
+- [Build a client](client.md): Persist an identity, check the invitation against trusted relay settings and open a stream.
+- [Connect an iPhone to a desktop](iphone.md): Use a map-based invitation and mutual TLS through the loopback forward. Other local processes can reach that port.
+- [Mix languages](interop.md): Match message framing, virtual ports and relay settings across runtimes.
+- [Security and authentication](security.md): Protect pairing material, authorize operations and revoke a device locally.
+
+## Understand the network path
+
+Both apps need outbound access to a DERP relay. They start through the relay and
+can switch to a direct UDP path after authentication. Your app still sees a TCP
+stream. A relayed connection is a valid result, not a failed connection.
+
+- [How it works](how-it-works.md): Follow one request from enrollment to an application acknowledgment.
+- [Behind NAT](nat.md): Check firewall rules and distinguish a virtual port from a host port.
+- [Direct paths and relays](relays.md): Interpret path changes, relay metadata and recovery after sleep or a network switch.
+
+## Look up an API or diagnose a failure
+
+- [API references](api.md): Find the Rust, Swift and TypeScript references. Check the installed package version before using an API from the latest source.
+- [JavaScript streams and errors](javascript.md): Look up backpressure, shutdown and error codes for Node.js and Bun.
+- [Compatibility](compatibility.md): Check supported pairings. Swift rejects embedded relay addresses; omit `region` on a Node.js or Bun server for Swift clients.
+- [Troubleshooting](troubleshooting.md): Distinguish a missing native binary, rejected invitation, failed dial and truncated reply.
+- [FAQ](faq.md): Find out how to bridge a localhost service, when you can use a private relay and why browser JavaScript isn't supported.
+
+## Documentation for coding agents
+
+- [Integration checklist](integrate.md): Start here before generating code. Identify both runtimes and test denied access, revocation and interrupted delivery.
+- [All guides in one file](llms-full.txt): Read the complete Markdown collection when you need several guides together.
+- [Context7](context7.md): Query `/rcanoff/tailcat-rust` with the client runtime, server runtime and operation.
+- [Machine-readable documentation](machine-readable.md): Fetch individual Markdown pages or find the sitemap.
+
+## Project overview
+
+- [Tailcat documentation](index.md): Browse the libraries, task guides and examples on this site.
+- [What is Tailcat?](what-is-tailcat.md): Decide whether you need an app-to-app stream or access to a whole network.

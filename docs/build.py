@@ -170,12 +170,10 @@ def build(source, api_dir):
         heading, _, body = part.partition('\n')
         readme[heading] = body.strip()
     articles, sources, nav = {}, {}, []
-    links = []
     for group, pages in sections.items():
         items = [{label: slug + '.md'} for slug, label, _ in pages]
         if group:
             nav.append({group: items})
-            links.extend(['', '## ' + group, ''])
         else:
             nav.extend(items)
         for slug, label, description in pages:
@@ -184,8 +182,6 @@ def build(source, api_dir):
             meta = {'description': description, 'heading': heading}
             if slug == 'index':
                 meta['hide'] = ['navigation', 'toc']
-                links.extend(['# ' + heading, '', '> ' + description, ''])
-            links.append(f'- [{label}]({base}{slug}.md): {description}')
             articles[slug] = re.sub(r'\]\(([\w-]+)\.md(?=[#)])', rf']({base}\1/', text)
             # Keep the private preview on its own host, including raw files and API links.
             if api_dir:
@@ -195,7 +191,13 @@ def build(source, api_dir):
     with ZipFile(source / 'iphone-ollama.zip', 'w', compression=ZIP_DEFLATED) as archive:
         for path in chat_files:
             archive.write(path, 'iphone-ollama/' + path.name)
-    (source / 'llms.txt').write_text('\n'.join(links) + '\n')
+    # Keep the task-oriented index in sync with the guides published above.
+    index = Path('docs/llms.txt').read_text()
+    targets = set(re.findall(r'\]\(([^)]+)\)', index))
+    expected = {f'{slug}.md' for slug in articles} | {'llms-full.txt'}
+    if targets != expected:
+        raise ValueError(f'Update links in docs/llms.txt: {sorted(targets ^ expected)}')
+    (source / 'llms.txt').write_text(index.replace('](', f']({base}'))
     (source / 'llms-full.txt').write_text('\n\n'.join(articles.values()) + '\n')
     (source / 'robots.txt').write_text(f'User-agent: *\nAllow: /tailcat-rust/\nSitemap: {base}sitemap.xml\n')
     # Keep unrendered Jinja templates out of documentation indexes that ingest HTML.
