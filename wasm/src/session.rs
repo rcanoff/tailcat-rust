@@ -13,12 +13,12 @@ use crypto_box::{
 use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use sha2::Sha256;
-use std::collections::VecDeque;
+use std::{cell::Cell, collections::VecDeque};
 use wasm_bindgen::prelude::*;
 use web_time::Instant;
 
 #[wasm_bindgen]
-pub struct Identity(StaticSecret);
+pub struct Identity(StaticSecret, Cell<u32>);
 #[wasm_bindgen]
 impl Identity {
     pub fn generate() -> Self {
@@ -26,7 +26,7 @@ impl Identity {
         bytes[0] &= 248;
         bytes[31] &= 127;
         bytes[31] |= 64;
-        Self(bytes.into())
+        Self(bytes.into(), Cell::new(rand::random()))
     }
     pub fn public(&self) -> Vec<u8> {
         PublicKey::from(&self.0).as_bytes().to_vec()
@@ -44,6 +44,11 @@ impl Identity {
         let mut mac = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| "identity")?;
         mac.update(b"github.com/tailscale/tailcat disco key v1");
         let disco = StaticSecret::from(<[u8; 32]>::from(mac.finalize().into_bytes()));
+        // BoringTun uses the low 24 bits. Stepping them keeps every session's receive
+        // indexes distinct, so a late packet can never match a later session.
+        // shortcut: repeats after 2^24 opens, refuse to open if an identity can get there.
+        let index = self.1.get();
+        self.1.set(index.wrapping_add(1));
         Ok(Session {
             key: SecretKey::from(key),
             node: PublicKey::from(&self.0).to_bytes(),
@@ -55,7 +60,7 @@ impl Identity {
                 peer.into(),
                 Some(psk),
                 Some(25),
-                rand::random::<u32>() >> 8,
+                index & 0xff_ffff,
                 None,
             ),
             phase: Phase::Greeting,
@@ -231,8 +236,6 @@ impl Session {
 mod tests {
     use super::*;
 
-    const PORT: u16 = 4433;
-
     struct Peer {
         key: StaticSecret,
         psk: [u8; 32],
@@ -249,15 +252,15 @@ mod tests {
         fn public(&self) -> [u8; 32] {
             PublicKey::from(&self.key).to_bytes()
         }
-        fn listen(&self, browser: &Identity) -> Connection {
+        fn listen(&self, browser: &Identity, port: u16) -> Connection {
             let node = PublicKey::from(&browser.0).to_bytes();
-            Connection::listen(&self.public(), &node, PORT)
+            Connection::listen(&self.public(), &node, port)
         }
         /// Authenticates to a relay and registers with this peer.
-        fn open(&self, browser: &Identity) -> Session {
+        fn open(&self, browser: &Identity, port: u16) -> Session {
             let mut offer = self.public().to_vec();
             offer.extend_from_slice(&self.psk);
-            let mut session = browser.start(&offer, PORT).unwrap();
+            let mut session = browser.start(&offer, port).unwrap();
             let relay = SecretKey::from(crate::secret().to_bytes());
             let mut greeting = b"DERP\xf0\x9f\x94\x91".to_vec();
             greeting.extend_from_slice(relay.public_key().as_bytes());
@@ -342,8 +345,8 @@ mod tests {
         let browser = Identity::generate();
         let mut peer = Peer::new(&browser);
 
-        let mut old_tcp = peer.listen(&browser);
-        let mut old = peer.open(&browser);
+        let mut old_tcp = peer.listen(&browser, 4433);
+        let mut old = peer.open(&browser, 4433);
         let mut stale = peer.settle(&mut old, &mut old_tcp);
         assert_eq!(old.write(b"old request"), Ok(11));
         old.finish_writing();
@@ -363,8 +366,9 @@ mod tests {
         stale.extend(delayed);
         drop(old);
 
-        let mut new_tcp = peer.listen(&browser);
-        let mut new = peer.open(&browser);
+        // Distinct service ports keep the flows apart whatever local ports are drawn.
+        let mut new_tcp = peer.listen(&browser, 4434);
+        let mut new = peer.open(&browser, 4434);
         let discard = |new: &mut Session| {
             for packet in &stale {
                 assert_eq!(new.frame(5, packet), Ok(()));
@@ -403,11 +407,28 @@ mod tests {
     }
 
     #[test]
+    fn reopen_never_repeats_the_previous_receive_index() {
+        let browser = Identity::generate();
+        let peer = Peer::new(&browser);
+        let prefix = || {
+            let mut session = peer.open(&browser, 4433);
+            session.tick().unwrap();
+            // The handshake initiation carries the receive index after its type.
+            let frame = session.drain().unwrap();
+            u32::from_le_bytes(frame[41..45].try_into().unwrap()) >> 8
+        };
+        let first = prefix();
+        for n in 1..4 {
+            assert_eq!(prefix(), (first + n) & 0xff_ffff);
+        }
+    }
+
+    #[test]
     fn invalid_packets_remain_terminal() {
         let browser = Identity::generate();
         let mut peer = Peer::new(&browser);
-        let mut tcp = peer.listen(&browser);
-        let mut session = peer.open(&browser);
+        let mut tcp = peer.listen(&browser, 4433);
+        let mut session = peer.open(&browser, 4433);
         peer.settle(&mut session, &mut tcp);
         assert_eq!(session.frame(5, &peer.relayed(b"malformed")), Err("tunnel"));
         assert_eq!(tcp.write(b"reply"), Ok(5));
