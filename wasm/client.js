@@ -64,7 +64,9 @@ function connect(session, relay, timeoutMs, signal, budget, release) {
         try { action(); } catch (e) { finish(typeof e === 'string' ? e : 'transport'); }
     }
     function progress() {
-        if (writer) {
+        // Leave headroom for the encrypted TCP window and acknowledgements.
+        // Continue draining reads; the next tick retries a pending write.
+        if (writer && ws.bufferedAmount <= budget / 4) {
             if (writer.bytes) {
                 const n = session.write(writer.bytes);
                 if (n) { writer.resolve(n); writer = undefined; }

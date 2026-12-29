@@ -67,7 +67,7 @@ for (const test of tests) {
         session = identity.open({...pairing, relay, approved:test === 'untrusted' ? wrong : trusted,
             signal:controller.signal, timeoutMs:3500, budget:test === 'queue' ? 32 : 65536});
         const binary = test === 'binary';
-        const request = binary ? Uint8Array.from({length:8193}, (_, i) => (i * 37 + (i >> 8)) & 255)
+        const request = binary ? Uint8Array.from({length:65537}, (_, i) => (i * 37 + (i >> 8)) & 255)
             : new TextEncoder().encode('ping\n');
         const reply = binary ? request.map(byte => byte ^ 255) : new TextEncoder().encode('pong\n');
         const buffer = new Uint8Array(4096);
@@ -75,7 +75,7 @@ for (const test of tests) {
         let result;
         try {
             while (sent < request.length) {
-                const chunk = request.subarray(sent, sent + 4097);
+                const chunk = request.subarray(sent, sent + 32769);
                 const n = await session.write(chunk);
                 partial ||= n < chunk.length;
                 sent += n;

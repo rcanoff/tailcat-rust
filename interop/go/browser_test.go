@@ -432,7 +432,7 @@ func TestBrowserTransport(t *testing.T) {
 			if result.Result != tc.want || result.Mode != tc.mode {
 				t.Fatalf("unexpected browser outcome for %s", tc.mode)
 			}
-			if tc.mode == "binary" && (!result.Partial || !result.Rejected || result.Reads < 2 || result.Received != 8193) {
+			if tc.mode == "binary" && (!result.Partial || !result.Rejected || result.Reads < 2 || result.Received != 65537) {
 				t.Fatal("missing binary progress, write rejection or full reply")
 			}
 			if tc.mode == "split" && result.Reads < 2 {

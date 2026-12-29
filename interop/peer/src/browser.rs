@@ -45,7 +45,7 @@ pub async fn run(region: &str) -> Result<()> {
                     if mode == "consumer-peer-first" {
                         stream.shutdown().await?;
                     }
-                    let len = if mode == "binary" { 8193 } else { 5 };
+                    let len = if mode == "binary" { 65537 } else { 5 };
                     let mut request = Vec::with_capacity(len + 1);
                     (&mut stream).take((len + 1) as u64).read_to_end(&mut request).await?;
                     ensure!(request.len() == len, "expected one complete request and EOF");

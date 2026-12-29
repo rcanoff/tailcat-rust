@@ -40,7 +40,7 @@ impl Connection {
             .routes_mut()
             .add_default_ipv6_route(local)
             .map_err(|_| "route")?;
-        let buffer = || tcp::SocketBuffer::new(vec![0; 4096]);
+        let buffer = || tcp::SocketBuffer::new(vec![0; 32 * 1024]);
         let mut socket = tcp::Socket::new(buffer(), buffer());
         socket.set_ack_delay(None);
         socket.set_nagle_enabled(false);
