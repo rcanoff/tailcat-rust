@@ -4,6 +4,8 @@ export RUSTDOCFLAGS := "-D warnings"
 [unix]
 check: native policy (package "--allow-dirty") reference
     @if [ "{{os()}}" = macos ]; then just apple-check; fi
+    TZ=UTC cargo nextest run --locked --workspace
+    TZ=UTC cargo test --locked --doc --workspace
 
 # The private process probes use getrusage and run on macOS and Linux.
 [windows]

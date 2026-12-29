@@ -1,0 +1,447 @@
+//go:build browser && (darwin || linux)
+
+package interop
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/tailscale/tailcat"
+	"tailscale.com/derp"
+)
+
+// Only the disposable browser sees this freshly generated loopback SPKI.
+func browserTLS(t *testing.T, h http.Handler, contacts *atomic.Int32) *httptest.Server {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, c, c, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewUnstartedServer(h)
+	s.Config.ErrorLog = log.New(io.Discard, "", 0)
+	s.Config.ReadHeaderTimeout = 3 * time.Second
+	s.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	if contacts != nil {
+		s.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				contacts.Add(1)
+			}
+		}
+	}
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	return s
+}
+
+func TestBrowserEvidence(t *testing.T) {
+	if deniedEvidence("register", 0) {
+		t.Fatal("queued but dropped ping passed denial")
+	}
+	if cleanupEvidence("complete", 0) || cleanupEvidence("disposed", 1) {
+		t.Fatal("missing disposal or live relay passed cleanup")
+	}
+}
+
+func deniedEvidence(stage string, delivered int32) bool {
+	return stage == "register" && delivered == 1
+}
+
+func cleanupEvidence(stage string, active int32) bool {
+	return stage == "disposed" && active == 0
+}
+
+// Inspect only native-bound DERP registration metadata, after forwarding
+// the HTTP upgrade. Count a matching ping only after the native write.
+func observeRegistration(dst io.Writer, src io.Reader, key *atomic.Pointer[[32]byte], delivered *atomic.Int32) {
+	r := bufio.NewReader(src)
+	for {
+		line, err := r.ReadSlice('\n')
+		if err != nil {
+			return
+		}
+		if _, err := dst.Write(line); err != nil {
+			return
+		}
+		if bytes.Equal(line, []byte("\r\n")) {
+			break
+		}
+	}
+	w := bufio.NewWriter(dst)
+	buf := make([]byte, 128<<10)
+	for {
+		kind, n, err := derp.ReadFrameHeader(r)
+		if err != nil || n > uint32(len(buf)) {
+			return
+		}
+		body := buf[:n]
+		if _, err := io.ReadFull(r, body); err != nil || derp.WriteFrame(w, kind, body) != nil {
+			return
+		}
+		if k := key.Load(); k != nil && kind == derp.FrameRecvPacket && n == 101 &&
+			bytes.Equal(body[:32], k[:]) && bytes.Equal(body[32:37], []byte("meow\x01")) && bytes.Equal(body[37:69], k[:]) {
+			delivered.Add(1)
+		}
+	}
+}
+
+func TestBrowserTransport(t *testing.T) {
+	chrome := os.Getenv("TAILCAT_CHROME")
+	if chrome == "" {
+		t.Fatal("TAILCAT_CHROME required")
+	}
+	cmd := exec.CommandContext(t.Context(), "sh", "../../wasm/build.sh")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wasm build: %v: %s", err, out)
+	}
+	bin := buildPeer(t)
+	cases := []struct {
+		mode, want string
+		ops        int
+	}{
+		{"control", "complete", 1},
+		{"denied", "deadline", 1}, // Same invitation, then enroll and run one control.
+		{"unapproved", "policy", 0},
+		{"untrusted", "handshake", 0},
+		{"protocol", "handshake", 0},
+		{"split", "complete", 1},
+		{"truncated", "incomplete", 1},
+		{"missing-eof", "deadline", 1},
+		{"interrupt", "interrupted", 1},
+		{"cancel", "cancelled", 0},
+		{"cancel-read", "cancelled", 1},
+		{"stall", "deadline", 0},
+		{"queue", "capacity", 0},
+		{"fresh", "complete", 1},
+	}
+	required := strings.Fields("control denied unapproved untrusted protocol split truncated missing-eof interrupt cancel cancel-read stall queue fresh")
+	completed := make(map[string]int)
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 18*time.Second)
+			defer cancel()
+			f := localRelay(t)
+			var deniedKey atomic.Pointer[[32]byte]
+			var delivered atomic.Int32
+			if tc.mode == "denied" {
+				f.mu.Lock()
+				f.receive = func(dst io.Writer, src io.Reader) {
+					observeRegistration(dst, src, &deniedKey, &delivered)
+				}
+				f.mu.Unlock()
+			}
+			region, err := json.Marshal(f.region)
+			if err != nil {
+				t.Fatal(err)
+			}
+			startService := func() (*peer, []byte) {
+				server := startPeer(t, ctx, bin, "Rust", "browser-server", string(region))
+				info, err := tailcat.ParseAddr(tailcat.Addr(server.line(t)))
+				if err != nil || info.Hybrid || info.PresharedKey.IsZero() || len(info.Region) != 1 || len(info.Region[0].Nodes) != 1 || info.Region[0].Nodes[0].DERPPort != f.region.Nodes[0].DERPPort {
+					t.Fatal("invalid invitation")
+				}
+				remote := info.ServerPublic.Raw32()
+				return server, append(remote[:], info.PresharedKey[:]...)
+			}
+			server, offer := startService()
+			finishService := func() {
+				server.replyVerified(t)
+				if server.line(t) != fmt.Sprint(tc.ops) {
+					t.Fatal("wrong application operation count")
+				}
+				server.finish(t)
+			}
+			upstream := &url.URL{Scheme: "https", Host: f.upstream}
+			proxy := httputil.NewSingleHostReverseProxy(upstream)
+			roots := x509.NewCertPool()
+			trust := httptest.NewTLSServer(http.NotFoundHandler())
+			roots.AddCert(trust.Certificate())
+			trust.Close()
+			tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
+			defer tr.CloseIdleConnections()
+			proxy.Transport = tr
+			proxy.ErrorLog = log.New(io.Discard, "", 0)
+			var upgrades, active, contacts atomic.Int32
+			var wrong string
+			if tc.mode == "untrusted" || tc.mode == "unapproved" {
+				bad := browserTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected HTTP request to rejected relay") }), &contacts)
+				wrong = "wss" + strings.TrimPrefix(bad.URL, "https") + "/derp"
+			}
+			mux := http.NewServeMux()
+			site := browserTLS(t, mux, nil)
+			origin := site.URL
+			mux.HandleFunc("/derp", func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Origin") != origin || r.Header.Get("Sec-WebSocket-Protocol") != "derp" || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+					http.Error(w, "upgrade required", 400)
+					return
+				}
+				upgrades.Add(1)
+				active.Add(1)
+				defer active.Add(-1)
+				if tc.mode == "stall" || tc.mode == "cancel" {
+					select {
+					case <-r.Context().Done():
+					case <-ctx.Done():
+					}
+					return
+				}
+				proxy.ServeHTTP(w, r)
+			})
+			// Browsers expose the same failure for TLS and protocol rejection.
+			upgraded := make(chan io.Closer, 1)
+			var negotiated atomic.Int32
+			proxy.ModifyResponse = func(r *http.Response) error {
+				if r.StatusCode != 101 || r.Header.Get("Sec-WebSocket-Protocol") != "derp" {
+					return fmt.Errorf("upstream failed to negotiate DERP")
+				}
+				negotiated.Add(1)
+				if tc.mode == "protocol" {
+					r.Header.Del("Sec-WebSocket-Protocol")
+				}
+				if tc.mode == "interrupt" {
+					select {
+					case upgraded <- r.Body:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return nil
+			}
+			for _, file := range []string{"index.html", "adapter.js", "browser_check.js", "browser_check_bg.wasm"} {
+				path := "/" + file
+				if file == "index.html" {
+					path = "/{$}"
+				}
+				mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Cache-Control", "no-store")
+					http.ServeFile(w, r, filepath.Join("../../wasm/target/site", file))
+				})
+			}
+			type event struct {
+				Mode                    string
+				Key                     []int
+				Result                  string
+				Stage                   string
+				Received, Reads, Memory int
+			}
+			events := make(chan event, 1)
+			ack := make(chan bool, 1)
+			mux.HandleFunc("POST /step", func(w http.ResponseWriter, r *http.Request) {
+				var e event
+				if r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&e) != nil {
+					http.Error(w, "invalid", 400)
+					return
+				}
+				select {
+				case events <- e:
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case <-ack:
+				case <-ctx.Done():
+					return
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				if len(e.Key) == 0 {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				json.NewEncoder(w).Encode(map[string]any{"offer": offer, "mode": tc.mode, "wrong": wrong})
+			})
+			pin := sha256.Sum256(site.Certificate().RawSubjectPublicKeyInfo)
+			browser := exec.CommandContext(ctx, chrome, "--user-data-dir="+t.TempDir(), "--disable-background-networking", "--disable-component-update", "--no-first-run", "--no-proxy-server", "--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(pin[:]), origin+"/")
+			browser.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := browser.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				cancel()
+				syscall.Kill(-browser.Process.Pid, syscall.SIGKILL)
+				browser.Wait()
+				if syscall.Kill(-browser.Process.Pid, 0) == nil {
+					t.Error("browser group survived")
+				}
+			}()
+			next := func() event {
+				select {
+				case e := <-events:
+					return e
+				case <-ctx.Done():
+					t.Fatal("browser step timeout")
+					return event{}
+				}
+			}
+			e := next()
+			if len(e.Key) != 32 {
+				t.Fatal("missing browser identity")
+			}
+			pub, err := json.Marshal(e.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode == "denied" {
+				var key [32]byte
+				for i, v := range e.Key {
+					key[i] = byte(v)
+				}
+				deniedKey.Store(&key)
+			}
+			pair := func(mode string, previous string) {
+				if _, err := fmt.Fprintf(server.in, "%s %s\n", mode, pub); err != nil {
+					t.Fatal(err)
+				}
+				if previous != "" && server.line(t) != previous {
+					t.Fatal("wrong first session operation count")
+				}
+				if server.line(t) != "ready" {
+					t.Fatal("native not ready")
+				}
+				ack <- true
+			}
+			pair(tc.mode, "")
+			if tc.mode == "interrupt" {
+				partial := next()
+				if partial.Stage != "cut" || partial.Received != 2 {
+					t.Fatal("missing partial response before interruption")
+				}
+				select {
+				case body := <-upgraded:
+					body.Close()
+				case <-ctx.Done():
+					t.Fatal("no upgraded relay to interrupt")
+				}
+				ack <- true
+			}
+			result := next()
+			if result.Result == "close-timeout" {
+				t.Fatal("browser WebSocket close grace expired")
+			}
+			if result.Result != tc.want || result.Mode != tc.mode {
+				t.Fatalf("unexpected browser outcome for %s", tc.mode)
+			}
+			if tc.mode == "split" && result.Reads < 2 {
+				t.Fatal("response was not split")
+			}
+			if (tc.mode == "missing-eof" || tc.mode == "cancel-read") && result.Received != 5 {
+				t.Fatal("did not receive complete bytes before waiting for EOF")
+			}
+			if tc.mode == "truncated" && result.Received != 2 {
+				t.Fatal("missing truncated bytes")
+			}
+			if tc.mode == "queue" && result.Stage != "auth" {
+				t.Fatal("send budget not exercised during authentication")
+			}
+			checkDisposed := func() {
+				ack <- true
+				if !cleanupEvidence(next().Stage, active.Load()) {
+					t.Fatal("missing disposal or active browser relay")
+				}
+			}
+			if tc.mode == "denied" {
+				if !deniedEvidence(result.Stage, delivered.Load()) || active.Load() != 0 {
+					t.Fatal("missing native registration or live denied relay")
+				}
+				pair("control", "0")
+				result = next()
+				if result.Result != "complete" || result.Mode != "control" {
+					t.Fatal("same-invitation enrollment failed")
+				}
+			}
+			if tc.mode == "fresh" {
+				checkDisposed()
+				if upgrades.Load() != 1 || negotiated.Load() != 1 || f.data.Load() == 0 {
+					t.Fatal("wrong first session relay evidence")
+				}
+				first := f.data.Load()
+				finishService()
+				previous := offer
+				server, offer = startService()
+				if bytes.Equal(previous, offer) {
+					t.Fatal("fresh service reused invitation")
+				}
+				ack <- true
+				second := next()
+				if len(second.Key) != 32 || slices.Equal(e.Key, second.Key) {
+					t.Fatal("missing fresh identity")
+				}
+				pub, err = json.Marshal(second.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pair("fresh", "")
+				result = next()
+				if result.Mode != "fresh" || result.Result != "complete" || f.data.Load() <= first {
+					t.Fatal("second fresh exchange failed")
+				}
+			}
+			checkDisposed()
+			ack <- true
+			finishService()
+			expected := tc.ops
+			want := int32(1)
+			switch tc.mode {
+			case "denied", "fresh":
+				want = 2
+			case "unapproved", "untrusted":
+				want = 0
+			}
+			if upgrades.Load() != want {
+				t.Fatal("wrong WSS upgrade count")
+			}
+			if (tc.mode == "unapproved" && contacts.Load() != 0) || (tc.mode == "untrusted" && contacts.Load() == 0) {
+				t.Fatal("relay contact mismatch")
+			}
+			if expected == 1 && f.data.Load() == 0 {
+				t.Fatal("no native encrypted data")
+			}
+			if active.Load() != 0 {
+				t.Fatal("leftover relay session")
+			}
+			if tc.mode != "stall" && tc.mode != "cancel" && negotiated.Load() != want {
+				t.Fatal("upstream negotiation count mismatch")
+			}
+			t.Logf("Wasm linear memory: %d bytes; receiver CPU: %s", result.Memory, server.cmd.ProcessState.UserTime()+server.cmd.ProcessState.SystemTime())
+			completed[tc.mode]++
+		})
+	}
+	for _, name := range required {
+		if completed[name] != 1 {
+			t.Errorf("browser case %s completed %d times", name, completed[name])
+		}
+	}
+	if len(completed) != len(required) {
+		t.Fatal("browser case set mismatch")
+	}
+}

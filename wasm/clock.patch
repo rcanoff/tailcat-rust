@@ -1,0 +1,21 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -60,3 +60,6 @@
++[dependencies.web-time]
++version = "=1.1.0"
++
+ [dependencies.aead]
+ version = "0.5.0-pre.2"
+ 
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -17,2 +17,2 @@
+ #[cfg(not(feature = "mock-instant"))]
+-pub(crate) mod sleepyinstant;
++pub(crate) use web_time as sleepyinstant;
+--- a/src/noise/handshake.rs
++++ b/src/noise/handshake.rs
+@@ -16,2 +16,2 @@
+ use std::convert::TryInto;
+-use std::time::{Duration, SystemTime};
++use web_time::{Duration, SystemTime};
