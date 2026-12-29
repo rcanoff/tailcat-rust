@@ -8,7 +8,7 @@ const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).joi
 const unhex = s => Uint8Array.from(s.match(/../g), v => parseInt(v, 16));
 const startHash = location.hash;
 history.replaceState(null, '', '/');
-let server, current, invite, online, busy, pending, selected, preparing, hideProgress;
+let server, current, invite, online, busy, pending, selected, hideProgress;
 const urls = new Map();
 let retained = 0;
 function removeItem(item) {
@@ -71,7 +71,7 @@ function sizeLabel(size) {
   return size >= 1048576 ? `${(size / 1048576).toFixed(1)} MiB` : `${Math.ceil(size / 1024)} KiB`;
 }
 function controls() {
-  const locked = !online || busy || !!preparing;
+  const locked = !online || busy;
   $('text').disabled = !!selected || locked;
   $('file').disabled = $('camera').disabled = locked;
   $('clear').disabled = $('remove').disabled = busy;
@@ -272,7 +272,7 @@ $('join').onsubmit = event => {
   role(false, url.hash);
 };
 function resetFile() {
-  preparing = selected = null;
+  selected = null;
   const preview = $('preview');
   if (preview.src) URL.revokeObjectURL(preview.src);
   preview.removeAttribute('src');
@@ -292,60 +292,22 @@ function warn(message) {
   $('result').textContent = message;
   $('result').dataset.error = 'true';
 }
-async function compress(file) {
-  const image = new Image();
-  image.src = URL.createObjectURL(file);
-  try {
-    await image.decode();
-    const scale = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-    const context = canvas.getContext('2d');
-    context.fillStyle = 'white';
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(image, 0, 0, canvas.width, canvas.height);
-    const jpeg = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.8));
-    canvas.width = canvas.height = 0;
-    if (!jpeg) throw Error('encode');
-    if (jpeg.size >= file.size) return file;
-    return new File([jpeg], 'photo.jpg', {type:'image/jpeg'});
-  } finally {
-    URL.revokeObjectURL(image.src);
-  }
-}
 $('remove').onclick = () => { resetFile(); controls(); };
-$('camera').onchange = $('file').onchange = async event => {
+$('camera').onchange = $('file').onchange = event => {
   const file = event.target.files[0];
   if (!file || !online || busy) return;
   resetFile();
-  if (!/^image[/](jpeg|png|webp|heic|heif|avif)$/i.test(file.type) || file.size > 48 * 1048576) {
-    warn('Choose a supported photo up to 48 MiB.');
-    controls();
-    return;
-  }
-  preparing = file;
-  $('result').textContent = 'Preparing photo on this device…';
-  controls();
-  try {
-    const photo = await compress(file);
-    if (preparing !== file) return;
-    if (photo.size > limit) throw Error('size');
-    selected = photo;
-    $('preview').src = URL.createObjectURL(photo);
-    $('filename').textContent = photo.size < file.size
-      ? `Photo ready\n${sizeLabel(file.size)} → ${sizeLabel(photo.size)}`
-      : `Photo ready · ${sizeLabel(photo.size)}`;
+  if (!/^image[/](jpeg|png|webp|heic|heif|avif)$/i.test(file.type)) {
+    warn('Choose a JPEG, PNG, WebP, HEIC, HEIF or AVIF photo.');
+  } else if (file.size > limit) {
+    warn(`Photo too large. Choose an original up to ${limit / 1048576} MiB.`);
+  } else {
+    selected = file;
+    $('preview').src = URL.createObjectURL(file);
+    $('filename').textContent = `Original photo · ${sizeLabel(file.size)}`;
     $('attachment').hidden = false;
-    $('result').textContent = '';
-  } catch {
-    if (preparing === file) warn('Could not prepare this photo. Try a smaller JPEG or PNG.');
-  } finally {
-    if (preparing === file) {
-      preparing = null;
-      controls();
-    }
   }
+  controls();
 };
 $('text').oninput = () => {
   $('result').textContent = '';
