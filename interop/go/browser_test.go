@@ -71,6 +71,36 @@ func TestBrowserEvidence(t *testing.T) {
 	if cleanupEvidence("complete", 0) || cleanupEvidence("disposed", 1) {
 		t.Fatal("missing disposal or live relay passed cleanup")
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	exited := make(chan struct{})
+	go func() {
+		select {
+		case exited <- struct{}{}:
+		case <-ctx.Done():
+		}
+	}()
+	if !relayExited(ctx, exited) {
+		t.Fatal("delayed relay exit rejected")
+	}
+	leak, stop := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer stop()
+	if relayExited(leak, exited) || leak.Err() != context.DeadlineExceeded {
+		t.Fatal("missing handler exit did not fail at deadline")
+	}
+	cancel()
+	if relayExited(ctx, exited) {
+		t.Fatal("cancelled wait passed")
+	}
+}
+
+func relayExited(ctx context.Context, exited <-chan struct{}) bool {
+	select {
+	case <-exited:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func deniedEvidence(stage string, delivered int32) bool {
@@ -195,7 +225,18 @@ func TestBrowserTransport(t *testing.T) {
 			defer tr.CloseIdleConnections()
 			proxy.Transport = tr
 			proxy.ErrorLog = log.New(io.Discard, "", 0)
+			want := int32(1)
+			switch tc.mode {
+			case "denied", "fresh":
+				want = 2
+			case "unapproved", "untrusted":
+				want = 0
+			}
 			var upgrades, active, contacts atomic.Int32
+			exits := make([]chan struct{}, want)
+			for i := range exits {
+				exits[i] = make(chan struct{})
+			}
 			var wrong string
 			if tc.mode == "untrusted" || tc.mode == "unapproved" {
 				bad := browserTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected HTTP request to rejected relay") }), &contacts)
@@ -209,7 +250,12 @@ func TestBrowserTransport(t *testing.T) {
 					http.Error(w, "upgrade required", 400)
 					return
 				}
-				upgrades.Add(1)
+				n := upgrades.Add(1)
+				if n > want {
+					t.Error("unexpected WSS upgrade")
+					return
+				}
+				defer close(exits[n-1])
 				active.Add(1)
 				defer active.Add(-1)
 				if tc.mode == "stall" || tc.mode == "cancel" {
@@ -381,15 +427,33 @@ func TestBrowserTransport(t *testing.T) {
 			if tc.mode == "queue" && result.Stage != "auth" {
 				t.Fatal("send budget not exercised during authentication")
 			}
+			// The browser reports close over a different connection from DERP.
+			var completedRelays int32
+			waitRelay := func() {
+				if want == 0 {
+					return
+				}
+				deadline, stop := context.WithTimeout(ctx, 2*time.Second)
+				defer stop()
+				if !relayExited(deadline, exits[completedRelays]) {
+					t.Fatalf("relay handler %d did not exit: %v", completedRelays+1, deadline.Err())
+				}
+				completedRelays++
+				if active.Load() != 0 {
+					t.Fatal("live browser relay after handler exit")
+				}
+			}
 			checkDisposed := func() {
+				waitRelay()
 				ack <- true
 				if !cleanupEvidence(next().Stage, active.Load()) {
 					t.Fatal("missing disposal or active browser relay")
 				}
 			}
 			if tc.mode == "denied" {
-				if !deniedEvidence(result.Stage, delivered.Load()) || active.Load() != 0 {
-					t.Fatal("missing native registration or live denied relay")
+				waitRelay()
+				if !deniedEvidence(result.Stage, delivered.Load()) {
+					t.Fatal("missing or duplicate native registration during denial")
 				}
 				pair("control", "0")
 				result = next()
@@ -428,13 +492,6 @@ func TestBrowserTransport(t *testing.T) {
 			ack <- true
 			finishService()
 			expected := tc.ops
-			want := int32(1)
-			switch tc.mode {
-			case "denied", "fresh":
-				want = 2
-			case "unapproved", "untrusted":
-				want = 0
-			}
 			if upgrades.Load() != want {
 				t.Fatal("wrong WSS upgrade count")
 			}
