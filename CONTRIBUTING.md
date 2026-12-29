@@ -42,7 +42,7 @@ The reference checks and transport benchmarks require Go 1.27.4 or newer. `just 
 
 `just policy` checks the locked library, private tools and Apple bindings against `deny.toml`. It compares library dependency names, versions and license expressions on all three supported targets with `DEPENDENCY_LICENSES.txt`. The five Apple slices must also account for each extra dependency in `ffi/BINDING_LICENSES.txt`. Update inventories and license texts together. Review new sources, license exceptions and advisory changes explicitly; do not suppress a finding to make CI pass.
 
-Use stable Rust for builds. The locked `curve25519-dalek` 4.1.3 is outside the affected configuration of [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) on stable. The exception in `deny.toml` is limited to the existing upstream dependents and expires on 2027-02-27. Recheck upstream fixes before that date.
+Use stable Rust for builds.
 
 ## Node.js and Bun package
 

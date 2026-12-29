@@ -3,7 +3,6 @@
 use std::{env, process::Command};
 
 fn main() {
-    // Match the root advisory exception for curve25519-dalek (RUSTSEC-2026-0620).
     let compiler = env::var_os("RUSTC").expect("Cargo sets RUSTC");
     let version = Command::new(compiler)
         .arg("--version")

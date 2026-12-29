@@ -31,7 +31,7 @@ This independent implementation targets the **classic TCP transport** of [Tailca
 
 ### Rust
 
-Use **stable Rust 1.100.1 or later**, a native C toolchain for AWS-LC, and a Tokio runtime with I/O and timers enabled. Avoid nightly builds of the locked dependencies ([RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)). Go is only needed for reference tests and benchmarks.
+Use **stable Rust 1.100.1 or later**, a native C toolchain for AWS-LC, and a Tokio runtime with I/O and timers enabled. Go is only needed for reference tests and benchmarks.
 
 ```sh
 cargo add tailcat-rust
