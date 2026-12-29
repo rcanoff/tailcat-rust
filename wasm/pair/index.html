@@ -15,7 +15,7 @@
     <section id="pairing">
       <h1>Private chat</h1>
       <div class="switch" role="group" aria-label="Browser role"><button id="server" aria-pressed="true">Server</button><button id="client" aria-pressed="false">Client</button></div>
-      <label id="region">Public relay <select id="relay"></select></label>
+      <label id="region">Public relay <select id="relay"><option value="auto" selected>Automatic</option></select></label>
       <h2 id="title">Pair a device</h2><p id="hint"></p>
       <div id="invite" hidden><canvas id="qr" aria-label="One-time pairing QR code"></canvas>
         <div><button id="copy" class="subtle">Copy link</button><button id="refresh" class="subtle">New QR</button></div><small id="expiry"></small>

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -120,16 +121,23 @@ func checkOrigin(origin string) error {
 func handler(site, origin string, pairs *rendezvous) http.Handler {
 	mux := http.NewServeMux()
 	for _, file := range assets {
+		// Only static build artifacts have validators. Pairing data is never cached.
+		data, err := os.ReadFile(filepath.Join(site, file))
+		if err != nil {
+			continue
+		}
+		tag := fmt.Sprintf(`"%x"`, sha256.Sum256(data))
 		path := "/" + file
 		if file == "index.html" {
 			path = "/{$}"
 		}
 		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Cache-Control", "private, no-cache")
+			w.Header().Set("ETag", tag)
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Content-Security-Policy", contentPolicy)
-			http.ServeFile(w, r, filepath.Join(site, file))
+			http.ServeContent(w, r, file, time.Time{}, bytes.NewReader(data))
 		})
 	}
 	mux.Handle("GET /pair", guard(origin, "", maxPairConns, pairs))
@@ -238,7 +246,7 @@ func (p *rendezvous) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
 	case m := <-inbox: // A closed inbox yields an empty, invalid message.
 		switch {
-		case !slices.Contains(p.relays, m.Relay):
+		case m.Relay != "auto" && !slices.Contains(p.relays, m.Relay):
 		case m.Type == "host" && isHex(m.Key, 32):
 			final = p.host(m, inbox, send)
 		case m.Type == "join" && isHex(m.Key, 32) && isHex(m.Room, 16):
@@ -295,6 +303,13 @@ func (p *rendezvous) host(hello message, inbox <-chan message, send func(message
 			answer = message{Type: m.Type}
 			if m.Type == "accept" {
 				answer.Offer = m.Offer
+				if hello.Relay == "auto" {
+					if !slices.Contains(p.relays, m.Relay) {
+						answer = expired
+						return expired
+					}
+					answer.Relay = m.Relay
+				}
 			}
 			return message{}
 		}

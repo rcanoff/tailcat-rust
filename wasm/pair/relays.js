@@ -12,6 +12,43 @@ export function endpoint({host, port = 443}) {
   return {relay, native:{h:host,t:'',4:'',6:'',s:0,d:port}};
 }
 
+// Race TLS + WebSocket negotiation, without registering a Tailcat identity.
+// The first approved endpoint to negotiate DERP wins for this room only.
+export function fastestRelay(signal) {
+  return new Promise(resolve => {
+    const probes = new Set();
+    const timer = setTimeout(() => finish(null), 5000);
+    const cancel = () => finish(null);
+    function finish(id) {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+      for (const ws of probes) {
+        ws.onopen = ws.onclose = null;
+        ws.close();
+      }
+      probes.clear();
+      resolve(id);
+    }
+    if (signal.aborted) return cancel();
+    signal.addEventListener('abort', cancel);
+    for (const [id, node] of relays) {
+      let ws;
+      try { ws = new WebSocket(endpoint(node).relay, 'derp'); }
+      catch { continue; }
+      probes.add(ws);
+      ws.onopen = () => {
+        if (ws.protocol === 'derp') finish(id);
+        else ws.close();
+      };
+      ws.onclose = () => {
+        probes.delete(ws);
+        if (!probes.size) finish(null);
+      };
+    }
+    if (!probes.size) finish(null);
+  });
+}
+
 // CompactAddress (src/protocol.rs): {p, k, q, r:[{N:[{h,d}]}]}.
 // This fixed shape only encodes the pinned ASCII hosts, never arbitrary input.
 export function invitation(identity, psk, {h, d}) {

@@ -206,6 +206,34 @@ func TestRendezvous(t *testing.T) {
 	})
 }
 
+func TestAutoRelay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	url := startDemo(t, newRendezvous()) + "/pair"
+	for _, selected := range []string{"301", "304", "auto", "test", "", "305"} {
+		host := dial(t, ctx, url)
+		say(t, ctx, host, message{Type: "host", Relay: "auto", Key: hostKey})
+		room := hear(t, ctx, host)
+		if room.Type != "room" {
+			t.Fatal("automatic room was not issued")
+		}
+		client := dial(t, ctx, url)
+		say(t, ctx, client, message{Type: "join", Relay: "auto", Key: clientKey, Room: room.Room})
+		expect(t, ctx, client, message{Type: "waiting", Key: hostKey})
+		expect(t, ctx, host, message{Type: "request", Key: clientKey})
+		answer := message{Type: "accept", Relay: selected, Offer: offerFor(t, hostKey)}
+		say(t, ctx, host, answer)
+		if selected == "301" || selected == "304" {
+			expect(t, ctx, client, answer)
+		} else {
+			expect(t, ctx, client, expired)
+		}
+		replay := dial(t, ctx, url)
+		say(t, ctx, replay, message{Type: "join", Relay: "auto", Key: clientKey, Room: room.Room})
+		expect(t, ctx, replay, expired)
+	}
+}
+
 func TestRendezvousTimeouts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -283,6 +311,34 @@ func TestChatPreview(t *testing.T) {
 	defer stop()
 	t.Logf("serving %s", origin)
 	<-ctx.Done()
+}
+
+func TestAssetRevalidation(t *testing.T) {
+	site := t.TempDir()
+	path := filepath.Join(site, "browser_check_bg.wasm")
+	if err := os.WriteFile(path, []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := handler(site, testOrigin, newRendezvous())
+	get := func(tag string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/browser_check_bg.wasm", nil)
+		req.Header.Set("If-None-Match", tag)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	first := get("")
+	tag := first.Header().Get("ETag")
+	if tag == "" || first.Header().Get("Cache-Control") != "private, no-cache" || get(tag).Code != 304 {
+		t.Fatal("unchanged assets must revalidate without sending the body")
+	}
+	if err := os.WriteFile(path, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h = handler(site, testOrigin, newRendezvous())
+	if next := get(tag); next.Code != 200 || next.Body.String() != "other" {
+		t.Fatal("stale asset after restart")
+	}
 }
 
 func TestOriginRequired(t *testing.T) {

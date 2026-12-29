@@ -1,6 +1,4 @@
-import {createIdentity} from './bundle/client.js';
-import {relays, endpoint, invitation} from './relays.js';
-import * as QR from './qr.js';
+import {relays, endpoint, invitation, fastestRelay} from './relays.js';
 import {connect, limit, socket} from './transport.js';
 
 const $ = id => document.getElementById(id);
@@ -98,6 +96,8 @@ function stop() {
   pending = null;
   clear();
   const previous = current;
+  previous?.probes.abort();
+  $('relay').options[0].text = 'Automatic';
   current = null;
   clearInterval(previous?.countdown);
   clearTimeout(previous?.timeout);
@@ -116,6 +116,16 @@ function error(message) {
   $('reset').textContent = server ? 'Create new QR' : 'Try another link';
   show('Disconnected', 'Pair again', message, 'reset', 'error');
 }
+let hostModules;
+async function loadHost() {
+  const [listener, QR, wasm] = await Promise.all([
+    import('./browser_check.js'), import('./qr.js'),
+    fetch(new URL('./browser_check_bg.wasm', import.meta.url))
+  ]);
+  await listener.default({module_or_path:wasm});
+  return {listener, QR};
+}
+
 async function role(isServer, hash) {
   stop();
   server = isServer;
@@ -132,21 +142,30 @@ async function role(isServer, hash) {
     return;
   }
   const match = hash?.match(/^#([a-f0-9]{32})\.([a-f0-9]{64})\.([a-z0-9]{1,8})$/);
-  if (!server && (!match || !relays.has(match[3]))) return error('Invalid pairing link. Scan a new QR code.');
+  if (!server && (!match || (match[3] !== 'auto' && !relays.has(match[3])))) return error('Invalid pairing link. Scan a new QR code.');
   if (!server) $('relay').value = match[3];
   const relay = $('relay').value;
-  const node = relays.get(relay);
-  const target = endpoint(node);
-  $('self').textContent += ` · ${node.city}`;
+  const automatic = relay === 'auto';
   show('Connecting', 'Opening session', 'Keep this page open.');
-  const state = current = {server, phase:'opening'};
+  const pair = socket('/pair');
+  const state = current = {server, pair, phase:'opening', probes:new AbortController()};
+  const opened = new Promise(resolve => {
+    pair.onopen = () => resolve(true);
+    pair.onclose = () => {
+      resolve(false);
+      if (state === current && state.phase !== 'accepted') error('Pairing closed. Use a new code.');
+    };
+  });
+  timeout(12000);
+  let QR;
   try {
     if (server) {
-      const listener = await import('./browser_check.js');
-      await listener.default();
+      const modules = await (hostModules ??= loadHost());
+      QR = modules.QR;
       if (state !== current) return;
-      state.identity = listener.Identity.generate();
+      state.identity = modules.listener.Identity.generate();
     } else {
+      const {createIdentity} = await import('./bundle/client.js');
       const client = await createIdentity();
       if (state !== current) { client.close(); return; }
       state.identity = client;
@@ -157,19 +176,17 @@ async function role(isServer, hash) {
   }
   const identity = state.identity;
   const key = hex(server ? identity.public() : identity.publicKey);
-  const pair = state.pair = socket('/pair');
   function timeout(ms) {
     clearTimeout(state.timeout);
     state.timeout = setTimeout(() => { if (state === current) error('Session expired. Use a fresh code.'); }, ms);
   }
-  timeout(12000);
-  pair.onopen = () => {
-    if (state === current) pair.send(JSON.stringify(server ? {type:'host',key,relay} : {type:'join',key,relay,room:match[1]}));
-  };
-  pair.onclose = () => {
-    if (state === current && state.phase !== 'accepted') error('Pairing closed. Use a new code.');
-  };
-  function openStream(offer) {
+  if (!await opened || state !== current) return;
+  pair.send(JSON.stringify(server ? {type:'host',key,relay} : {type:'join',key,relay,room:match[1]}));
+  function openStream(id, offer) {
+    if (!relays.has(id) || (!automatic && id !== relay)) throw Error('relay');
+    const node = relays.get(id);
+    const target = endpoint(node);
+    $('self').textContent += ` · ${node.city}`;
     timeout(25000);
     show('Connecting','Securing the stream','Waiting for both browsers to connect.');
     const expected = unhex(state.peer);
@@ -187,7 +204,7 @@ async function role(isServer, hash) {
     state.stream = connect(session, server, target.relay, {
       ready() {
         state.phase = 'accepted';
-        pair.send(JSON.stringify({type:'accept', offer}));
+        pair.send(JSON.stringify({type:'accept', offer, relay:id}));
         offer = undefined;
       },
       connected() {
@@ -228,7 +245,16 @@ async function role(isServer, hash) {
         await QR.toCanvas($('qr'), invite, {width:528, margin:4, color:{dark:'#102e26'}});
         // Keep the high-resolution bitmap, but let the card size the canvas.
         $('qr').removeAttribute('style');
-        if (state === current && !state.peer) show('Waiting for client','Pair a device','Scan with your phone camera, then open the link in Safari.', 'invite');
+        if (state !== current || state.peer) return;
+        show('Waiting for client','Pair a device','Scan with your phone camera, then open the link in Safari.', 'invite');
+        if (automatic) {
+          $('relay').options[0].text = 'Automatic · checking…';
+          state.choice = fastestRelay(state.probes.signal);
+          const id = await state.choice;
+          if (state !== current) return;
+          $('relay').options[0].text = id ? `Auto · ${relays.get(id).city}` : 'Auto · unavailable';
+          if (!id && !state.peer) $('hint').textContent = 'No relay responded. Choose a city or generate a new QR to retry.';
+        }
       } else if (msg.type === (server ? 'request' : 'waiting')) {
         if (!/^[a-f0-9]{64}$/.test(msg.key) || (!server && msg.key !== match[2])) throw Error('identity');
         state.peer = msg.key;
@@ -241,13 +267,18 @@ async function role(isServer, hash) {
         const code = hex(new Uint8Array(digest)).slice(0,8).toUpperCase();
         $('code').textContent = code.slice(0,4) + ' ' + code.slice(4);
         show('Confirm pairing',server ? 'Does this code match?' : 'Waiting for approval',server ? 'Allow only if you see the same code on your other device.' : 'Compare this code with the server, then tap Allow there.', 'check');
-        if (server) $('approve').onclick = () => {
+        if (server) $('approve').onclick = async () => {
           if (state !== current || state.stream) return;
-          try { openStream(); } catch { error('Unable to open the listener.'); }
+          if (state.phase === 'selecting') return;
+          state.phase = 'selecting';
+          const id = automatic ? await state.choice : relay;
+          if (state !== current) return;
+          if (!id) return error('No relay responded. Generate a new QR or choose a city.');
+          try { openStream(id); } catch { error('Unable to open the listener.'); }
         };
       } else if (!server && msg.type === 'accept' && state.peer) {
         state.phase = 'accepted';
-        openStream(msg.offer);
+        openStream(automatic ? msg.relay : relay, msg.offer);
       } else throw Error('state');
     } catch { if (state === current) error('Pairing failed. Check the link and try again.'); }
   };
