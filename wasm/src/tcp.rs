@@ -22,8 +22,11 @@ fn address(key: &[u8; 32]) -> Ipv6Addr {
 pub enum Role {
     /// The fixed ping/pong exchange with the native receiver.
     Proof,
-    Dial,
+    /// One stream from the browser client.
     Listen,
+    /// Stands in for that client: it registers once and fails on any bad packet.
+    #[cfg(test)]
+    Dial,
 }
 
 pub struct Connection {
@@ -52,7 +55,7 @@ impl Connection {
             .routes_mut()
             .add_default_ipv6_route(local)
             .map_err(|_| "route")?;
-        let size = if role == Role::Proof { 4096 } else { 32768 };
+        let size = if role == Role::Listen { 32768 } else { 4096 };
         let buffer = || tcp::SocketBuffer::new(vec![0; size]);
         let mut socket = tcp::Socket::new(buffer(), buffer());
         socket.set_ack_delay(None);

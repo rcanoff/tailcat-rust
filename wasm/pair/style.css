@@ -30,3 +30,5 @@ article img{display:block;width:auto;max-width:100%;max-height:min(32dvh,320px);
 #attachment{background:#eef6eb;padding:10px;border-radius:12px;margin-bottom:12px}#preview{object-fit:cover;border-radius:8px}#filename{font-size:14px;min-width:0;overflow-wrap:anywhere;flex:1;white-space:pre-line}
 #result:not(:empty),#transfer{font-size:14px;margin:0 0 10px;color:#315b4b}#percent{font-variant-numeric:tabular-nums}progress{accent-color:#28784b;flex:1;height:10px}
 @media(max-width:540px){main{padding:0 10px}header{gap:9px!important;padding:12px 3px}.brand{font-size:19px}.brand svg{width:30px}#status{font-size:12px}#reset{font-size:13px;padding:8px}#chat{border-radius:18px}.chat-head{padding:6px 14px;min-height:52px}#items{padding:14px}article{max-width:88%}#send{padding:10px}.composer{gap:5px}#submit{padding:10px 13px}#pairing{padding:18px}#qr{width:min(100%,236px)}footer{font-size:12px;padding-top:9px}}
+#region{display:block;color:#416454;font-size:14px;margin:0 0 16px}
+#relay{font:inherit;font-size:16px;background:#fafbf8;color:inherit;padding:8px;border:1px solid #c9d6cb;border-radius:10px;margin-left:6px;max-width:65%}

@@ -1,4 +1,5 @@
-import init, {Identity} from './browser_check.js';
+import {createIdentity} from './bundle/client.js';
+import {relays, endpoint, invitation} from './relays.js';
 import * as QR from './qr.js';
 import {connect, limit, socket} from './transport.js';
 
@@ -83,6 +84,8 @@ function show(status, title, hint, panel, kind = '') {
   $('hint').textContent = hint;
   for (const id of ['invite','join','check','reset']) $(id).hidden = panel !== id;
   $('decision').hidden = !server;
+  $('region').hidden = !server && panel === 'join';
+  $('relay').disabled = !server || panel !== 'invite';
   document.body.dataset.connected = String(online);
   $('pairing').hidden = online;
   $('chat').hidden = !online;
@@ -100,7 +103,10 @@ function stop() {
   clearTimeout(previous?.timeout);
   previous?.pair?.close();
   previous?.stream?.close();
-  previous?.identity?.free();
+  if (previous?.identity) {
+    if (previous.server) previous.identity.free();
+    else previous.identity.close();
+  }
   online = busy = false;
   invite = '';
 }
@@ -110,7 +116,7 @@ function error(message) {
   $('reset').textContent = server ? 'Create new QR' : 'Try another link';
   show('Disconnected', 'Pair again', message, 'reset', 'error');
 }
-function role(isServer, hash) {
+async function role(isServer, hash) {
   stop();
   server = isServer;
   $('server').setAttribute('aria-pressed', server);
@@ -125,31 +131,64 @@ function role(isServer, hash) {
     show('Not paired','Join a server','Scan its QR with your camera, or paste its one-time link here.', 'join');
     return;
   }
-  const match = hash?.match(/^#([a-f0-9]{32})\.([a-f0-9]{64})$/);
-  if (!server && !match) return error('Invalid pairing link. Scan a new QR code.');
+  const match = hash?.match(/^#([a-f0-9]{32})\.([a-f0-9]{64})\.([a-z0-9]{1,8})$/);
+  if (!server && (!match || !relays.has(match[3]))) return error('Invalid pairing link. Scan a new QR code.');
+  if (!server) $('relay').value = match[3];
+  const relay = $('relay').value;
+  const node = relays.get(relay);
+  const target = endpoint(node);
+  $('self').textContent += ` · ${node.city}`;
   show('Connecting', 'Opening session', 'Keep this page open.');
-  const identity = Identity.generate();
-  const key = hex(identity.public());
-  const pair = socket('/pair');
-  const state = current = {identity, pair, phase:'opening'};
+  const state = current = {server, phase:'opening'};
+  try {
+    if (server) {
+      const listener = await import('./browser_check.js');
+      await listener.default();
+      if (state !== current) return;
+      state.identity = listener.Identity.generate();
+    } else {
+      const client = await createIdentity();
+      if (state !== current) { client.close(); return; }
+      state.identity = client;
+    }
+  } catch {
+    if (state === current) error('Could not load the browser library. Reload to try again.');
+    return;
+  }
+  const identity = state.identity;
+  const key = hex(server ? identity.public() : identity.publicKey);
+  const pair = state.pair = socket('/pair');
   function timeout(ms) {
     clearTimeout(state.timeout);
     state.timeout = setTimeout(() => { if (state === current) error('Session expired. Use a fresh code.'); }, ms);
   }
   timeout(12000);
   pair.onopen = () => {
-    if (state === current) pair.send(JSON.stringify(server ? {type:'host',key} : {type:'join',key,room:match[1]}));
+    if (state === current) pair.send(JSON.stringify(server ? {type:'host',key,relay} : {type:'join',key,relay,room:match[1]}));
   };
   pair.onclose = () => {
     if (state === current && state.phase !== 'accepted') error('Pairing closed. Use a new code.');
   };
-  function openStream() {
+  function openStream(offer) {
     timeout(25000);
     show('Connecting','Securing the stream','Waiting for both browsers to connect.');
-    state.stream = connect(identity.pair(unhex(state.peer), server), server, {
+    const expected = unhex(state.peer);
+    let session;
+    if (server) {
+      const psk = crypto.getRandomValues(new Uint8Array(32));
+      try {
+        offer = invitation(identity, psk, target.native);
+        session = identity.listen(expected, psk);
+      } finally { psk.fill(0); }
+    } else {
+      session = identity.open({...target, approved:target.relay, expected, offer, port:4433, timeoutMs:3600000});
+      offer = undefined;
+    }
+    state.stream = connect(session, server, target.relay, {
       ready() {
         state.phase = 'accepted';
-        pair.send(JSON.stringify({type:'accept'}));
+        pair.send(JSON.stringify({type:'accept', offer}));
+        offer = undefined;
       },
       connected() {
         clearTimeout(state.timeout);
@@ -177,7 +216,7 @@ function role(isServer, hash) {
       if (msg.type === 'error') return error('That code expired or was already used.');
       if (msg.type === 'reject') return error('The server declined this request.');
       if (server && msg.type === 'room' && /^[a-f0-9]{32}$/.test(msg.room)) {
-        invite = `${location.origin}/#${msg.room}.${key}`;
+        invite = `${location.origin}/#${msg.room}.${key}.${relay}`;
         const expires = Date.now() + 300000;
         const countdown = () => {
           const seconds = Math.max(0, Math.ceil((expires - Date.now()) / 1000));
@@ -208,11 +247,12 @@ function role(isServer, hash) {
         };
       } else if (!server && msg.type === 'accept' && state.peer) {
         state.phase = 'accepted';
-        openStream();
+        openStream(msg.offer);
       } else throw Error('state');
     } catch { if (state === current) error('Pairing failed. Check the link and try again.'); }
   };
 }
+$('relay').onchange = () => role(true);
 $('reject').onclick = () => {
   current.pair.send(JSON.stringify({type:'reject'}));
   error('Request declined.');
@@ -343,6 +383,6 @@ $('send').onsubmit = async event => {
 window.addEventListener('pagehide', stop);
 window.addEventListener('pageshow', event => { if (event.persisted) role(server); });
 try {
-  await init();
-  role(!startHash, startHash);
+  for (const [id, node] of relays) $('relay').add(new Option(node.city, id));
+  await role(!startHash, startHash);
 } catch { error('Unable to load WebAssembly. Reload this page.'); }

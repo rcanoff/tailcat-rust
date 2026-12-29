@@ -16,15 +16,15 @@ use crypto_box::{
 use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use sha2::Sha256;
-use std::{collections::VecDeque, time::Duration};
+use std::collections::VecDeque;
 use wasm_bindgen::prelude::*;
 use web_time::Instant;
 
-fn tunnel(key: StaticSecret, peer: [u8; 32], psk: Option<[u8; 32]>, role: Role) -> Tunn {
+fn tunnel(key: StaticSecret, peer: [u8; 32], psk: [u8; 32], role: Role) -> Tunn {
     // Only the dialer sends keepalives, so the two sides do not start rekeys together.
     let keepalive = (role != Role::Listen).then_some(25);
     let index = rand::random::<u32>() >> 8;
-    Tunn::new(key, peer.into(), psk, keepalive, index, None)
+    Tunn::new(key, peer.into(), Some(psk), keepalive, index, None)
 }
 
 #[wasm_bindgen]
@@ -50,38 +50,51 @@ impl Identity {
         if peer == [0; 32] || psk == [0; 32] {
             return Err("offer");
         }
-        self.session(peer, Some(psk), Role::Proof)
+        Ok(self.session(peer, psk, Role::Proof))
     }
-    /// `peer` is the only public key this session talks to. One side listens, the other dials.
-    pub fn pair(&self, peer: &[u8], listen: bool) -> Check<Session> {
+    /// Accepts one stream on port 4433, only from `peer` and only with the same `psk`.
+    pub fn listen(&self, peer: &[u8], psk: &[u8]) -> Check<Session> {
         let peer: [u8; 32] = peer.try_into().map_err(|_| "peer")?;
-        if peer == [0; 32] || peer == *PublicKey::from(&self.0).as_bytes() {
+        // Low-order keys, zero included, make a shared secret anyone can compute.
+        if peer == *PublicKey::from(&self.0).as_bytes()
+            || !self.0.diffie_hellman(&peer.into()).was_contributory()
+        {
             return Err("peer");
         }
-        self.session(peer, None, if listen { Role::Listen } else { Role::Dial })
+        let psk: [u8; 32] = psk.try_into().map_err(|_| "psk")?;
+        if psk == [0; 32] {
+            return Err("psk");
+        }
+        Ok(self.session(peer, psk, Role::Listen))
+    }
+    /// Public discovery key: field `k` of the `tc` address for this identity.
+    pub fn disco(&self) -> Vec<u8> {
+        self.disco_public().to_vec()
     }
 }
 impl Identity {
-    fn session(&self, peer: [u8; 32], psk: Option<[u8; 32]>, role: Role) -> Check<Session> {
-        let key = self.0.to_bytes();
-        let mut mac = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| "identity")?;
+    fn disco_public(&self) -> [u8; 32] {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(self.0.as_bytes()).expect("HMAC accepts any key");
         mac.update(b"github.com/tailscale/tailcat disco key v1");
         let disco = StaticSecret::from(<[u8; 32]>::from(mac.finalize().into_bytes()));
-        Ok(Session {
-            key: SecretKey::from(key),
+        PublicKey::from(&disco).to_bytes()
+    }
+    fn session(&self, peer: [u8; 32], psk: [u8; 32], role: Role) -> Session {
+        Session {
+            key: SecretKey::from(self.0.to_bytes()),
             node: PublicKey::from(&self.0).to_bytes(),
-            disco: PublicKey::from(&disco).to_bytes(),
+            disco: self.disco_public(),
             peer,
+            psk,
             tunnel: tunnel(self.0.clone(), peer, psk, role),
             phase: Phase::Greeting,
             output: VecDeque::new(),
             start: Instant::now(),
             tcp: None,
             role,
-            pings: 0,
-            pinged: Instant::now(),
             gone: false,
-        })
+        }
     }
 }
 
@@ -97,14 +110,13 @@ pub struct Session {
     node: [u8; 32],
     disco: [u8; 32],
     peer: [u8; 32],
+    psk: [u8; 32],
     tunnel: Tunn,
     phase: Phase,
     output: VecDeque<Vec<u8>>,
     start: Instant,
     tcp: Option<Connection>,
     role: Role,
-    pings: u8,
-    pinged: Instant,
     gone: bool,
 }
 impl Session {
@@ -120,7 +132,7 @@ impl Session {
         Ok(())
     }
     fn send(&mut self, packet: &[u8]) -> Check<()> {
-        if self.role != Role::Proof && self.output.len() >= 16 {
+        if self.role == Role::Listen && self.output.len() >= 16 {
             return Ok(()); // Dropped whole, as on any lossy link: TCP or a timer resends it.
         }
         let mut body = self.peer.to_vec();
@@ -131,14 +143,12 @@ impl Session {
         let mut ping = b"meow\x01".to_vec();
         ping.extend_from_slice(&self.node);
         ping.extend_from_slice(&self.disco);
-        self.pings += 1;
-        self.pinged = Instant::now();
         self.send(&ping)
     }
     fn connect(&mut self) -> Check<()> {
         if self.role == Role::Listen {
             // BoringTun expires an idle tunnel by age, so start its clock when the peer arrives.
-            self.tunnel = tunnel(self.key.to_bytes().into(), self.peer, None, self.role);
+            self.tunnel = tunnel(self.key.to_bytes().into(), self.peer, self.psk, self.role);
         }
         self.tcp = Some(Connection::new(&self.node, &self.peer, self.role)?);
         self.phase = Phase::Connected;
@@ -183,7 +193,7 @@ impl Session {
                 }
                 TunnResult::Done => return Ok(()),
                 // Stale, repeated or forged packets must not end a live session.
-                TunnResult::Err(_) if self.role != Role::Proof => return Ok(()),
+                TunnResult::Err(_) if self.role == Role::Listen => return Ok(()),
                 _ => return Err("tunnel"),
             }
             input = &[];
@@ -229,7 +239,7 @@ impl Session {
             (_, 0x12) if body.len() == 8 => self.enqueue(0x13, body)?,
             // Reason 0 is a disconnect; others only mean the peer has not arrived yet.
             (Phase::Connected, 8)
-                if self.role != Role::Proof
+                if self.role == Role::Listen
                     && body.starts_with(&self.peer)
                     && body.get(32).is_none_or(|&reason| reason == 0) =>
             {
@@ -242,19 +252,10 @@ impl Session {
     }
     pub fn tick(&mut self) -> Check<()> {
         let Some(tcp) = &mut self.tcp else {
-            if self.role == Role::Dial
-                && matches!(self.phase, Phase::Register)
-                && self.pinged.elapsed() >= Duration::from_secs(1)
-            {
-                if self.pings >= 30 {
-                    return Err("register");
-                }
-                self.register()?;
-            }
             return Ok(());
         };
         // One tick adds at most 9 frames; wait for the caller to drain instead of dropping them.
-        if self.role != Role::Proof && self.output.len() >= 8 {
+        if self.role == Role::Listen && self.output.len() >= 8 {
             return Ok(());
         }
         tcp.poll(self.start.elapsed().as_millis() as i64)?;
@@ -276,7 +277,7 @@ impl Session {
     pub fn drain(&mut self) -> Option<Vec<u8>> {
         self.output.pop_front()
     }
-    /// The relay accepted this identity. A listener can now be dialed.
+    /// The relay accepted this identity, so a listener's address can now be shared.
     pub fn ready(&self) -> bool {
         matches!(self.phase, Phase::Register | Phase::Connected)
     }
@@ -322,59 +323,106 @@ impl Session {
 mod tests {
     use super::*;
 
-    fn relay(from: &mut Session, to: &mut Session) {
-        from.tick().unwrap();
-        while let Some(frame) = from.drain() {
-            assert_eq!((frame[0], &frame[5..37]), (4, &to.node[..]));
-            to.frame(5, &[&from.node[..], &frame[37..]].concat())
-                .unwrap();
-            to.tick().unwrap();
-        }
+    /// Answers the relay greeting and login.
+    fn login(session: &mut Session) {
+        let key = SecretKey::generate(&mut OsRng);
+        let greeting = [b"DERP\xf0\x9f\x94\x91", &key.public_key().as_bytes()[..]].concat();
+        session.frame(1, &greeting).unwrap();
+        assert_eq!(session.drain().unwrap()[5..37], session.node);
+        assert!(!session.ready());
+        let cipher = SalsaBox::new(&session.node.into(), &key);
+        let nonce = SalsaBox::generate_nonce(&mut OsRng);
+        let info = cipher.encrypt(&nonce, &b"{}"[..]).unwrap();
+        session.frame(3, &[&nonce[..], &info].concat()).unwrap();
+        assert_eq!(session.drain().unwrap()[0], 7);
+        assert!(session.ready());
     }
 
-    fn transfer(from: &mut Session, to: &mut Session, data: &[u8]) {
+    /// Relays both ways until quiet, draining after every frame as the browser clients do.
+    fn relay(ends: &mut [Session; 2]) -> Check<()> {
+        let mut wire = VecDeque::new();
+        for (from, end) in ends.iter_mut().enumerate() {
+            end.tick()?;
+            wire.extend(std::iter::from_fn(|| end.drain()).map(|frame| (from, frame)));
+        }
+        while let Some((from, frame)) = wire.pop_front() {
+            let source = ends[from].node;
+            let to = &mut ends[1 - from];
+            assert_eq!((frame[0], &frame[5..37]), (4, &to.node[..]));
+            to.frame(5, &[&source[..], &frame[37..]].concat())?;
+            to.tick()?;
+            wire.extend(std::iter::from_fn(|| to.drain()).map(|frame| (1 - from, frame)));
+        }
+        Ok(())
+    }
+
+    fn transfer(ends: &mut [Session; 2], from: usize, data: &[u8]) {
         let start = Instant::now();
         let (mut sent, mut received) = (0, Vec::new());
         while received.len() < data.len() {
-            assert!(start.elapsed() < Duration::from_secs(20), "stalled");
-            sent += from.write(&data[sent..]).unwrap();
-            relay(from, to);
-            while let Some(chunk) = to.read().unwrap() {
+            assert!(start.elapsed().as_secs() < 20, "stalled");
+            sent += ends[from].write(&data[sent..]).unwrap();
+            relay(ends).unwrap();
+            while let Some(chunk) = ends[1 - from].read().unwrap() {
                 received.extend(chunk);
             }
-            relay(to, from);
         }
         assert!(received == data);
     }
 
-    #[test]
-    fn pair_streams_messages_both_ways_until_the_peer_leaves() {
+    fn pair(server_psk: [u8; 32], client_psk: [u8; 32]) -> [Session; 2] {
         let (a, b) = (Identity::generate(), Identity::generate());
-        assert!(a.pair(&a.public(), true).is_err());
-        let mut server = a.pair(&b.public(), true).unwrap();
-        let mut client = b.pair(&a.public(), false).unwrap();
-        assert!(!server.ready());
-        server.phase = Phase::Register;
-        client.phase = Phase::Register;
-        assert!(server.ready());
+        let peer = a.public().try_into().unwrap();
+        let mut ends = [
+            a.listen(&b.public(), &server_psk).unwrap(),
+            b.session(peer, client_psk, Role::Dial),
+        ];
+        // The client registers once, so the listener must be on the relay first.
+        ends.iter_mut().for_each(login);
+        ends
+    }
 
+    #[test]
+    fn listener_streams_both_ways_until_the_peer_leaves() {
+        let mut ends = pair([7; 32], [7; 32]);
         let stranger = Identity::generate().public();
         let ping = [&stranger[..], b"meow\x01", &stranger, &[0; 32]].concat();
-        server.frame(5, &ping).unwrap();
-        assert_eq!(server.stage(), "register");
+        ends[0].frame(5, &ping).unwrap();
+        assert_eq!(ends[0].stage(), "register");
+        assert!(ends[0].drain().is_none());
 
-        client.register().unwrap();
         let message: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
         for _ in 0..2 {
-            transfer(&mut client, &mut server, &message);
-            transfer(&mut server, &mut client, b"ack");
+            transfer(&mut ends, 1, &message);
+            transfer(&mut ends, 0, &message);
         }
-        assert!(client.connected() && server.connected());
+        assert!(ends.iter().all(Session::connected));
 
-        let node = client.node;
-        server.frame(8, &[&node[..], &[1]].concat()).unwrap();
+        let [server, client] = &mut ends;
+        server.frame(8, &[&client.node[..], &[1]].concat()).unwrap();
         assert!(server.connected());
-        server.frame(8, &[&node[..], &[0]].concat()).unwrap();
+        server.frame(8, &[&client.node[..], &[0]].concat()).unwrap();
         assert_eq!(server.read(), Err("closed"));
+    }
+
+    #[test]
+    fn listener_refuses_another_psk() {
+        let mut ends = pair([7; 32], [8; 32]);
+        assert_eq!(relay(&mut ends), Err("tunnel"));
+        assert!(!ends[0].connected());
+    }
+
+    #[test]
+    fn listen_requires_a_valid_peer_and_psk() {
+        let identity = Identity::generate();
+        let peer = Identity::generate().public();
+        let mut one = [0; 32];
+        one[0] = 1;
+        for bad in [&[0; 32][..], &one, &identity.public(), &peer[1..]] {
+            assert_eq!(identity.listen(bad, &[7; 32]).err(), Some("peer"));
+        }
+        for bad in [&[0; 32][..], &[7; 31], &[]] {
+            assert_eq!(identity.listen(&peer, bad).err(), Some("psk"));
+        }
     }
 }

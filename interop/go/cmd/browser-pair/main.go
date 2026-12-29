@@ -1,10 +1,12 @@
-// Command browser-pair serves the private two-browser demo: static assets, a
-// DERP relay for encrypted packets, and one-use rendezvous for public keys.
+// Command browser-pair serves the private two-browser demo: static assets and
+// one-use rendezvous for public keys and the approved client's offer.
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,33 +18,41 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
-	"tailscale.com/derp/derpserver"
-	"tailscale.com/types/key"
-	"tailscale.com/types/logger"
 )
 
 const (
 	helloTimeout    = 10 * time.Second
 	writeTimeout    = 5 * time.Second
-	maxMessageBytes = 512
+	maxOfferBytes   = 1024 // An offer names one relay, so it is a few hundred bytes.
+	maxMessageBytes = 2 * maxOfferBytes
 	maxPairConns    = 64 // Each pending room holds one, so this also bounds rooms.
-	maxDERPConns    = 64
 )
 
 var assets = []string{
 	"index.html", "app.js", "style.css", "qr.js",
-	"browser_check.js", "browser_check_bg.wasm", "transport.js",
+	"browser_check.js", "browser_check_bg.wasm", "transport.js", "relays.js",
+	"bundle/client.js", "bundle/pairing.js", "bundle/browser_check.js", "bundle/browser_check_bg.wasm",
+	"bundle/NOTICE", "bundle/LICENSE", "bundle/LLVM-NOTICE", "bundle/THIRD_PARTY_NOTICES.md",
+	"bundle/DEPENDENCY_LICENSES.txt", "bundle/SOURCE", "bundle/SHA256SUMS",
 }
+
+// Tests reach their own relay through 'self'.
+const contentPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob:; " +
+	"connect-src 'self' wss://tc301a.ipn.dev wss://tc302a.ipn.dev wss://tc303a.ipn.dev wss://tc304a.ipn.dev; " +
+	"object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
 type message struct {
 	Type   string `json:"type"`
 	Key    string `json:"key,omitempty"`
 	Room   string `json:"room,omitempty"`
+	Relay  string `json:"relay,omitempty"`
+	Offer  string `json:"offer,omitempty"`
 	Reason string `json:"reason,omitempty"`
 }
 
@@ -66,6 +76,21 @@ func run(addr, site, origin string) error {
 	if err := checkOrigin(origin); err != nil {
 		return err
 	}
+	if err := checkSite(site); err != nil {
+		return err
+	}
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           handler(site, origin, newRendezvous()),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    16 << 10,
+	}
+	log.Printf("serving %s on http://%s", origin, addr)
+	return server.ListenAndServe()
+}
+
+func checkSite(site string) error {
 	for _, file := range assets {
 		if info, err := os.Stat(filepath.Join(site, file)); err != nil {
 			return fmt.Errorf("-site: %w", err)
@@ -73,17 +98,7 @@ func run(addr, site, origin string) error {
 			return fmt.Errorf("-site: %s is not a regular file", file)
 		}
 	}
-	relay := derpserver.New(key.NewNode(), logger.Discard)
-	defer relay.Close()
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           handler(site, origin, relay, newRendezvous()),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       time.Minute,
-		MaxHeaderBytes:    16 << 10,
-	}
-	log.Printf("serving %s on http://%s", origin, addr)
-	return server.ListenAndServe()
+	return nil
 }
 
 func checkOrigin(origin string) error {
@@ -102,7 +117,7 @@ func checkOrigin(origin string) error {
 	return nil
 }
 
-func handler(site, origin string, relay *derpserver.Server, pairs *rendezvous) http.Handler {
+func handler(site, origin string, pairs *rendezvous) http.Handler {
 	mux := http.NewServeMux()
 	for _, file := range assets {
 		path := "/" + file
@@ -113,12 +128,10 @@ func handler(site, origin string, relay *derpserver.Server, pairs *rendezvous) h
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Content-Security-Policy", contentPolicy)
 			http.ServeFile(w, r, filepath.Join(site, file))
 		})
 	}
-	// The library accepts any origin, so guard checks it first.
-	derp := derpserver.AddWebSocketSupport(relay, http.NotFoundHandler())
-	mux.Handle("GET /derp", guard(origin, "derp", maxDERPConns, derp))
 	mux.Handle("GET /pair", guard(origin, "", maxPairConns, pairs))
 	return mux
 }
@@ -152,19 +165,23 @@ type join struct {
 }
 
 type room struct {
-	key  string
-	join chan join // Buffered; filled only by whoever removes the room from the map.
+	key, relay string
+	join       chan join // Buffered; filled only by whoever removes the room from the map.
 }
 
 type rendezvous struct {
 	roomTTL, decisionTTL time.Duration
+	relays               []string
 
 	mu    sync.Mutex
 	rooms map[string]*room
 }
 
 func newRendezvous() *rendezvous {
-	return &rendezvous{roomTTL: 5 * time.Minute, decisionTTL: 90 * time.Second, rooms: make(map[string]*room)}
+	return &rendezvous{
+		roomTTL: 5 * time.Minute, decisionTTL: 90 * time.Second,
+		relays: []string{"301", "302", "303", "304"}, rooms: make(map[string]*room),
+	}
 }
 
 // take consumes a room; only one caller ever gets it.
@@ -221,8 +238,9 @@ func (p *rendezvous) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
 	case m := <-inbox: // A closed inbox yields an empty, invalid message.
 		switch {
+		case !slices.Contains(p.relays, m.Relay):
 		case m.Type == "host" && isHex(m.Key, 32):
-			final = p.host(m.Key, inbox, send)
+			final = p.host(m, inbox, send)
 		case m.Type == "join" && isHex(m.Key, 32) && isHex(m.Room, 16):
 			final = p.client(m, inbox, send)
 		}
@@ -235,11 +253,11 @@ func (p *rendezvous) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // host returns the last message to send to the host, if any.
-func (p *rendezvous) host(hostKey string, inbox <-chan message, send func(message) bool) message {
+func (p *rendezvous) host(hello message, inbox <-chan message, send func(message) bool) message {
 	var raw [16]byte
 	rand.Read(raw[:]) // Never fails since Go 1.24.
 	id := hex.EncodeToString(raw[:])
-	rm := &room{key: hostKey, join: make(chan join, 1)}
+	rm := &room{key: hello.Key, relay: hello.Relay, join: make(chan join, 1)}
 	p.mu.Lock()
 	p.rooms[id] = rm
 	p.mu.Unlock()
@@ -273,8 +291,11 @@ func (p *rendezvous) host(hostKey string, inbox <-chan message, send func(messag
 	}
 	select {
 	case m := <-inbox:
-		if m.Type == "accept" || m.Type == "reject" {
+		if m.Type == "reject" || m.Type == "accept" && isOffer(m.Offer, hello.Key) {
 			answer = message{Type: m.Type}
+			if m.Type == "accept" {
+				answer.Offer = m.Offer
+			}
 			return message{}
 		}
 	case <-j.gone:
@@ -291,7 +312,7 @@ func (p *rendezvous) client(hello message, inbox <-chan message, send func(messa
 	// Hand over under the lock, so a departing host sees either the room or the join.
 	p.mu.Lock()
 	rm := p.rooms[hello.Room]
-	if rm == nil || rm.key == hello.Key { // One key cannot be both DERP peers.
+	if rm == nil || rm.relay != hello.Relay || rm.key == hello.Key { // One key cannot be both DERP peers.
 		p.mu.Unlock()
 		return expired
 	}
@@ -308,6 +329,19 @@ func (p *rendezvous) client(hello message, inbox <-chan message, send func(messa
 	case <-inbox: // Left, or spoke out of turn.
 		return expired
 	}
+}
+
+// isOffer checks the canonical encoding and that the offer embeds the host's
+// key as its CBOR "p" field. The client's SDK does the full parse.
+func isOffer(s, hostKey string) bool {
+	text, ok := strings.CutPrefix(s, "tc")
+	if !ok || len(s) > maxOfferBytes {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(text)
+	want, keyErr := hex.DecodeString(hostKey)
+	return err == nil && keyErr == nil && base64.RawURLEncoding.EncodeToString(raw) == text &&
+		bytes.Contains(raw, append([]byte{0x61, 'p', 0x58, 32}, want...))
 }
 
 func isHex(s string, size int) bool {

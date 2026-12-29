@@ -25,9 +25,8 @@ function frame(kind, id, name, data) {
   return bytes;
 }
 
-export function connect(session, server, events) {
-  const ws = socket('/derp', 'derp');
-  ws.binaryType = 'arraybuffer';
+export function connect(session, server, relay, events) {
+  const ws = server ? new WebSocket(relay, 'derp') : null;
   let closed = false, started = false, online = false, timer;
   let rest = new Uint8Array(), sendID = 1, receiveID = 1;
   // Never splice a receipt into a partially written message.
@@ -39,8 +38,10 @@ export function connect(session, server, events) {
     if (closed) return;
     closed = true;
     clearInterval(timer);
-    ws.close();
-    session.free();
+    if (server) {
+      ws.close();
+      session.free();
+    } else session.close();
   }
   function fail(message) {
     if (closed) return;
@@ -88,18 +89,62 @@ export function connect(session, server, events) {
       readDeadline = 0;
     }
   }
-  function pump() {
+  function advance(item, n) {
+    item.offset += n;
+    if (item.data && n) events.progress(Math.min(99, Math.floor(100 * item.offset / item.bytes.length)));
+    if (item.offset === item.bytes.length) queue.shift();
+  }
+  function checkTime() {
     const now = performance.now();
     if ((deadline && now > deadline) || (readDeadline && now > readDeadline) ||
         (sendDeadline && now > sendDeadline)) return fail('Timed out. No automatic retry was made.');
+  }
+  async function readClient() {
+    const buf = new Uint8Array(65536);
+    while (!closed) {
+      const n = await session.read(buf);
+      if (closed) return;
+      if (!n) throw Error('eof');
+      let start = 0;
+      if (!online) {
+        // The SDK's TCP stage precedes the handshake. Wait for the listener's
+        // encrypted protocol byte before exposing the composer.
+        if (buf[0] !== 1) throw Error('version');
+        start = 1;
+        online = true;
+        deadline = 0;
+        events.connected();
+      }
+      receive(buf.subarray(start, n));
+      flushClient();
+    }
+  }
+  let writing = false;
+  async function flushClient() {
+    if (writing || closed) return;
+    writing = true;
+    try {
+      while (queue.length && !closed) {
+        const item = queue[0];
+        const n = await session.write(item.bytes.subarray(item.offset, item.offset + 65536));
+        if (closed) return;
+        advance(item, n);
+      }
+    } catch { fail('The encrypted connection stopped. Pair again to reconnect.'); }
+    finally { writing = false; }
+  }
+  function pump() {
+    checkTime();
+    if (closed) return;
     session.tick();
-    if (server && !started && session.ready()) {
+    if (!started && session.ready()) {
       started = true;
       events.ready();
     }
     if (!online && session.connected()) {
       online = true;
       deadline = 0;
+      queue.push({bytes:Uint8Array.of(1), offset:0, data:false});
       events.connected();
     }
     if (online) {
@@ -107,9 +152,7 @@ export function connect(session, server, events) {
       const item = queue[0];
       if (item && ws.bufferedAmount < 65536) {
         const n = session.write(item.bytes.subarray(item.offset, item.offset + 8192));
-        item.offset += n;
-        if (item.data && n) events.progress(Math.min(99, Math.floor(100 * item.offset / item.bytes.length)));
-        if (item.offset === item.bytes.length) queue.shift();
+        advance(item, n);
       }
     }
     for (let packet; (packet = session.drain());) {
@@ -121,6 +164,12 @@ export function connect(session, server, events) {
     if (closed) return;
     try { fn(); } catch { fail('The encrypted connection stopped. Pair again to reconnect.'); }
   }
+  if (!server) {
+    timer = setInterval(checkTime, 1000);
+    readClient().catch(() => fail('The SDK connection closed. Check the relay and pair again.'));
+    return {close, send};
+  }
+  ws.binaryType = 'arraybuffer';
   ws.onopen = () => run(() => {
     if (ws.protocol !== 'derp') throw Error('protocol');
     timer = setInterval(() => run(pump), 10);
@@ -147,9 +196,11 @@ export function connect(session, server, events) {
     rest = packet.slice(offset);
   });
   ws.onclose = () => fail('The relay disconnected. Pair again to reconnect.');
-  return {close, send(data, name = '') {
+  return {close, send};
+  function send(data, name = '') {
     if (!online || closed || sendDeadline) throw Error('Not ready to send.');
     queue.push({bytes:frame(name ? FILE : TEXT, sendID, name, data), offset:0, data:true});
     sendDeadline = performance.now() + 90000;
-  }};
+    if (!server) flushClient();
+  }
 }
