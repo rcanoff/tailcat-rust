@@ -1,0 +1,24 @@
+[workspace]
+exclude = ["target/boringtun-0.7.1"]
+
+[package]
+name = "browser-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+boringtun = { path = "target/boringtun-0.7.1", version = "=0.7.1", default-features = false }
+crypto_box = { version = "0.9", features = ["salsa20", "getrandom"] }
+hmac = "0.12"
+rand = "0.8"
+serde_json = "1"
+sha2 = "0.10"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv6", "socket-tcp", "socket-tcp-cubic", "socket-icmp", "async"] }
+getrandom = { version = "=0.2.17", features = ["js"] }
+js-sys = "=0.3.107"
+wasm-bindgen = "=0.2.130"
+web-time = "=1.1.0"

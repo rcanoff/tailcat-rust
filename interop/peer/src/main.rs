@@ -1,3 +1,4 @@
+mod browser;
 mod memory;
 mod throughput;
 mod workload;
@@ -64,6 +65,7 @@ fn main() -> Result<()> {
                     println!("{}", json!({"ok":true}));
                     Ok(())
                 }
+                "browser-server" => browser::run(input.trim()).await,
                 "keep-alive-server" => keep_alive_server(input.trim()).await,
                 "server" => server(input.trim(), None).await,
                 role if role.starts_with("proxy-") => {
