@@ -20,7 +20,6 @@ native:
 
 [unix]
 policy: notices
-    # RUSTSEC-2026-0620: the locked 4.1.3 backend is safe on stable only.
     rustc --version | grep -E '^rustc [0-9]+[.][0-9]+[.][0-9]+ '
     cargo deny --locked --config deny.toml check advisories licenses sources
     cargo deny --locked --config deny.toml --manifest-path interop/peer/Cargo.toml check advisories licenses sources
