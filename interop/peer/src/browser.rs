@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use std::{io, time::Duration};
-use tailcat::{PeerKey, Server, ServerConfig, UdpMode};
+use tailcat::{Address, Client, ClientConfig, Identity, PeerKey, Server, ServerConfig, UdpMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn command() -> Result<String> {
@@ -10,6 +10,43 @@ async fn command() -> Result<String> {
         Ok(line)
     })
     .await?
+}
+
+pub async fn dial(port: u16) -> Result<()> {
+    let identity = Identity::generate();
+    println!(
+        "{}",
+        serde_json::to_string(&identity.public_key().to_bytes())?
+    );
+    for round in 0..2 {
+        let mut config =
+            ClientConfig::new(Address::parse(command().await?.trim())?).approve_embedded();
+        config.identity = identity.clone();
+        config.udp = UdpMode::Disabled;
+        let client = Client::connect(config).await?;
+        let mut stream = client.dial(port).await?;
+        let request: Vec<_> = (0..8193).map(|i| (i * 37 + round) as u8).collect();
+        stream.write_all(&request).await?;
+        stream.shutdown().await?;
+        let mut offset = 0;
+        let mut buf = [0; 257];
+        loop {
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            ensure!(offset + n <= request.len(), "extra reply");
+            for byte in &buf[..n] {
+                ensure!(*byte == !request[offset], "reply mismatch");
+                offset += 1;
+            }
+        }
+        ensure!(offset == request.len(), "short reply");
+        client.drain_tcp(Duration::from_secs(5)).await?;
+        client.close().await?;
+    }
+    println!("{{\"ok\":true}}");
+    Ok(())
 }
 
 pub async fn run(region: &str) -> Result<()> {

@@ -1,0 +1,92 @@
+<!doctype html>
+<script type="module">
+import * as sdk from '/assets/local/client.js';
+const relay = `wss://${location.host}/derp`;
+const policy = {relay, approved:relay, timeoutMs:5000};
+const step = body => fetch('/step', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+function check(ok) { if (!ok) throw 'mismatch'; }
+async function exchange(stream, round, dial) {
+    const request = Uint8Array.from({length:8193}, (_, i) => i * 37 + round);
+    async function send() {
+        const bytes = dial ? request : request.map(b => ~b);
+        for (let n = 0; n < bytes.length;) n += await stream.write(bytes.subarray(n));
+        await stream.finishWriting();
+    }
+    if (dial) await send();
+    const buf = new Uint8Array(257);
+    let offset = 0;
+    for (;;) {
+        const n = await stream.read(buf);
+        if (!n) break;
+        check(offset + n <= request.length);
+        for (const byte of buf.subarray(0,n)) check(byte === (request[offset++] ^ (dial ? 255 : 0)));
+    }
+    check(offset === request.length);
+    if (!dial) await send();
+}
+if (location.pathname === '/dial') {
+    window.dialer = async () => {
+        const id = await sdk.createIdentity();
+        return {key:[...id.publicKey], async run(service, round) {
+            try { await exchange(id.open({...policy, ...service}), round, true); }
+            finally { await id.close(); }
+        }};
+    };
+} else {
+    let received = 0;
+    async function test() {
+        const {mode, native, expected, port} = await (await step({stage:'setup'})).json();
+        check(typeof sdk.Server?.start === 'function');
+        const frame = document.createElement('iframe');
+        if (!expected) {
+            frame.src = '/dial';
+            await new Promise(resolve => { frame.onload = resolve; document.body.append(frame); });
+        }
+        for (let round = 0; round < 2; round++) {
+            const server = await sdk.Server.start({...policy, native});
+            const dialer = expected ? null : await frame.contentWindow.dialer();
+            const key = new Uint8Array(expected ?? dialer.key);
+            check(key.some((b,i) => b !== server.publicKey[i]));
+            if (mode === 'accept-unlisted') key[0] ^= 1;
+            check(await server.listen(port).catch(e => e) === 'denied');
+            await server.allow(key);
+            const listener = await server.listen(port);
+            check(listener.port === port);
+            const abort = new AbortController();
+            const pending = listener.accept({signal:abort.signal});
+            abort.abort();
+            check(await pending.catch(e => e) === 'cancelled');
+            let offer = server.address();
+            if (mode === 'accept-psk') {
+                const encoding = {alphabet:'base64url', omitPadding:true};
+                const bytes = Uint8Array.fromBase64(offer.slice(2),encoding);
+                check(bytes[74] === 113);
+                bytes[77] ^= 1;
+                offer = 'tc' + bytes.toBase64(encoding);
+            }
+            const accepting = listener.accept().then(async stream => {
+                received++;
+                check(stream.peerKey.every((b,i) => key[i] === b));
+                await exchange(stream, round, false);
+                await stream.close();
+            });
+            const dialing = expected ? step({invitation:offer}) : dialer.run({offer, native, port, expected:[...server.publicKey]}, round);
+            const [a,d] = await Promise.allSettled([accepting,dialing]);
+            await listener.close();
+            await server.close();
+            if (mode === 'accept-unlisted' || mode === 'accept-psk') {
+                check(a.status === 'rejected' && d.status === 'rejected');
+                if (mode === 'accept-unlisted') { check(a.reason === 'denied'); return 'denied'; }
+                check(a.reason === 'deadline' && d.reason === 'tunnel');
+                return 'tunnel';
+            }
+            if (a.status === 'rejected') throw a.reason;
+            if (d.status === 'rejected') throw d.reason;
+        }
+        return 'complete';
+    }
+    const result = await test().catch(e => ['mismatch','deadline','tunnel','reset','policy','closed','denied'].includes(e) ? 'unexpected-' + e : 'failed');
+    await step({result,received});
+}
+</script>
+<body></body>

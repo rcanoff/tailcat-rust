@@ -41,6 +41,20 @@ ports for that same relay. Use empty strings/zero for absent fields. Select
 TCP port 1–65535. `open` validates synchronously; I/O waits for connection.
 
 One active stream per identity, one pending read and one write or finish.
+To receive one stream, import `Server` from `client.js`. Call
+`await Server.start({relay, approved, native, timeoutMs, signal, budget})`
+with the same relay policy as above, then `await server.allow(peerKey)` with
+one independently trusted 32-byte Uint8Array. No peer is allowed by default.
+Call `const listener = await server.listen(port)` before sharing the private
+`server.address()` and pin `server.publicKey` separately. The listening port
+is `listener.port`. `await listener.accept({signal})` returns the stream and
+its authenticated `peerKey` only after TCP connects. Cancelling this wait
+leaves the listener open. Closing the listener leaves an accepted stream open.
+Always `await server.close()` in `finally`; start a fresh server for another
+session. The server deadline runs from listen through stream close. An
+unlisted registration ends the wait with `denied`; a wrong PSK can leave
+the listener waiting until `deadline` because only the dialer sees the mismatch.
+
 Use nonempty Uint8Array views up to 65536 bytes, unchanged until settlement.
 Writes return accepted bytes, reads return bytes filled or zero at EOF.
 `finishWriting()` ends only output and waits under the stream deadline for
@@ -91,7 +105,7 @@ wc -c wasm/target/bundle/browser_check_bg.wasm
 (cd interop/go && go test -tags browser -count=1 -run '^TestBrowserEvidence$' .)
 ```
 
-The `browser` tag keeps native gates independent of local browser tooling. Require the parent and each of the 15 original and four consumer subtests exactly once; `fresh` runs two exchanges. The initial Go acceptance run failed with `../../wasm/build.sh: No such file or directory`; the consumer import initially failed with `ERR_MODULE_NOT_FOUND`. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
+The `browser` tag keeps native gates independent of local browser tooling. Require the parent and each of the 15 original, four consumer and four listener subtests exactly once. `fresh`, `accept-native` and `accept-browser` each run two exchanges. The listener cases check 8193 bytes each way and EOF, plus separate unlisted and wrong-PSK refusals. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
 
 The private driver supplies framing. It advances writes only by the accepted count, then awaits `finishWriting()`. Reads resolve to zero at EOF after buffered bytes drain. The `binary` case offers up to 4097 bytes at once to force partial progress through 4096-byte sockets. The native test peer checks all 8193 bytes and EOF before returning their bitwise complement. The browser checks rejection of a subsequent write, every reply byte and EOF. Only observations, not stream bytes, go through `/step`.
 
@@ -121,4 +135,4 @@ All four connections negotiated `derp` and received a binary server-key frame (t
 
 Adapted only the client-side registration, address mapping, DERP framing/authentication, tunnel and socket device from `src/{protocol,derp,wire,runtime}.rs` and example framing from `examples/common/mod.rs` at `8253d14ea1f86adeeba34e6e11fb3c161101eb33`. `build.sh` checks SHA-256 of those inputs. The separate target replaces native Tokio networking and scheduling with browser WSS and bounded, single-session polling. It does not import the native server or proxy application plaintext. Preserve [the project license](../LICENSE), [inherited notices and original revisions](../THIRD_PARTY_NOTICES.md) and [dependency notices](../DEPENDENCY_LICENSES.txt).
 
-`prepare.sh` verifies the crates.io BoringTun 0.7.1 archive against the native lock before unpacking locally. `clock.patch` replaces only the clock providers in that copy with web-time 1.1.0; the handshake wall clock is distinct from monotonic elapsed time. Defaults remain off. getrandom 0.2.17 uses its JS backend, js-sys 0.3.107 and wasm-bindgen 0.2.130. Registry checksums are in `Cargo.lock`. See [BSD and MIT/Apache notices](NOTICE) and [LLVM tools notice](LLVM-NOTICE). Generated source, binaries, isolated tools and browser state do not belong in version control.
+`prepare.sh` verifies the crates.io BoringTun 0.7.1 archive against the native lock before unpacking locally. `clock.patch` replaces the clock providers in that copy with web-time 1.1.0 and clears its stored PSK on drop. Defaults remain off. getrandom 0.2.17 uses its JS backend, js-sys 0.3.107 and wasm-bindgen 0.2.130. Registry checksums are in `Cargo.lock`. See [BSD and MIT/Apache notices](NOTICE) and [LLVM tools notice](LLVM-NOTICE). Generated source, binaries, isolated tools and browser state do not belong in version control.

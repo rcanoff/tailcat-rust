@@ -30,6 +30,18 @@ pub struct Connection {
 }
 impl Connection {
     pub fn new(node: &[u8; 32], peer: &[u8; 32], port: u16) -> Check<Self> {
+        Self::open(node, peer, port, false)
+    }
+    pub fn listen(node: &[u8; 32], peer: &[u8; 32], port: u16) -> Check<Self> {
+        Self::open(node, peer, port, true)
+    }
+    pub fn accepted(&self) -> bool {
+        matches!(
+            self.sockets.get::<tcp::Socket>(self.handle).state(),
+            State::Established | State::CloseWait
+        )
+    }
+    fn open(node: &[u8; 32], peer: &[u8; 32], port: u16, listening: bool) -> Check<Self> {
         let local = address(node);
         let remote = address(peer);
         let mut device = Packets::default();
@@ -46,13 +58,17 @@ impl Connection {
         socket.set_ack_delay(None);
         socket.set_nagle_enabled(false);
         socket.set_congestion_control(tcp::CongestionControl::Cubic);
-        socket
-            .connect(
-                iface.context(),
-                (remote, port),
-                (local, rand::random::<u16>() | 0x8000),
-            )
-            .map_err(|_| "connect")?;
+        if listening {
+            socket.listen((local, port)).map_err(|_| "listen")?;
+        } else {
+            socket
+                .connect(
+                    iface.context(),
+                    (remote, port),
+                    (local, rand::random::<u16>() | 0x8000),
+                )
+                .map_err(|_| "connect")?;
+        }
         let mut sockets = SocketSet::new(vec![]);
         let handle = sockets.add(socket);
         Ok(Self {
@@ -195,16 +211,6 @@ impl Device for Packets {
 mod tests {
     use super::*;
 
-    impl Connection {
-        pub(crate) fn listen(node: &[u8; 32], peer: &[u8; 32], port: u16) -> Self {
-            let mut connection = Self::new(node, peer, port).unwrap();
-            let socket = connection.sockets.get_mut::<tcp::Socket>(connection.handle);
-            socket.abort();
-            socket.listen(port).unwrap();
-            connection
-        }
-    }
-
     fn transfer(from: &mut Connection, to: &mut Connection) -> Check<()> {
         while let Some(packet) = from.output() {
             to.input(&packet)?;
@@ -215,7 +221,7 @@ mod tests {
 
     fn connected() -> (Connection, Connection) {
         let mut client = Connection::new(&[1; 32], &[2; 32], 4433).unwrap();
-        let mut peer = Connection::listen(&[2; 32], &[1; 32], 4433);
+        let mut peer = Connection::listen(&[2; 32], &[1; 32], 4433).unwrap();
         client.poll(0).unwrap();
         transfer(&mut client, &mut peer).unwrap();
         transfer(&mut peer, &mut client).unwrap();

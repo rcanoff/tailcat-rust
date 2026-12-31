@@ -31,7 +31,28 @@ impl Identity {
     pub fn public(&self) -> Vec<u8> {
         PublicKey::from(&self.0).as_bytes().to_vec()
     }
-    pub fn start(&self, offer: &[u8], port: u16) -> Check<Session> {
+    pub fn discovery(&self) -> Check<Vec<u8>> {
+        Ok(self.disco()?.to_vec())
+    }
+    pub fn listen(&self, material: &mut [u8], port: u16) -> Check<Session> {
+        let session = self.session(material, port, true);
+        material.fill(0);
+        session
+    }
+    pub fn start(&self, offer: &mut [u8], port: u16) -> Check<Session> {
+        let session = self.session(offer, port, false);
+        offer.fill(0);
+        session
+    }
+}
+impl Identity {
+    fn disco(&self) -> Check<[u8; 32]> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.0.as_bytes()).map_err(|_| "identity")?;
+        mac.update(b"github.com/tailscale/tailcat disco key v1");
+        let disco = StaticSecret::from(<[u8; 32]>::from(mac.finalize().into_bytes()));
+        Ok(PublicKey::from(&disco).to_bytes())
+    }
+    fn session(&self, offer: &[u8], port: u16, listening: bool) -> Check<Session> {
         if offer.len() != 64 || port == 0 {
             return Err("offer");
         }
@@ -40,26 +61,29 @@ impl Identity {
         if peer == [0; 32] || psk == [0; 32] {
             return Err("offer");
         }
-        let key = self.0.to_bytes();
-        let mut mac = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| "identity")?;
-        mac.update(b"github.com/tailscale/tailcat disco key v1");
-        let disco = StaticSecret::from(<[u8; 32]>::from(mac.finalize().into_bytes()));
+        if listening
+            && (peer == PublicKey::from(&self.0).to_bytes()
+                || !self.0.diffie_hellman(&peer.into()).was_contributory())
+        {
+            return Err("peer");
+        }
         // BoringTun uses the low 24 bits. Stepping them keeps every session's receive
         // indexes distinct, so a late packet can never match a later session.
         // shortcut: repeats after 2^24 opens, refuse to open if an identity can get there.
         let index = self.1.get();
         self.1.set(index.wrapping_add(1));
         Ok(Session {
-            key: SecretKey::from(key),
+            key: SecretKey::from(self.0.to_bytes()),
             node: PublicKey::from(&self.0).to_bytes(),
-            disco: PublicKey::from(&disco).to_bytes(),
+            disco: self.disco()?,
+            listening,
             peer,
             port,
             tunnel: Tunn::new(
                 self.0.clone(),
                 peer.into(),
                 Some(psk),
-                Some(25),
+                (!listening).then_some(25),
                 index & 0xff_ffff,
                 None,
             ),
@@ -84,6 +108,7 @@ pub struct Session {
     disco: [u8; 32],
     peer: [u8; 32],
     port: u16,
+    listening: bool,
     tunnel: Tunn,
     phase: Phase,
     output: VecDeque<Vec<u8>>,
@@ -108,12 +133,31 @@ impl Session {
         self.enqueue(4, &body)
     }
     fn network(&mut self, packet: &[u8]) -> Check<()> {
+        if self.listening && packet[32..].starts_with(b"meow\x01") && packet.len() >= 101 {
+            let sender = &packet[37..69];
+            let disco = &packet[69..101];
+            if sender != &packet[..32] || disco == [0; 32] || disco == sender {
+                return Ok(());
+            }
+            if sender != self.peer {
+                return if matches!(self.phase, Phase::Register) {
+                    Err("denied")
+                } else {
+                    Ok(())
+                };
+            }
+            if matches!(self.phase, Phase::Register) {
+                self.tcp = Some(Connection::listen(&self.node, &self.peer, self.port)?);
+                self.phase = Phase::Connected;
+            }
+            return self.send(b"meow\x02");
+        }
         if !packet.starts_with(&self.peer) {
             return Ok(());
         }
         let packet = &packet[32..];
         if matches!(self.phase, Phase::Register) {
-            if packet == b"meow\x02" {
+            if !self.listening && packet == b"meow\x02" {
                 self.tcp = Some(Connection::new(&self.node, &self.peer, self.port)?);
                 self.phase = Phase::Connected;
             }
@@ -176,10 +220,12 @@ impl Session {
                     .map_err(|_| "auth")?;
                 let _: serde_json::Value = serde_json::from_slice(&info).map_err(|_| "auth")?;
                 self.enqueue(7, &[1])?;
-                let mut ping = b"meow\x01".to_vec();
-                ping.extend_from_slice(&self.node);
-                ping.extend_from_slice(&self.disco);
-                self.send(&ping)?;
+                if !self.listening {
+                    let mut ping = b"meow\x01".to_vec();
+                    ping.extend_from_slice(&self.node);
+                    ping.extend_from_slice(&self.disco);
+                    self.send(&ping)?;
+                }
                 self.phase = Phase::Register;
             }
             (Phase::Register | Phase::Connected, 5) if body.len() >= 32 => self.network(body)?,
@@ -216,6 +262,11 @@ impl Session {
         match self.phase {
             Phase::Greeting => "greeting",
             Phase::Auth(_) => "auth",
+            Phase::Connected
+                if self.listening && self.tcp.as_ref().is_some_and(Connection::accepted) =>
+            {
+                "accepted"
+            }
             Phase::Register => "register",
             Phase::Connected => "tcp",
         }
@@ -254,13 +305,13 @@ mod tests {
         }
         fn listen(&self, browser: &Identity, port: u16) -> Connection {
             let node = PublicKey::from(&browser.0).to_bytes();
-            Connection::listen(&self.public(), &node, port)
+            Connection::listen(&self.public(), &node, port).unwrap()
         }
         /// Authenticates to a relay and registers with this peer.
         fn open(&self, browser: &Identity, port: u16) -> Session {
             let mut offer = self.public().to_vec();
             offer.extend_from_slice(&self.psk);
-            let mut session = browser.start(&offer, port).unwrap();
+            let mut session = browser.start(&mut offer, port).unwrap();
             let relay = SecretKey::from(crate::secret().to_bytes());
             let mut greeting = b"DERP\xf0\x9f\x94\x91".to_vec();
             greeting.extend_from_slice(relay.public_key().as_bytes());
