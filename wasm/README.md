@@ -109,7 +109,13 @@ Before enrollment Go requires one registration matching both DERP sender and adv
 
 The `fresh` case runs twice in one page on the same relay. After the first session and identity are freed and its WSS handler exits, Go verifies one operation and waits for the native service to exit. A new service supplies a distinct invitation for the second browser identity. Both Go and the page reject invitation reuse. The second exchange must independently complete one operation, dispose its session and identity, and leave no active browser relay handler before teardown.
 
-Baseline observations (df93ff1): release Wasm 401,892 bytes; linear memory 1,179,648 bytes at result time in each case (not browser RSS); control receiver CPU 98.913 ms in one run. Control subtest 0.86 s, full parent 26.41 s including builds. Isolated preflight also passed in WebKit. Full exchanges were tested only in Chromium on this host. No public network path, production invitation parser in Wasm, direct UDP, hybrid mode, reconnect, broad browser compatibility or production resource guarantee is claimed.
+Baseline observations (df93ff1): release Wasm 401,892 bytes; linear memory 1,179,648 bytes at result time in each case (not browser RSS); control receiver CPU 98.913 ms in one run. Control subtest 0.86 s, full parent 26.41 s including builds. Isolated preflight also passed in WebKit. Full exchanges were tested only in Chromium on this host. Authentication and data exchange through a public relay remain unverified. No production invitation parser in Wasm, direct UDP, hybrid mode, reconnect, broad browser compatibility or production resource guarantee is claimed.
+
+## Public relay WebSocket check — 2026-12-31 (#103)
+
+From `http://localhost`, Google Chrome for Testing 151.0.7922.34 and Safari 27.2 (22625.2.8.11.9) on macOS each opened `wss://<host>/derp` in two [public relay regions](https://tailcat.dev/derpmap.json): New York City (301, `tc301a.ipn.dev`) and Frankfurt (303, `tc303a.ipn.dev`).
+
+All four connections negotiated `derp` and received a binary server-key frame (type 1, 45 bytes total: 5-byte header, 8-byte DERP magic and a nonzero 32-byte key). The check stopped before client-info; it did not test authentication or send application data.
 
 ## Source and notices
 
