@@ -33,7 +33,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tailscale/tailcat"
 	"tailscale.com/derp"
 )
 
@@ -71,6 +70,36 @@ func TestBrowserEvidence(t *testing.T) {
 	}
 	if cleanupEvidence("complete", 0) || cleanupEvidence("disposed", 1) {
 		t.Fatal("missing disposal or live relay passed cleanup")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	exited := make(chan struct{})
+	go func() {
+		select {
+		case exited <- struct{}{}:
+		case <-ctx.Done():
+		}
+	}()
+	if !relayExited(ctx, exited) {
+		t.Fatal("delayed relay exit rejected")
+	}
+	leak, stop := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer stop()
+	if relayExited(leak, exited) || leak.Err() != context.DeadlineExceeded {
+		t.Fatal("missing handler exit did not fail at deadline")
+	}
+	cancel()
+	if relayExited(ctx, exited) {
+		t.Fatal("cancelled wait passed")
+	}
+}
+
+func relayExited(ctx context.Context, exited <-chan struct{}) bool {
+	select {
+	case <-exited:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -121,7 +150,7 @@ func TestBrowserTransport(t *testing.T) {
 	if chrome == "" {
 		t.Fatal("TAILCAT_CHROME required")
 	}
-	cmd := exec.CommandContext(t.Context(), "sh", "../../wasm/build.sh")
+	cmd := exec.CommandContext(t.Context(), "sh", "../../wasm/build.sh", "proof")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("wasm build: %v: %s", err, out)
 	}
@@ -136,6 +165,7 @@ func TestBrowserTransport(t *testing.T) {
 		{"untrusted", "handshake", 0},
 		{"protocol", "handshake", 0},
 		{"split", "complete", 1},
+		{"binary", "complete", 1},
 		{"truncated", "incomplete", 1},
 		{"missing-eof", "deadline", 1},
 		{"interrupt", "interrupted", 1},
@@ -144,8 +174,12 @@ func TestBrowserTransport(t *testing.T) {
 		{"stall", "deadline", 0},
 		{"queue", "capacity", 0},
 		{"fresh", "complete", 1},
+		{"consumer", "complete", 1},
+		{"consumer-peer-first", "complete", 1},
+		{"consumer-close", "closed", 1},
+		{"consumer-abort", "cancelled", 1},
 	}
-	required := strings.Fields("control denied unapproved untrusted protocol split truncated missing-eof interrupt cancel cancel-read stall queue fresh")
+	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof interrupt cancel cancel-read stall queue fresh consumer consumer-peer-first consumer-close consumer-abort")
 	completed := make(map[string]int)
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -165,16 +199,23 @@ func TestBrowserTransport(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			startService := func() (*peer, []byte) {
-				server := startPeer(t, ctx, bin, "Rust", "browser-server", string(region))
-				info, err := tailcat.ParseAddr(tailcat.Addr(server.line(t)))
-				if err != nil || info.Hybrid || info.PresharedKey.IsZero() || len(info.Region) != 1 || len(info.Region[0].Nodes) != 1 || info.Region[0].Nodes[0].DERPPort != f.region.Nodes[0].DERPPort {
-					t.Fatal("invalid invitation")
-				}
-				remote := info.ServerPublic.Raw32()
-				return server, append(remote[:], info.PresharedKey[:]...)
+			port := 4433
+			consumer := strings.HasPrefix(tc.mode, "consumer")
+			if consumer {
+				port = 9031
 			}
-			server, offer := startService()
+			if tc.mode == "binary" {
+				port = 8443
+			}
+			startService := func() (*peer, string, []int) {
+				server := startPeer(t, ctx, bin, "Rust", "browser-server", fmt.Sprintf("%d %s", port, region))
+				var expected []int
+				if json.Unmarshal([]byte(server.line(t)), &expected) != nil || len(expected) != 32 {
+					t.Fatal("invalid service identity")
+				}
+				return server, server.line(t), expected
+			}
+			server, offer, expectedKey := startService()
 			finishService := func() {
 				server.replyVerified(t)
 				if server.line(t) != fmt.Sprint(tc.ops) {
@@ -192,7 +233,18 @@ func TestBrowserTransport(t *testing.T) {
 			defer tr.CloseIdleConnections()
 			proxy.Transport = tr
 			proxy.ErrorLog = log.New(io.Discard, "", 0)
+			want := int32(1)
+			switch tc.mode {
+			case "denied", "fresh":
+				want = 2
+			case "unapproved", "untrusted":
+				want = 0
+			}
 			var upgrades, active, contacts atomic.Int32
+			exits := make([]chan struct{}, want)
+			for i := range exits {
+				exits[i] = make(chan struct{})
+			}
 			var wrong string
 			if tc.mode == "untrusted" || tc.mode == "unapproved" {
 				bad := browserTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected HTTP request to rejected relay") }), &contacts)
@@ -206,7 +258,12 @@ func TestBrowserTransport(t *testing.T) {
 					http.Error(w, "upgrade required", 400)
 					return
 				}
-				upgrades.Add(1)
+				n := upgrades.Add(1)
+				if n > want {
+					t.Error("unexpected WSS upgrade")
+					return
+				}
+				defer close(exits[n-1])
 				active.Add(1)
 				defer active.Add(-1)
 				if tc.mode == "stall" || tc.mode == "cancel" {
@@ -238,26 +295,40 @@ func TestBrowserTransport(t *testing.T) {
 				}
 				return nil
 			}
-			for _, file := range []string{"index.html", "adapter.js", "browser_check.js", "browser_check_bg.wasm"} {
-				path := "/" + file
-				if file == "index.html" {
-					path = "/{$}"
-				}
+			serve := func(path, file string) {
 				mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Cache-Control", "no-store")
-					http.ServeFile(w, r, filepath.Join("../../wasm/target/site", file))
+					http.ServeFile(w, r, filepath.Join("../../wasm", file))
 				})
 			}
+			endpoint := "/step"
+			if consumer {
+				endpoint = "/enroll"
+				serve("/{$}", "consumer.html")
+			} else {
+				serve("/{$}", "index.html")
+				serve("/adapter.js", "adapter.js")
+				serve("/probe.js", "target/site/probe.js")
+				serve("/probe_bg.wasm", "target/site/probe_bg.wasm")
+			}
+			for _, file := range []string{"client.js", "pairing.js", "browser_check.js", "browser_check_bg.wasm"} {
+				serve("/assets/local/"+file, "target/bundle/"+file)
+				if consumer && !strings.HasSuffix(file, ".wasm") {
+					serve("/missing/"+file, "target/bundle/"+file)
+				}
+			}
 			type event struct {
+				RejectedPairings        int
 				Mode                    string
 				Key                     []int
 				Result                  string
 				Stage                   string
 				Received, Reads, Memory int
+				Partial, Rejected       bool
 			}
 			events := make(chan event, 1)
 			ack := make(chan bool, 1)
-			mux.HandleFunc("POST /step", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("POST "+endpoint, func(w http.ResponseWriter, r *http.Request) {
 				var e event
 				if r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&e) != nil {
 					http.Error(w, "invalid", 400)
@@ -278,7 +349,14 @@ func TestBrowserTransport(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-				json.NewEncoder(w).Encode(map[string]any{"offer": offer, "mode": tc.mode, "wrong": wrong})
+				node := f.region.Nodes[0]
+				json.NewEncoder(w).Encode(map[string]any{
+					"offer": offer, "mode": tc.mode, "wrong": wrong, "expected": expectedKey, "port": port,
+					"native": map[string]any{
+						"h": node.HostName, "t": node.CertName, "4": node.IPv4, "6": node.IPv6,
+						"s": node.STUNPort, "d": node.DERPPort,
+					},
+				})
 			})
 			pin := sha256.Sum256(site.Certificate().RawSubjectPublicKeyInfo)
 			browser := exec.CommandContext(ctx, chrome, "--user-data-dir="+t.TempDir(), "--disable-background-networking", "--disable-component-update", "--no-first-run", "--no-proxy-server", "--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(pin[:]), origin+"/")
@@ -348,8 +426,14 @@ func TestBrowserTransport(t *testing.T) {
 			if result.Result == "close-timeout" {
 				t.Fatal("browser WebSocket close grace expired")
 			}
+			if tc.mode == "unapproved" && result.RejectedPairings != 16 {
+				t.Fatal("missing offline pairing rejections")
+			}
 			if result.Result != tc.want || result.Mode != tc.mode {
 				t.Fatalf("unexpected browser outcome for %s", tc.mode)
+			}
+			if tc.mode == "binary" && (!result.Partial || !result.Rejected || result.Reads < 2 || result.Received != 8193) {
+				t.Fatal("missing binary progress, write rejection or full reply")
 			}
 			if tc.mode == "split" && result.Reads < 2 {
 				t.Fatal("response was not split")
@@ -363,15 +447,33 @@ func TestBrowserTransport(t *testing.T) {
 			if tc.mode == "queue" && result.Stage != "auth" {
 				t.Fatal("send budget not exercised during authentication")
 			}
+			// The browser reports close over a different connection from DERP.
+			var completedRelays int32
+			waitRelay := func() {
+				if want == 0 {
+					return
+				}
+				deadline, stop := context.WithTimeout(ctx, 2*time.Second)
+				defer stop()
+				if !relayExited(deadline, exits[completedRelays]) {
+					t.Fatalf("relay handler %d did not exit: %v", completedRelays+1, deadline.Err())
+				}
+				completedRelays++
+				if active.Load() != 0 {
+					t.Fatal("live browser relay after handler exit")
+				}
+			}
 			checkDisposed := func() {
+				waitRelay()
 				ack <- true
 				if !cleanupEvidence(next().Stage, active.Load()) {
 					t.Fatal("missing disposal or active browser relay")
 				}
 			}
 			if tc.mode == "denied" {
-				if !deniedEvidence(result.Stage, delivered.Load()) || active.Load() != 0 {
-					t.Fatal("missing native registration or live denied relay")
+				waitRelay()
+				if !deniedEvidence(result.Stage, delivered.Load()) {
+					t.Fatal("missing or duplicate native registration during denial")
 				}
 				pair("control", "0")
 				result = next()
@@ -387,8 +489,8 @@ func TestBrowserTransport(t *testing.T) {
 				first := f.data.Load()
 				finishService()
 				previous := offer
-				server, offer = startService()
-				if bytes.Equal(previous, offer) {
+				server, offer, expectedKey = startService()
+				if previous == offer {
 					t.Fatal("fresh service reused invitation")
 				}
 				ack <- true
@@ -410,13 +512,6 @@ func TestBrowserTransport(t *testing.T) {
 			ack <- true
 			finishService()
 			expected := tc.ops
-			want := int32(1)
-			switch tc.mode {
-			case "denied", "fresh":
-				want = 2
-			case "unapproved", "untrusted":
-				want = 0
-			}
 			if upgrades.Load() != want {
 				t.Fatal("wrong WSS upgrade count")
 			}

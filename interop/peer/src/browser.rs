@@ -13,13 +13,16 @@ async fn command() -> Result<String> {
 }
 
 pub async fn run(region: &str) -> Result<()> {
+    let (port, region) = region.split_once(' ').context("missing service port")?;
     let server = Server::start(ServerConfig {
         region: Some(serde_json::from_str(region)?),
         udp: UdpMode::Disabled,
         ..Default::default()
     })
     .await?;
-    let mut listener = server.listen(4433).await?;
+    let mut listener = server.listen(port.parse()?).await?;
+    let public = server.public_key().to_bytes();
+    println!("{}", serde_json::to_string(&public)?);
     println!("{}", server.address().encode());
     let mut line = command().await?;
     loop {
@@ -39,11 +42,30 @@ pub async fn run(region: &str) -> Result<()> {
                 incoming = listener.accept() => {
                     let mut stream = incoming?;
                     ensure!(mode != "denied" && operations == 0 && stream.peer_key() == key, "unexpected stream");
-                    let mut request = Vec::with_capacity(6);
-                    (&mut stream).take(6).read_to_end(&mut request).await?;
-                    ensure!(request == b"ping\n", "expected one complete request and EOF");
+                    if mode == "consumer-peer-first" {
+                        stream.shutdown().await?;
+                    }
+                    let len = if mode == "binary" { 8193 } else { 5 };
+                    let mut request = Vec::with_capacity(len + 1);
+                    (&mut stream).take((len + 1) as u64).read_to_end(&mut request).await?;
+                    ensure!(request.len() == len, "expected one complete request and EOF");
+                    if mode == "binary" {
+                        for (i, byte) in request.iter_mut().enumerate() {
+                            ensure!(*byte == (i * 37 + (i >> 8)) as u8, "binary mismatch");
+                            *byte = !*byte;
+                        }
+                    } else if mode.starts_with("consumer") {
+                        ensure!(request == [0, 255, 17, 128, 42], "binary mismatch");
+                        request.reverse();
+                    } else {
+                        ensure!(request == b"ping\n", "unexpected request");
+                    }
                     operations += 1;
+                    if mode == "consumer-peer-first" {
+                        continue;
+                    }
                     match mode {
+                        "binary" | "consumer" | "consumer-close" | "consumer-abort" => stream.write_all(&request).await?,
                         "split" => {
                             stream.write_all(b"po").await?;
                             stream.flush().await?;
@@ -53,7 +75,7 @@ pub async fn run(region: &str) -> Result<()> {
                         "truncated" | "interrupt" => stream.write_all(b"po").await?,
                         _ => stream.write_all(b"pong\n").await?,
                     }
-                    if matches!(mode,"missing-eof" | "interrupt" | "cancel-read") {
+                    if matches!(mode,"missing-eof" | "interrupt" | "cancel-read" | "consumer-close" | "consumer-abort") {
                         stream.flush().await?;
                         held = Some(stream);
                     } else { stream.shutdown().await?; }

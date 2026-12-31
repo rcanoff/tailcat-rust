@@ -7,9 +7,9 @@ use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::tcp::{self, State},
     time::Instant,
-    wire::{HardwareAddress, IpCidr, IpProtocol, Ipv6Packet},
+    wire::{HardwareAddress, IpCidr, IpProtocol, Ipv6Packet, TcpPacket},
 };
-use std::{collections::VecDeque, net::Ipv6Addr};
+use std::{collections::VecDeque, io::Read, net::Ipv6Addr};
 
 fn address(key: &[u8; 32]) -> Ipv6Addr {
     let mut ip = [0; 16];
@@ -25,13 +25,11 @@ pub struct Connection {
     handle: SocketHandle,
     local: Ipv6Addr,
     remote: Ipv6Addr,
-    sent: bool,
-    pub received: usize,
-    pub reads: usize,
-    pub done: bool,
+    graceful_close: bool,
+    tail: VecDeque<u8>,
 }
 impl Connection {
-    pub fn new(node: &[u8; 32], peer: &[u8; 32]) -> Check<Self> {
+    pub fn new(node: &[u8; 32], peer: &[u8; 32], port: u16) -> Check<Self> {
         let local = address(node);
         let remote = address(peer);
         let mut device = Packets::default();
@@ -51,7 +49,7 @@ impl Connection {
         socket
             .connect(
                 iface.context(),
-                (remote, 4433),
+                (remote, port),
                 (local, rand::random::<u16>() | 0x8000),
             )
             .map_err(|_| "connect")?;
@@ -64,10 +62,8 @@ impl Connection {
             handle,
             local,
             remote,
-            sent: false,
-            received: 0,
-            reads: 0,
-            done: false,
+            graceful_close: false,
+            tail: VecDeque::new(),
         })
     }
     pub fn input(&mut self, data: &[u8]) -> Check<()> {
@@ -87,39 +83,67 @@ impl Connection {
     }
     pub fn poll(&mut self, millis: i64) -> Check<()> {
         let now = Instant::from_millis(millis);
+        // Both a final ACK and an RST close LastAck. Only one packet can enter per poll.
+        let last_ack = self.sockets.get::<tcp::Socket>(self.handle).state() == State::LastAck;
+        let final_ack = last_ack
+            && self.device.input.as_deref().is_some_and(|packet| {
+                let ip = Ipv6Packet::new_unchecked(packet);
+                TcpPacket::new_checked(ip.payload()).is_ok_and(|tcp| tcp.ack() && !tcp.rst())
+            });
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
-        if socket.state() == State::Closed {
+        if socket.state() == State::TimeWait {
+            // Both FINs arrived. Expiry clears the receive ring, so keep its unread tail.
+            self.graceful_close = true;
+            if socket.can_recv() {
+                let mut tail = vec![0; socket.recv_queue()];
+                socket.recv_slice(&mut tail).map_err(|_| "receive")?;
+                self.tail = tail.into();
+            }
+        }
+        if socket.state() == State::Closed && !self.graceful_close {
+            if final_ack {
+                self.graceful_close = true;
+                return Ok(());
+            }
             return Err("reset");
         }
-        if !self.sent && socket.can_send() {
-            if socket.send_slice(b"ping\n").map_err(|_| "send")? != 5 {
-                return Err("send");
-            }
-            socket.close();
-            self.sent = true;
+        Ok(())
+    }
+    pub fn write(&mut self, data: &[u8]) -> Check<usize> {
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
+        match socket.state() {
+            State::SynSent => Ok(0),
+            State::Established | State::CloseWait => socket.send_slice(data).map_err(|_| "send"),
+            _ => Err("finished"),
+        }
+    }
+    pub fn finish(&mut self) -> bool {
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
+        match socket.state() {
+            State::Established | State::CloseWait => socket.close(),
+            State::FinWait2 | State::TimeWait => return true,
+            State::Closed => return self.graceful_close,
+            _ => {}
+        }
+        false
+    }
+    pub fn read(&mut self, buf: &mut [u8]) -> Check<Option<usize>> {
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.handle);
+        if buf.is_empty() {
+            return Err("empty-buffer");
+        }
+        if !self.tail.is_empty() {
+            return self.tail.read(buf).map(Some).map_err(|_| "receive");
         }
         if socket.can_recv() {
-            let mut chunk = [0; 6];
-            let n = socket.recv_slice(&mut chunk).map_err(|_| "receive")?;
-            if b"pong\n".get(self.received..self.received + n) != Some(&chunk[..n]) {
-                return Err("unexpected");
-            }
-            self.received += n;
-            self.reads += 1;
+            return socket.recv_slice(buf).map(Some).map_err(|_| "receive");
         }
-        if matches!(
-            socket.state(),
-            State::Closing | State::TimeWait | State::CloseWait | State::LastAck
-        ) && !socket.can_recv()
-        {
-            if !self.sent || self.received != 5 {
-                return Err("incomplete");
-            }
-            self.done = true;
+        match socket.state() {
+            State::Closed if self.graceful_close => Ok(Some(0)),
+            State::Closing | State::TimeWait | State::CloseWait | State::LastAck => Ok(Some(0)),
+            _ => Ok(None),
         }
-        self.iface.poll(now, &mut self.device, &mut self.sockets);
-        Ok(())
     }
     pub fn output(&mut self) -> Option<Vec<u8>> {
         self.device.output.pop_front()
@@ -164,5 +188,132 @@ impl Device for Packets {
         c.max_transmission_unit = 1280;
         c.max_burst_size = Some(8);
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Connection {
+        pub(crate) fn listen(node: &[u8; 32], peer: &[u8; 32], port: u16) -> Self {
+            let mut connection = Self::new(node, peer, port).unwrap();
+            let socket = connection.sockets.get_mut::<tcp::Socket>(connection.handle);
+            socket.abort();
+            socket.listen(port).unwrap();
+            connection
+        }
+    }
+
+    fn transfer(from: &mut Connection, to: &mut Connection) -> Check<()> {
+        while let Some(packet) = from.output() {
+            to.input(&packet)?;
+            to.poll(0)?;
+        }
+        Ok(())
+    }
+
+    fn connected() -> (Connection, Connection) {
+        let mut client = Connection::new(&[1; 32], &[2; 32], 4433).unwrap();
+        let mut peer = Connection::listen(&[2; 32], &[1; 32], 4433);
+        client.poll(0).unwrap();
+        transfer(&mut client, &mut peer).unwrap();
+        transfer(&mut peer, &mut client).unwrap();
+        transfer(&mut client, &mut peer).unwrap();
+        (client, peer)
+    }
+
+    fn finished_client() -> (Connection, Connection) {
+        let (mut client, mut peer) = connected();
+        assert!(!client.finish());
+        client.poll(0).unwrap();
+        transfer(&mut client, &mut peer).unwrap();
+        transfer(&mut peer, &mut client).unwrap();
+        assert!(client.finish());
+        (client, peer)
+    }
+
+    fn peer_first() -> (Connection, Connection) {
+        let (mut client, mut peer) = connected();
+        assert_eq!(peer.write(b"reply"), Ok(5));
+        assert!(!peer.finish());
+        peer.poll(0).unwrap();
+        transfer(&mut peer, &mut client).unwrap();
+        transfer(&mut client, &mut peer).unwrap();
+        assert!(peer.finish());
+        assert!(!client.finish());
+        assert_eq!(
+            client.sockets.get::<tcp::Socket>(client.handle).state(),
+            State::LastAck
+        );
+        (client, peer)
+    }
+
+    #[test]
+    fn drain_after_final_ack() {
+        let (mut client, mut peer) = peer_first();
+        client.poll(0).unwrap();
+        assert!(!client.finish());
+        transfer(&mut client, &mut peer).unwrap();
+        transfer(&mut peer, &mut client).unwrap();
+        assert!(client.finish());
+        assert_eq!(
+            client.sockets.get::<tcp::Socket>(client.handle).state(),
+            State::Closed
+        );
+        client.poll(1).unwrap();
+        let mut buf = [0; 2];
+        for expected in b"reply".chunks(2) {
+            assert_eq!(client.read(&mut buf), Ok(Some(expected.len())));
+            assert_eq!(&buf[..expected.len()], expected);
+        }
+        assert_eq!(client.read(&mut buf), Ok(Some(0)));
+    }
+
+    #[test]
+    fn reset_during_last_ack() {
+        let (mut client, mut peer) = peer_first();
+        peer.sockets.get_mut::<tcp::Socket>(peer.handle).abort();
+        assert_eq!(peer.poll(0), Err("reset"));
+        assert_eq!(transfer(&mut peer, &mut client), Err("reset"));
+    }
+
+    #[test]
+    fn delayed_read_after_time_wait() {
+        let (mut client, mut peer) = finished_client();
+        let reply: Vec<u8> = (0..4095).map(|n| (n % 251) as u8).collect();
+        assert_eq!(peer.write(&reply), Ok(reply.len()));
+        assert!(!peer.finish());
+        peer.poll(0).unwrap();
+        for _ in 0..4 {
+            transfer(&mut peer, &mut client).unwrap();
+            transfer(&mut client, &mut peer).unwrap();
+        }
+        let state = |c: &Connection| c.sockets.get::<tcp::Socket>(c.handle).state();
+        assert_eq!(state(&client), State::TimeWait);
+        client.poll(9_999).unwrap();
+        assert_eq!(state(&client), State::TimeWait);
+        assert_eq!(client.poll(10_001), Ok(()));
+        assert_eq!(state(&client), State::Closed);
+        client.poll(20_000).unwrap();
+        assert!(client.finish());
+        let mut buf = [0; 7];
+        for expected in reply.chunks(buf.len()) {
+            assert_eq!(client.read(&mut buf), Ok(Some(expected.len())));
+            assert_eq!(&buf[..expected.len()], expected);
+        }
+        assert_eq!(client.read(&mut buf), Ok(Some(0)));
+        assert_eq!(client.read(&mut buf), Ok(Some(0)));
+    }
+
+    #[test]
+    fn reset_after_finish_before_peer_fin() {
+        let (mut client, mut peer) = finished_client();
+        assert_eq!(peer.write(b"partial"), Ok(7));
+        peer.poll(0).unwrap();
+        transfer(&mut peer, &mut client).unwrap();
+        peer.sockets.get_mut::<tcp::Socket>(peer.handle).abort();
+        assert_eq!(peer.poll(0), Err("reset"));
+        assert_eq!(transfer(&mut peer, &mut client), Err("reset"));
     }
 }

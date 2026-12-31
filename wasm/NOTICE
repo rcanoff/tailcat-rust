@@ -1,3 +1,8 @@
+pairing.js — compact private invitation validation adapted from src/protocol.rs
+at 487f9f690801cd43b4cc6683f21c7a1e7def15cd (spullara/tailcat-rs b24e19b).
+Copyright (c) 2020 Tailscale Inc & contributors.
+BSD-3-Clause; preserve ../LICENSE and ../THIRD_PARTY_NOTICES.md.
+
 BoringTun 0.7.1 — https://github.com/cloudflare/boringtun revision 051c9d47dc9c5cb36e461b7d36dcd673820dc98b (LICENSE.md), BSD-3-Clause. Browser-only clock.patch substitutes web-time monotonic and wall clocks. Crates.io archive SHA-256 in prepare.sh. Other crates.io checksums in Cargo.lock.
 Copyright (c) 2019 Cloudflare, Inc. All rights reserved.
 

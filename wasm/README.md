@@ -1,6 +1,67 @@
-# Loopback browser transport proof (#104)
+# Local browser client (#106) and loopback proof (#104)
 
-Private test target only. Not a browser SDK or a release artifact. The native receiver links the unchanged `tailcat-rust` library. No root dependency, toolchain, trust-store or package changes are needed.
+Local only, not a release artifact. The native receiver links the unchanged `tailcat-rust` library. No root dependency, toolchain, trust-store or package changes are needed.
+
+After the environment setup below, run `sh wasm/build.sh` and
+`(cd wasm/target/bundle && shasum -a 256 -c SHA256SUMS)`. Serve this directory
+intact under any HTTPS prefix with JavaScript and `application/wasm` MIME
+types. Replace it as a unit: `SOURCE` records Git HEAD plus actual input hashes
+(including uncommitted changes); `SHA256SUMS` identifies the matching output,
+not a signature. Only `client.js` is the interface. The proof-only preflight
+build, enrollment endpoint and application framing are not part of the bundle.
+
+```js
+import { createIdentity } from './assets/local/client.js';
+
+// Host provides authenticated enrollment, independent configuration and framing.
+export async function exchange(enroll, {expected, native, approved, port}, request, consume, signal) {
+    const id = await createIdentity();
+    try {
+        const {offer, relay} = await enroll(id.publicKey);
+        const stream = id.open({offer, relay, expected, native, approved, port, signal, timeoutMs:10000});
+        for (let n = 0; n < request.length;) {
+            n += await stream.write(request.subarray(n, n + 65536));
+        }
+        await stream.finishWriting();
+        const buf = new Uint8Array(4096);
+        for (;;) {
+            const n = await stream.read(buf);
+            if (!n) return;
+            consume(buf.subarray(0, n)); // consume synchronously before reuse
+        }
+    } finally { await id.close(); }
+}
+```
+
+Enroll the 32-byte public key, never the private identity. Keep the private `tc`
+offer out of logs, storage and URLs. Pin `expected` (32 server public bytes),
+`approved` (canonical `wss://host[:port]/derp`) and `native` independently of
+the offer: `{h,t,4,6,s,d}` denotes hostname, TLS name, IPv4, IPv6, STUN and DERP
+ports for that same relay. Use empty strings/zero for absent fields. Select
+TCP port 1–65535. `open` validates synchronously; I/O waits for connection.
+
+One active stream per identity, one pending read and one write or finish.
+Use nonempty Uint8Array views up to 65536 bytes, unchanged until settlement.
+Writes return accepted bytes, reads return bytes filled or zero at EOF.
+`finishWriting()` ends only output and waits under the stream deadline for
+TCP acknowledgement of accepted bytes and FIN, even after peer EOF. This
+does not prove the peer application consumed the data. Await finish before
+closing; `close()` cancels pending work rather than flushing it.
+`budget` can lower the 65536-byte WebSocket send ceiling. The required integer
+`timeoutMs` (1–2147483647) covers the entire stream, not loading or enrollment.
+AbortSignal cancellation or `close()` rejects pending I/O; await stream close
+for the terminal status (`closed` normally, `cancelled` on abort, or
+`close-timeout` if WebSocket closure takes more than 500 ms).
+Identity close also closes its stream. No reconnect or replay. Use a fresh
+identity for a new enrollment. Errors are short strings: check MIME/path for
+`wasm-load`, pins and invitation for `policy`, TLS/subprotocol for `handshake`,
+operation ordering for `busy`/`finished`, sizes for `capacity`. Treat `deadline`,
+`cancelled`, `interrupted` and transport errors as terminal; delivery may be partial.
+
+`consumer.html` is a separate executable consumer in the Go test below.
+It checks missing Wasm, a binary reversal on 9031, a final binary write after
+peer EOF, pending read settlement and terminal close/abort status. The native
+service verifies the final bytes and EOF and counts operations to reject replay.
 
 ## Reproduce locally
 
@@ -26,15 +87,19 @@ export PATH="$tools/tools/bin:$PATH"
 export CARGO_NET_OFFLINE=true GOPROXY=off
 export TAILCAT_CHROME="$HOME/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell"
 (cd interop/go && go test -tags browser -count=1 -timeout 5m -v -run '^TestBrowserTransport$' .)
-wc -c wasm/target/site/browser_check_bg.wasm
+wc -c wasm/target/bundle/browser_check_bg.wasm
 (cd interop/go && go test -tags browser -count=1 -run '^TestBrowserEvidence$' .)
 ```
 
-The `browser` tag keeps native gates independent of local browser tooling. Require the parent and each of the 14 named subtests exactly once; `fresh` runs two exchanges. The initial Go acceptance run failed with `../../wasm/build.sh: No such file or directory`. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
+The `browser` tag keeps native gates independent of local browser tooling. Require the parent and each of the 15 original and four consumer subtests exactly once; `fresh` runs two exchanges. The initial Go acceptance run failed with `../../wasm/build.sh: No such file or directory`; the consumer import initially failed with `ERR_MODULE_NOT_FOUND`. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
+
+The private driver supplies framing. It advances writes only by the accepted count, then awaits `finishWriting()`. Reads resolve to zero at EOF after buffered bytes drain. The `binary` case offers up to 4097 bytes at once to force partial progress through 4096-byte sockets. The native test peer checks all 8193 bytes and EOF before returning their bitwise complement. The browser checks rejection of a subsequent write, every reply byte and EOF. Only observations, not stream bytes, go through `/step`.
 
 ## What the proof measures
 
-Go owns the loopback DERP fixture, private TLS front end, ephemeral browser profile, native peer and deadlines. Only the disposable browser process trusts the fresh loopback certificate's SPKI. Go validates the native invitation with the pinned Go parser and provisions the server public key and classic PSK over the private same-origin fixture channel. The browser generates its identity; the return channel carries only its public identity and test observations. The invitation is not a URL or command argument. No application request or response crosses this harness channel.
+Go owns the loopback DERP fixture, private TLS front end, ephemeral browser profile, native peer and deadlines. Only the disposable browser process trusts the fresh loopback certificate's SPKI. The private same-origin POST response carries the untouched native invitation, separately reported service public identity, fixture-approved native node and service port. The driver approves the WSS endpoint separately; its port need not match native DERP. The browser returns only its public identity and test observations. No invitation or application bytes appear in URLs or logs.
+
+`pairing.js` adapts `src/protocol.rs` at `487f9f690801cd43b4cc6683f21c7a1e7def15cd` (BSD-3-Clause, see NOTICE). It accepts a strict private subset: canonical unpadded `tc` base64url, at most 64 KiB decoded, definite compact CBOR, nonzero distinct server and discovery keys, required nonzero classic PSK, one embedded region and one exactly approved node. No region lookup, hybrid, alternate nodes or trust overrides. The caller must provision a validated native node and canonical WSS `/derp` URL independently. Requires browser Uint8Array base64 support. The `unapproved` case also requires 16 offline pairing rejections and zero contacts. The binary test failed against a listener on 8443 before port selection; it now uses 8443 while the other cases use 4433.
 
 The browser runs the RNG and clock preflight before each case. The WebAssembly endpoint performs DERP box authentication and registration, WireGuard and IPv6 TCP. The browser supplies WSS to `/derp` with `derp` negotiated. Both relay front ends terminate at the same real Tailscale DERP server. Only the endpoints see application bytes. The browser writes the example's single newline-framed request on port 4433 and half-closes. The native peer checks authenticated identity, complete request and EOF; the browser checks the exact reply and FIN. No request replay or reconnect.
 

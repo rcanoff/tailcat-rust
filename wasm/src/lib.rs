@@ -3,11 +3,15 @@ mod tcp;
 
 type Check<T> = Result<T, &'static str>;
 
+use boringtun::x25519::StaticSecret;
+#[cfg(feature = "preflight")]
 use boringtun::{
     noise::{Tunn, TunnResult},
-    x25519::{PublicKey, StaticSecret},
+    x25519::PublicKey,
 };
+#[cfg(feature = "preflight")]
 use wasm_bindgen::prelude::*;
+#[cfg(feature = "preflight")]
 use web_time::{Instant, SystemTime};
 
 fn secret() -> StaticSecret {
@@ -16,6 +20,7 @@ fn secret() -> StaticSecret {
     StaticSecret::from(bytes)
 }
 
+#[cfg(feature = "preflight")]
 #[wasm_bindgen]
 pub struct Probe {
     start: Instant,
@@ -23,6 +28,7 @@ pub struct Probe {
     tunnel: Tunn,
 }
 
+#[cfg(feature = "preflight")]
 #[wasm_bindgen]
 impl Probe {
     pub fn begin() -> Probe {

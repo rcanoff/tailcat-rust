@@ -14,6 +14,27 @@ SOURCES
 export RUSTUP_TOOLCHAIN=1.100.1
 sh prepare.sh
 cargo=$(rustup which cargo --toolchain 1.100.1)
-"$cargo" build --frozen --target-dir target/browser --release --target wasm32-unknown-unknown
-wasm-bindgen --target web --out-dir target/site target/browser/wasm32-unknown-unknown/release/browser_check.wasm
-cp adapter.js index.html target/site/
+build() {
+    "$cargo" build --frozen --target-dir target/browser --release --target wasm32-unknown-unknown "$@"
+}
+module=target/browser/wasm32-unknown-unknown/release/browser_check.wasm
+build
+out=$(mktemp -d target/bundle.XXXXXX)
+trap 'rm -rf "$out"' EXIT
+mkdir "$out/generated"
+wasm-bindgen --target web --no-typescript --out-dir "$out/generated" "$module"
+mv "$out/generated/browser_check.js" "$out/generated/browser_check_bg.wasm" "$out/"
+rm -rf "$out/generated"
+cp client.js pairing.js NOTICE LLVM-NOTICE ../LICENSE ../THIRD_PARTY_NOTICES.md ../DEPENDENCY_LICENSES.txt "$out/"
+{
+    git rev-parse HEAD
+    shasum -a 256 Cargo.toml Cargo.lock src/*.rs clock.patch prepare.sh build.sh client.js pairing.js
+} > "$out/SOURCE"
+(cd "$out" && shasum -a 256 * > SHA256SUMS)
+rm -rf target/bundle
+mv "$out" target/bundle
+
+if [ "${1:-}" = proof ]; then
+    build --features preflight
+    wasm-bindgen --target web --out-name probe --out-dir target/site "$module"
+fi
