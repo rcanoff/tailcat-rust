@@ -94,6 +94,21 @@ const hexOffer = hex => offerOf(Buffer.from(hex, 'hex'));
 const open = (offer, node = native) => pair({start:material => material.slice()},
     {offer, expected, native:node, port:80}, relay, relay);
 
+async function linearMemory() {
+    const module_or_path = await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url));
+    return (await init({module_or_path})).memory;
+}
+
+test('server close leaves no invitation in Wasm', async () => {
+    const memory = await linearMemory();
+    const server = await Server.start({relay, approved:relay, native, timeoutMs:5000});
+    let address;
+    try { address = server.address(); } finally { await server.close(); }
+    assert.equal(Buffer.from(memory.buffer).includes(address), false);
+    const raw = Buffer.from(address.slice(2), 'base64url');
+    assert.equal(Buffer.from(memory.buffer).includes(raw.subarray(77,109)), false);
+});
+
 test('private invitation corpus', async () => {
     await init({module_or_path:await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url))});
     for (const hex of [compact, explicit, compact.replace(/^a4/, 'a56179f4')]) {

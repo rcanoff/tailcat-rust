@@ -74,7 +74,15 @@ impl ApprovedNode {
         })
     }
 
-    pub fn invitation(self, identity: &Identity, psk: &mut [u8]) -> Check<String> {
+    pub fn invitation(self, identity: &Identity, psk: &mut [u8]) -> Check<JsValue> {
+        // Copy into JS before dropping the Rust allocation, not via a freed String ABI.
+        let address = Zeroizing::new(self.address(identity, psk)?);
+        Ok(JsValue::from_str(&address))
+    }
+}
+
+impl ApprovedNode {
+    fn address(self, identity: &Identity, psk: &mut [u8]) -> Check<String> {
         let key = <[u8; 32]>::try_from(&*psk).map(PresharedKey::from);
         psk.zeroize();
         ConnInfo {
@@ -90,7 +98,10 @@ impl ApprovedNode {
         .addr()
         .map_err(|_| "policy")
     }
+}
 
+#[wasm_bindgen]
+impl ApprovedNode {
     pub fn decode(self, offer: &mut [u8], material: &js_sys::Uint8Array) -> Check<u8> {
         // Avoid leaving a PSK in wasm-bindgen's freed slice transfer buffer.
         let mut output = Zeroizing::new([0; 64]);
@@ -159,7 +170,7 @@ mod tests {
             })
         };
         let mut psk = [3; 32];
-        let compact = node().invitation(&id, &mut psk).unwrap();
+        let compact = node().address(&id, &mut psk).unwrap();
         assert!(psk == [0; 32]);
         let mut explicit = URL_SAFE_NO_PAD.decode(&compact[2..]).unwrap();
         let suffix = b"\xa1\x61h\x69localhost";
