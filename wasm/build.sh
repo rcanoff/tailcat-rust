@@ -2,9 +2,11 @@
 set -eu
 cd "$(dirname "$0")"
 (cd .. && shasum -a 256 -c <<'SOURCES'
-4c246337473d1796e5bf4ecec9ecd9cb8ef1257e2d15d647f48b7f8c16704d51  src/protocol.rs
+5a9b8c25d612a937056fc0c51ed5e697f8f092f0beb73dce445a87d537946798  src/protocol.rs
+b2a44fbb077405be510843d86ce7f6827d8cc15ea30a89285fc91c646dd912d9  src/relay_map.rs
 7502341a926d7e4a2d8804ae7cac4ac6854d2d435bfb15a0bce45929dd57972a  src/derp.rs
-59bb6dbdf1c101a13b2ca38b627b3fd2ef1bd7fac32e3bfe29044e144dcf520b  src/wire.rs
+2350f34f86f00213c02051d2c052ceaac90dbc6f1af5a4818786487b8ed1b57f  src/wire.rs
+ea9f382ef1ae8f410d043bd22a63faa03710894715ac4710c53f494276cfde48  src/wire_codec.rs
 4ff6b48b31377d16d87593a04e097295ec049ccdb905b89ed37df0cf4c978bdb  src/runtime.rs
 20d79a772105d444cf52b5d1a117b445073c4d971804a84ae7b10dd64ab89135  examples/common/mod.rs
 SOURCES
