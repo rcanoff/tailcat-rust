@@ -1,0 +1,106 @@
+<!doctype html>
+<script type="module">
+import * as sdk from './client.js';
+const results = {};
+let contacts = 0;
+globalThis.WebSocket = class extends WebSocket {
+    constructor(...args) { contacts++; super(...args); }
+};
+async function test(name, run) {
+    try { await run(); results[name] = 'ok'; }
+    catch (e) { results[name] = e instanceof TypeError ? e.message : e.code ?? 'failed'; }
+}
+async function rejects(promise, code) {
+    try { await promise; } catch (e) {
+        if (e instanceof sdk.RelayError && e.code === code) return;
+        throw e;
+    }
+    throw Error('accepted');
+}
+const options = {timeoutMs:3000};
+const map = (name, opts = options) => sdk.fetchDerpMap({...opts, url:location.origin + '/map/' + name});
+let slow, fast, down, stall, zero;
+await test('valid', async () => {
+    [slow, fast, down, stall, zero] = await map('valid');
+    if (JSON.parse(fast).Nodes[0].HostName !== location.hostname) throw Error();
+    const server = await sdk.Server.start({...options, region:fast});
+    try { if (!server.address().startsWith('tc')) throw Error(); }
+    finally { await server.close(); }
+    await rejects(sdk.fetchDerpMap({...options,url:'http://' + location.host}), 'invalid-map');
+});
+const server = await sdk.Server.start({...options, region:fast});
+const identity = await sdk.createIdentity();
+const service = {port:9031, offer:server.address(), expected:server.publicKey};
+await test('open-control', async () => {
+    const stream = identity.open({...options, ...service, region:fast});
+    await stream.close();
+    if (contacts !== 1) throw Error();
+});
+async function refused(args) {
+    const before = contacts;
+    for (const start of [() => sdk.Server.start(args), () => identity.open({...service,...args})]) {
+        try { await start(); } catch (e) { if (e === 'policy') continue; throw e; }
+        throw Error('accepted');
+    }
+    if (contacts !== before) throw Error();
+}
+for (const name of ['native','relay','approved']) {
+    const {HostName:h, DERPPort:d} = JSON.parse(fast).Nodes[0];
+    const value = name === 'native' ? {h,d,t:'',4:'',6:'',s:0} : `wss://${h}/derp`;
+    await test(name, () => refused({...options, region:fast, [name]:value}));
+}
+for (const [name, region] of Object.entries({
+    float:fast.replace('"RegionID":2', '"RegionID":2.0'),
+    duplicate:fast.replace('"HostName":', '"HostName":"localhost","HostName":'),
+    whitespace:' ' + fast,
+    unknown:fast.replace('{', '{"Other":true,'),
+})) {
+    await test(name, async () => {
+        const before = contacts;
+        const checks = await Promise.allSettled([
+            refused({...options, region}),
+            rejects(sdk.fastestRegion([region],options), 'invalid-map'),
+        ]);
+        if (contacts !== before || checks.some(c => c.status !== 'fulfilled')) throw Error();
+    });
+}
+await identity.close();
+await server.close();
+await test('roundtrip', async () => {
+    for (const region of await map('stuffed')) {
+        if (await sdk.fastestRegion([region],options) !== region) throw Error();
+        const listener = await sdk.Server.start({...options, region});
+        await listener.close();
+        if (region.length > 1024) throw Error();
+    }
+});
+await test('native-shape', async () => {
+    [results.simple, results.publicShape] = await map('native');
+    if (results.publicShape.includes('CanPort80')) throw Error();
+});
+await test('zero-first', async () => {
+    if (await sdk.fastestRegion([zero,slow],options) !== slow) throw Error();
+});
+await test('zero-only', () => rejects(sdk.fastestRegion([zero],options), 'unavailable'));
+for (const name of ['malformed','oversized','non-json']) {
+    await test(name, () => rejects(map(name), 'invalid-map'));
+}
+for (const [name, other] of [['faster',slow], ['unreachable',down]]) {
+    await test(name, async () => {
+        if (await sdk.fastestRegion([other,fast],options) !== fast) throw Error();
+    });
+}
+await test('none', () => rejects(sdk.fastestRegion([down],options), 'unavailable'));
+for (const name of ['cancellation','deadline']) {
+    await test(name, async () => {
+        const controller = new AbortController();
+        const abort = name === 'cancellation';
+        const opts = {signal:controller.signal, timeoutMs:abort ? 3000 : 250};
+        const code = abort ? 'cancelled' : 'deadline';
+        const pending = Promise.all([rejects(map('stall',opts),code), rejects(sdk.fastestRegion([stall],opts),code)]);
+        if (abort) setTimeout(() => controller.abort(), 250);
+        await pending;
+    });
+}
+await fetch('/results', {method:'POST', body:JSON.stringify(results)});
+</script>

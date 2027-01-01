@@ -331,7 +331,7 @@ func TestBrowserTransport(t *testing.T) {
 				serve("/probe.js", "target/site/probe.js")
 				serve("/probe_bg.wasm", "target/site/probe_bg.wasm")
 			}
-			for _, file := range []string{"client.js", "pairing.js", "browser_check.js", "browser_check_bg.wasm"} {
+			for _, file := range []string{"client.js", "pairing.js", "regions.js", "browser_check.js", "browser_check_bg.wasm"} {
 				serve("/assets/local/"+file, "target/bundle/"+file)
 				if consumer && !strings.HasSuffix(file, ".wasm") {
 					serve("/missing/"+file, "target/bundle/"+file)
