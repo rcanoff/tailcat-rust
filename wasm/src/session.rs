@@ -170,6 +170,9 @@ impl Session {
             return Ok(());
         }
         let mut buf = [0; 2048];
+        if packet.len() > buf.len() {
+            return Err("capacity");
+        }
         let mut input = packet;
         for _ in 0..16 {
             match self.tunnel.decapsulate(None, input, &mut buf) {
@@ -472,6 +475,32 @@ mod tests {
         for n in 1..4 {
             assert_eq!(prefix(), (first + n) & 0xff_ffff);
         }
+    }
+
+    #[test]
+    fn tunnel_input_is_bounded_before_decapsulation() {
+        let browser = Identity::generate();
+        let mut peer = Peer::new(&browser);
+        let mut tcp = peer.listen(&browser, 4433);
+        let mut session = peer.open(&browser, 4433);
+        peer.settle(&mut session, &mut tcp);
+        tcp.write(b"reply").unwrap();
+        tcp.poll(0).unwrap();
+        let mut ip = tcp.output().unwrap();
+        // Pad outside the IPv6 payload, leaving room for the WireGuard header and tag.
+        ip.resize(2048 - 32, 0);
+        let mut buf = [0; 2048];
+        let TunnResult::WriteToNetwork(packet) = peer.tunnel.encapsulate(&ip, &mut buf) else {
+            panic!("peer encrypt");
+        };
+        assert_eq!(packet.len(), 2048);
+        let mut frame = peer.relayed(packet);
+        assert_eq!(session.frame(5, &frame), Ok(()));
+        // Even the ciphertext alone would exceed the destination after the 16-byte header.
+        frame.resize(32 + 16 + 2049, 0);
+        assert_eq!(session.frame(5, &frame), Err("capacity"));
+        frame.truncate(32 + 2049);
+        assert_eq!(session.frame(5, &frame), Err("capacity"));
     }
 
     #[test]

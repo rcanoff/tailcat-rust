@@ -66,7 +66,7 @@ export class Server {
                 available();
                 if (!(bytes instanceof Uint8Array) || bytes.length !== 32 || !bytes.some(Boolean)) throw 'peer';
                 if (peer && !peer.every((b,i) => b === bytes[i])) throw 'capacity';
-                peer = bytes.slice();
+                peer = new Uint8Array(bytes);
             },
             async listen(port) {
                 available();
