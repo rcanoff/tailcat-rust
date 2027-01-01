@@ -1,19 +1,29 @@
 use crate::{
-    Check,
+    Check, Error,
     protocol::{self, ConnInfo, Node, PresharedKey, Region},
     session::Identity,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::ops::Range;
 use wasm_bindgen::prelude::*;
 use zeroize::{Zeroize, Zeroizing};
 
 // Native decoding normalizes omissions and accepts indefinite CBOR. Check only
 // representation constraints here, before allocating the native value tree.
 // All containers in this subset are maps or singleton arrays of maps.
-fn compact_fields(mut bytes: &[u8]) -> Option<(u8, usize)> {
+struct Fields {
+    present: u8,
+    secret: Option<Range<usize>>,
+    region_id: bool,
+}
+
+fn compact_fields(mut bytes: &[u8]) -> Option<Fields> {
     let len = bytes.len();
-    let mut secret = None;
-    let mut present = 0;
+    let mut found = Fields {
+        present: 0,
+        secret: None,
+        region_id: false,
+    };
     let mut fields = 0;
     while let Some((&head, rest)) = bytes.split_first() {
         bytes = rest;
@@ -30,19 +40,24 @@ fn compact_fields(mut bytes: &[u8]) -> Option<(u8, usize)> {
         bytes = rest;
         match name {
             b'p' | b'k' | b'q' | b'y' | b'r' | b'N' => (),
-            _ => present |= 1 << b"ht46sd".iter().position(|&n| n == name)?,
+            b'i' => found.region_id = true,
+            _ => found.present |= 1 << b"ht46sd".iter().position(|&n| n == name)?,
         }
         let (&value, rest) = bytes.split_first()?;
         bytes = rest;
         match value {
-            0x81 | 0xf4 | 0x20 | 0..=23 => (),
+            0x81 | 0xf4 | 0xf5 | 0x20 | 0..=23 => (),
             0x18 if *bytes.first()? >= 24 => bytes = &bytes[1..],
             0x19 if *bytes.first()? != 0 => bytes = bytes.get(2..)?,
+            // Hybrid PSKs are 16 bytes; the shared parser refuses them elsewhere.
+            0x50 if name == b'q' => bytes = take_secret(&mut found.secret, len, bytes, 16)?,
             0x58 if *bytes.first()? == 32 => {
-                if name == b'q' && secret.replace(len - bytes.len() + 1).is_some() {
-                    return None;
-                }
-                bytes = bytes.get(33..)?;
+                bytes = &bytes[1..];
+                bytes = if name == b'q' {
+                    take_secret(&mut found.secret, len, bytes, 32)?
+                } else {
+                    bytes.get(32..)?
+                };
             }
             0x60..=0x77 => bytes = bytes.get(usize::from(value - 0x60)..)?,
             0x78 if *bytes.first()? >= 24 => bytes = bytes.get(1 + usize::from(bytes[0])..)?,
@@ -53,7 +68,89 @@ fn compact_fields(mut bytes: &[u8]) -> Option<(u8, usize)> {
             _ => return None,
         }
     }
-    Some((present, secret?))
+    Some(found)
+}
+
+fn take_secret<'a>(
+    secret: &mut Option<Range<usize>>,
+    len: usize,
+    bytes: &'a [u8],
+    size: usize,
+) -> Option<&'a [u8]> {
+    let start = len - bytes.len();
+    let rest = bytes.get(size..)?;
+    secret
+        .replace(start..start + size)
+        .is_none()
+        .then_some(rest)
+}
+
+// Checks everything except approval, so a result names a server but does not
+// make it trusted. Overwrites the PSK in the offer text and copies both keys out.
+fn parse(offer: &mut [u8], material: &mut [u8; 64]) -> Check<(u8, Region)> {
+    let (fields, info) = decode(offer, material)?;
+    let disco = info.server_disco_public.ok_or("offer")?;
+    if info.server_public == [0; 32] || disco == [0; 32] || disco == info.server_public {
+        return Err("offer");
+    }
+    if info.preshared_key.is_none() {
+        return Err("psk");
+    }
+    if material[32..] == [0; 32] || fields.region_id {
+        return Err("offer");
+    }
+    let [region] = <[Region; 1]>::try_from(info.region).map_err(|_| "offer")?;
+    if region.nodes.len() != 1 {
+        return Err("offer");
+    }
+    material[..32].copy_from_slice(&info.server_public);
+    Ok((fields.present, region))
+}
+
+fn decode(offer: &mut [u8], material: &mut [u8; 64]) -> Check<(Fields, ConnInfo)> {
+    let body = offer.strip_prefix(b"tc").ok_or("offer")?;
+    if body.len() > (65536usize * 4).div_ceil(3) {
+        return Err("offer");
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    URL_SAFE_NO_PAD
+        .decode_vec(body, &mut bytes)
+        .map_err(|_| "offer")?;
+    let fields = compact_fields(&bytes).ok_or("offer")?;
+    // Keep q out of CBOR scratch space and by-value ConnInfo moves. The
+    // shared parser still checks the complete structure, including q.
+    if let Some(range) = fields.secret.clone() {
+        let secret = &mut bytes[range];
+        material[32..32 + secret.len()].copy_from_slice(secret);
+        secret.zeroize();
+        URL_SAFE_NO_PAD
+            .encode_slice(&*bytes, &mut offer[2..])
+            .map_err(|_| "offer")?;
+    }
+    drop(bytes);
+    let text = std::str::from_utf8(offer).map_err(|_| "offer")?;
+    let info = protocol::parse_addr(text).map_err(|e| match e.downcast_ref() {
+        Some(Error::UnsupportedHybrid) => "hybrid",
+        _ => "offer",
+    })?;
+    Ok((fields, info))
+}
+
+fn inspect(offer: &mut [u8]) -> Check<[u8; 32]> {
+    let mut material = Zeroizing::new([0; 64]);
+    let result = parse(offer, &mut material);
+    offer.zeroize();
+    let (_, region) = result?;
+    region.validate().map_err(|_| "offer")?;
+    let mut key = [0; 32];
+    key.copy_from_slice(&material[..32]);
+    Ok(key)
+}
+
+/// Returns the server key an invitation names. The key is not yet trusted.
+#[wasm_bindgen]
+pub fn validate_invitation(offer: &mut [u8]) -> Check<Vec<u8>> {
+    inspect(offer).map(|key| key.to_vec())
 }
 
 #[wasm_bindgen]
@@ -114,57 +211,30 @@ impl ApprovedNode {
         let mut output = Zeroizing::new([0; 64]);
         let result = self.validate(offer, &mut output);
         offer.zeroize();
-        if result.is_some() && material.length() == 64 {
-            material.copy_from(&output[..]);
-        } else {
+        let present = result?;
+        if material.length() != 64 {
             return Err("policy");
         }
-        result.ok_or("policy")
+        material.copy_from(&output[..]);
+        Ok(present)
     }
 }
 
 impl ApprovedNode {
-    fn validate(&self, offer: &mut [u8], material: &mut [u8; 64]) -> Option<u8> {
-        let text = std::str::from_utf8(offer).ok()?;
-        let body = text.strip_prefix("tc")?;
-        if body.len() > (65536usize * 4).div_ceil(3) {
-            return None;
-        }
-        let mut bytes = Zeroizing::new(Vec::new());
-        URL_SAFE_NO_PAD.decode_vec(body, &mut bytes).ok()?;
-        let (present, offset) = compact_fields(&bytes)?;
-        // Keep q out of CBOR scratch space and by-value ConnInfo moves. The
-        // shared parser still checks the complete structure, including q.
-        let secret = &mut bytes[offset..offset + 32];
-        material[32..].copy_from_slice(secret);
-        secret.zeroize();
-        URL_SAFE_NO_PAD.encode_slice(&*bytes, &mut offer[2..]).ok()?;
-        drop(bytes);
-        let info = protocol::parse_addr(std::str::from_utf8(offer).ok()?).ok()?;
-        let [region] = info.region.as_slice() else {
-            return None;
-        };
-        let [node] = region.nodes.as_slice() else {
-            return None;
-        };
+    fn validate(&self, offer: &mut [u8], material: &mut [u8; 64]) -> Check<u8> {
+        let (present, region) = parse(offer, material)?;
+        let node = &region.nodes[0];
         let approved = &self.0;
-        let disco = info.server_disco_public?;
-        info.preshared_key.as_ref()?;
-        if info.server_public == [0; 32]
-            || disco == [0; 32]
-            || disco == info.server_public
-            || material[32..] == [0; 32]
-            || node.host_name != approved.host_name
+        if node.host_name != approved.host_name
             || node.cert_name != approved.cert_name
             || node.ipv4 != approved.ipv4
             || node.ipv6 != approved.ipv6
             || node.stun_port != approved.stun_port
             || node.derp_port != approved.derp_port
         {
-            return None;
+            return Err("unapproved");
         }
-        material[..32].copy_from_slice(&info.server_public);
-        Some(present)
+        Ok(present)
     }
 }
 
@@ -196,8 +266,75 @@ mod tests {
             assert!(address.peer_key() == id.0.public_key());
             let mut material = [0; 64];
             let mut encoded = offer.into_bytes();
-            assert!(node().validate(&mut encoded, &mut material).is_some());
+            assert!(node().validate(&mut encoded, &mut material).is_ok());
             assert!(material[..32] == id.0.public() && material[32..] == [3; 32]);
         }
+    }
+
+    const COMPACT: &str = concat!(
+        "a4617058200101010101010101010101010101010101010101010101010101010101010101",
+        "616b58200202020202020202020202020202020202020202020202020202020202020202",
+        "617158200303030303030303030303030303030303030303030303030303030303030303",
+        "617281a1614e81a16168696c6f63616c686f7374"
+    );
+
+    fn offer(hex: &str) -> Vec<u8> {
+        format!("tc{}", URL_SAFE_NO_PAD.encode(hex::decode(hex).unwrap())).into_bytes()
+    }
+
+    #[test]
+    fn inspect_classifies_go_invitations() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../interop/fixtures/addresses.json")).unwrap();
+        let id = protocol::Identity::from_secret([0x40; 32]).unwrap();
+        for case in cases {
+            let expected = match case["Name"].as_str().unwrap() {
+                "embedded" => Ok(id.public()),
+                "region-id" => Err("offer"),
+                "no-psk" => Err("psk"),
+                "hybrid" | "hybrid-no-psk" => Err("hybrid"),
+                name => panic!("unclassified fixture {name}"),
+            };
+            let mut text = case["Go"].as_str().unwrap().as_bytes().to_vec();
+            assert_eq!(inspect(&mut text), expected, "{}", case["Name"]);
+            assert!(text.iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn inspect_rejects_malformed_invitations() {
+        assert_eq!(inspect(&mut offer(COMPACT)), Ok([1; 32]));
+        let key = |n: &str| n.repeat(32);
+        let hybrid = COMPACT.replacen("a4", "a5", 1) + "6179f5";
+        assert_eq!(inspect(&mut offer(&hybrid)), Err("hybrid"));
+        for bad in [
+            COMPACT.to_owned() + "00",
+            hybrid.clone() + "00",
+            hybrid.replacen("a5", "a6", 1) + "6179f5",
+            COMPACT.replacen("a4", "a5", 1) + "616900",
+            COMPACT.replace("617158", "617150"),
+            COMPACT.replace(&key("02"), &key("01")),
+            COMPACT.replace(&key("01"), &key("00")),
+            COMPACT.replace(&key("02"), &key("00")),
+            COMPACT.replace(&key("03"), &key("00")),
+            COMPACT.replace("a16168696c6f63616c686f7374", "a0"),
+            COMPACT.replace("6c6f63616c", "6c6f20616c"),
+            COMPACT.replace("a161686", "a26178f561686"),
+        ] {
+            assert_eq!(inspect(&mut offer(&bad)), Err("offer"));
+        }
+        for bad in ["", "tc", "xx", "tc=", "tc++//"] {
+            assert_eq!(inspect(&mut bad.as_bytes().to_vec()), Err("offer"));
+        }
+    }
+
+    #[test]
+    fn validate_refuses_an_unapproved_node() {
+        let node = Node {
+            host_name: "other".into(),
+            ..Node::default()
+        };
+        let result = ApprovedNode(node).validate(&mut offer(COMPACT), &mut [0; 64]);
+        assert_eq!(result, Err("unapproved"));
     }
 }

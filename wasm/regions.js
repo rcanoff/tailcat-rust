@@ -63,13 +63,12 @@ function parseRegion(text, check) {
 // The independently selected region replaces the three explicit relay pins.
 export function regionPolicy(region, relay, approved, native) {
     if (region === undefined) return {relay, approved, native};
-    try {
-        requireValid(native === undefined);
-        const selected = parseRegion(region);
-        requireValid((relay === undefined || relay === selected.relay) &&
-            (approved === undefined || approved === selected.relay));
-        return {native:selected.native, relay:selected.relay, approved:selected.relay};
-    } catch { throw 'policy'; }
+    if (native !== undefined) throw 'policy';
+    let selected;
+    try { selected = parseRegion(region); } catch { throw 'region'; }
+    if ((relay !== undefined && relay !== selected.relay) ||
+        (approved !== undefined && approved !== selected.relay)) throw 'policy';
+    return {native:selected.native, relay:selected.relay, approved:selected.relay};
 }
 
 async function bounded({signal, timeoutMs = 10000}, run) {

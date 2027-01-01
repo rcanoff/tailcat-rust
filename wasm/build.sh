@@ -17,18 +17,18 @@ cargo=$(rustup which cargo --toolchain 1.100.1)
 build() {
     "$cargo" build --frozen --target-dir target/browser --release --target wasm32-unknown-unknown "$@"
 }
-module=target/browser/wasm32-unknown-unknown/release/browser_check.wasm
+module=target/browser/wasm32-unknown-unknown/release/tailcat_wasm.wasm
 build
 out=$(mktemp -d target/bundle.XXXXXX)
 trap 'rm -rf "$out"' EXIT
 mkdir "$out/generated"
-wasm-bindgen --target web --no-typescript --out-dir "$out/generated" "$module"
-mv "$out/generated/browser_check.js" "$out/generated/browser_check_bg.wasm" "$out/"
+wasm-bindgen --target web --no-typescript --out-name tailcat --out-dir "$out/generated" "$module"
+mv "$out/generated/tailcat.js" "$out/generated/tailcat_bg.wasm" "$out/"
 rm -rf "$out/generated"
-cp client.js pairing.js regions.js NOTICE LLVM-NOTICE ../LICENSE ../THIRD_PARTY_NOTICES.md ../DEPENDENCY_LICENSES.txt "$out/"
+cp index.mjs index.d.mts pairing.js regions.js errors.mjs NOTICE LLVM-NOTICE ../LICENSE ../THIRD_PARTY_NOTICES.md ../DEPENDENCY_LICENSES.txt "$out/"
 {
     git rev-parse HEAD
-    shasum -a 256 Cargo.toml Cargo.lock src/*.rs clock.patch prepare.sh build.sh client.js pairing.js regions.js
+    shasum -a 256 Cargo.toml Cargo.lock src/*.rs clock.patch prepare.sh build.sh index.mjs index.d.mts pairing.js regions.js errors.mjs
 } > "$out/SOURCE"
 (cd "$out" && shasum -a 256 * > SHA256SUMS)
 rm -rf target/bundle

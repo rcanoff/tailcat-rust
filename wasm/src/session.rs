@@ -22,6 +22,18 @@ impl Identity {
     pub fn generate() -> Self {
         Self(protocol::Identity::generate(), Cell::new(rand::random()))
     }
+    pub fn from_secret(bytes: &mut [u8]) -> Check<Self> {
+        let key = bytes
+            .try_into()
+            .map_err(|_| "peer")
+            .and_then(|secret| protocol::Identity::from_secret(secret).map_err(|_| "peer"));
+        bytes.fill(0);
+        key.map(|key| Self(key, Cell::new(rand::random())))
+    }
+    pub fn export_secret(&self) -> js_sys::Uint8Array {
+        let secret = zeroize::Zeroizing::new(self.0.export_secret());
+        js_sys::Uint8Array::from(&secret[..])
+    }
     pub fn public(&self) -> Vec<u8> {
         self.0.public().to_vec()
     }
@@ -33,15 +45,15 @@ impl Identity {
         material.fill(0);
         session
     }
-    pub fn start(&self, offer: &mut [u8], port: u16) -> Check<Session> {
-        let session = self.session(offer, port, false);
+    pub fn start(&self, offer: &mut [u8]) -> Check<Session> {
+        let session = self.session(offer, 0, false);
         offer.fill(0);
         session
     }
 }
 impl Identity {
     fn session(&self, offer: &[u8], port: u16, listening: bool) -> Check<Session> {
-        if offer.len() != 64 || port == 0 {
+        if offer.len() != 64 || (listening && port == 0) {
             return Err("offer");
         }
         let peer = PeerKey::from_bytes(offer[..32].try_into().unwrap()).map_err(|_| "offer")?;
@@ -71,14 +83,9 @@ impl Identity {
             listening,
             peer: peer.to_bytes(),
             port,
-            tunnel: Tunn::new(
-                secret,
-                peer.to_bytes().into(),
-                Some(psk.0),
-                (!listening).then_some(25),
-                index & 0xff_ffff,
-                None,
-            ),
+            index: index & 0xff_ffff,
+            psk,
+            tunnel: None,
             phase: Phase::Greeting,
             output: VecDeque::new(),
             start: Instant::now(),
@@ -90,6 +97,7 @@ impl Identity {
 enum Phase {
     Greeting,
     Auth([u8; 32]),
+    Idle,
     Register,
     Connected,
 }
@@ -101,7 +109,9 @@ pub struct Session {
     peer: [u8; 32],
     port: u16,
     listening: bool,
-    tunnel: Tunn,
+    index: u32,
+    psk: PresharedKey,
+    tunnel: Option<Tunn>,
     phase: Phase,
     output: VecDeque<Vec<u8>>,
     start: Instant,
@@ -133,6 +143,22 @@ impl Session {
         body.extend_from_slice(packet);
         self.enqueue(4, &body)
     }
+    // BoringTun starts its handshake expiry clock at construction. An idle
+    // relay or listener must not spend that budget before a peer registers.
+    fn registered(&mut self, tcp: Connection) {
+        self.tunnel = Some(Tunn::new(
+            StaticSecret::from(self.key.export_secret()),
+            self.peer.into(),
+            Some(self.psk.0),
+            (!self.listening).then_some(25),
+            self.index,
+            None,
+        ));
+        self.psk.0.fill(0);
+        self.tcp = Some(tcp);
+        self.phase = Phase::Connected;
+    }
+
     fn network(&mut self, packet: &[u8]) -> Check<()> {
         if self.listening && packet[32..].starts_with(b"meow\x01") && packet.len() >= 101 {
             let Some((sender, _)) = protocol::parse_meow_ping(&packet[32..]) else {
@@ -149,8 +175,7 @@ impl Session {
                 };
             }
             if matches!(self.phase, Phase::Register) {
-                self.tcp = Some(Connection::listen(&self.node, &self.peer, self.port)?);
-                self.phase = Phase::Connected;
+                self.registered(Connection::listen(&self.node, &self.peer, self.port)?);
             }
             return self.send(&protocol::encode_meowed());
         }
@@ -160,8 +185,7 @@ impl Session {
         let packet = &packet[32..];
         if matches!(self.phase, Phase::Register) {
             if !self.listening && packet.len() == 5 && protocol::is_meowed_packet(packet) {
-                self.tcp = Some(Connection::new(&self.node, &self.peer, self.port)?);
-                self.phase = Phase::Connected;
+                self.registered(Connection::new(&self.node, &self.peer, self.port)?);
             }
             return Ok(());
         }
@@ -177,7 +201,12 @@ impl Session {
         }
         let mut input = packet;
         for _ in 0..16 {
-            match self.tunnel.decapsulate(None, input, &mut buf) {
+            match self
+                .tunnel
+                .as_mut()
+                .ok_or("state")?
+                .decapsulate(None, input, &mut buf)
+            {
                 TunnResult::WriteToNetwork(frame) => self.send(frame)?,
                 TunnResult::WriteToTunnelV6(ip, _) => {
                     return self.tcp.as_mut().ok_or("state")?.input(ip);
@@ -219,16 +248,27 @@ impl Session {
                 let info = wire::open_box(&self.key.0, remote, body).map_err(|_| "auth")?;
                 let _: serde_json::Value = serde_json::from_slice(&info).map_err(|_| "auth")?;
                 self.enqueue(7, &[1])?;
-                if !self.listening {
-                    self.send(&protocol::encode_meow_ping(&self.node, &self.disco))?;
-                }
-                self.phase = Phase::Register;
+                self.phase = if self.listening {
+                    Phase::Register
+                } else {
+                    Phase::Idle
+                };
             }
+            (Phase::Idle, 5) if body.len() >= 32 => (),
             (Phase::Register | Phase::Connected, 5) if body.len() >= 32 => self.network(body)?,
             (_, 0x12) if body.len() == 8 => self.enqueue(0x13, body)?,
-            (_, 6) | (Phase::Connected | Phase::Register, 8 | 0x14) => (),
+            (_, 6) | (Phase::Idle | Phase::Connected | Phase::Register, 8 | 0x14) => (),
             _ => return Err("derp"),
         }
+        Ok(())
+    }
+    pub fn dial(&mut self, port: u32) -> Check<()> {
+        if !matches!(self.phase, Phase::Idle) {
+            return Err("capacity");
+        }
+        self.port = u16::try_from(port).ok().filter(|&p| p != 0).ok_or("port")?;
+        self.send(&protocol::encode_meow_ping(&self.node, &self.disco))?;
+        self.phase = Phase::Register;
         Ok(())
     }
     pub fn tick(&mut self) -> Check<()> {
@@ -238,13 +278,18 @@ impl Session {
         tcp.poll(self.start.elapsed().as_millis() as i64)?;
         let mut buf = [0; 2048];
         while let Some(ip) = self.tcp.as_mut().and_then(Connection::output) {
-            match self.tunnel.encapsulate(&ip, &mut buf) {
+            match self
+                .tunnel
+                .as_mut()
+                .ok_or("state")?
+                .encapsulate(&ip, &mut buf)
+            {
                 TunnResult::WriteToNetwork(packet) => self.send(packet)?,
                 TunnResult::Done => (),
                 _ => return Err("encrypt"),
             }
         }
-        match self.tunnel.update_timers(&mut buf) {
+        match self.tunnel.as_mut().ok_or("state")?.update_timers(&mut buf) {
             TunnResult::WriteToNetwork(packet) => self.send(packet)?,
             TunnResult::Done => (),
             _ => return Err("timer"),
@@ -258,10 +303,13 @@ impl Session {
         match self.phase {
             Phase::Greeting => "greeting",
             Phase::Auth(_) => "auth",
-            Phase::Connected
-                if self.listening && self.tcp.as_ref().is_some_and(Connection::accepted) =>
-            {
-                "accepted"
+            Phase::Idle => "idle",
+            Phase::Connected if self.tcp.as_ref().is_some_and(Connection::accepted) => {
+                if self.listening {
+                    "accepted"
+                } else {
+                    "established"
+                }
             }
             Phase::Register => "register",
             Phase::Connected => "tcp",
@@ -313,8 +361,10 @@ mod tests {
         fn open(&self, browser: &Identity, port: u16) -> Session {
             let mut offer = self.public().to_vec();
             offer.extend_from_slice(&self.psk);
-            let mut session = browser.start(&mut offer, port).unwrap();
+            let mut session = browser.start(&mut offer).unwrap();
             Self::authenticate(&mut session);
+            session.dial(port.into()).unwrap();
+            assert_eq!(session.drain().unwrap()[0], 4);
             session.frame(5, &self.relayed(b"meow\x02")).unwrap();
             assert_eq!(session.stage(), "tcp");
             session
@@ -329,7 +379,14 @@ mod tests {
             let mut info = nonce.to_vec();
             info.extend(cipher.encrypt(&nonce, &b"{}"[..]).unwrap());
             session.frame(3, &info).unwrap();
-            while session.drain().is_some() {}
+            assert_eq!(session.drain().unwrap()[0], 2);
+            assert_eq!(session.drain().unwrap()[0], 7);
+        }
+        fn idle(&self, browser: &Identity) -> Session {
+            let mut offer = [self.public(), self.psk].concat();
+            let mut session = browser.start(&mut offer).unwrap();
+            Self::authenticate(&mut session);
+            session
         }
         fn relayed(&self, packet: &[u8]) -> Vec<u8> {
             let mut body = self.public().to_vec();
@@ -382,6 +439,83 @@ mod tests {
             }
             sent
         }
+    }
+    #[test]
+    fn authenticated_idle_is_silent() {
+        let browser = Identity::generate();
+        let mut session = Peer::new(&browser).idle(&browser);
+        session.tick().unwrap();
+        assert!(session.drain().is_none());
+        assert_eq!(session.stage(), "idle");
+    }
+
+    #[test]
+    fn idle_ignores_peer_frames() {
+        let browser = Identity::generate();
+        let peer = Peer::new(&browser);
+        let mut session = peer.idle(&browser);
+        for packet in [
+            &b"meow\x02"[..],
+            &protocol::encode_meow_ping(&peer.public(), &[1; 32]),
+            &[1; 148],
+            b"discovery",
+        ] {
+            session.frame(5, &peer.relayed(packet)).unwrap();
+            assert_eq!(session.stage(), "idle");
+            assert!(session.drain().is_none());
+        }
+    }
+
+    #[test]
+    fn dial_registers_once() {
+        let browser = Identity::generate();
+        let mut session = Peer::new(&browser).idle(&browser);
+        session.dial(65535).unwrap();
+        let frame = session.drain().unwrap();
+        assert_eq!(&frame[37..42], b"meow\x01");
+        assert_eq!(session.dial(1), Err("capacity"));
+        assert!(session.drain().is_none());
+    }
+
+    #[test]
+    fn invalid_dial_is_silent() {
+        let browser = Identity::generate();
+        let mut session = Peer::new(&browser).idle(&browser);
+        for port in [0, 65536, u32::MAX] {
+            assert_eq!(session.dial(port), Err("port"));
+            assert!(session.drain().is_none());
+        }
+    }
+
+    #[test]
+    fn dial_requires_tcp_handshake() {
+        let browser = Identity::generate();
+        let mut peer = Peer::new(&browser);
+        let mut session = peer.open(&browser, 4433);
+        session.tick().unwrap();
+        assert_eq!(session.stage(), "tcp");
+        peer.settle(&mut session, &mut peer.listen(&browser, 4433));
+        assert_eq!(session.stage(), "established");
+    }
+
+    #[test]
+    fn dial_reset_before_establishment() {
+        let browser = Identity::generate();
+        let mut peer = Peer::new(&browser);
+        let mut session = peer.open(&browser, 4433);
+        let mut wrong = peer.listen(&browser, 4434);
+        for _ in 0..8 {
+            if session.tick() == Err("reset") {
+                assert_eq!(session.stage(), "tcp");
+                return;
+            }
+            let mut replies = peer.input(&mut session, &mut wrong).unwrap();
+            replies.extend(peer.output(&mut wrong));
+            for packet in replies {
+                session.frame(5, &packet).unwrap();
+            }
+        }
+        panic!("no reset");
     }
 
     #[test]

@@ -65,7 +65,7 @@ func browserTLS(t *testing.T, h http.Handler, contacts *atomic.Int32) *httptest.
 }
 
 func TestBrowserEvidence(t *testing.T) {
-	if deniedEvidence("register", 0) {
+	if deniedEvidence("dial", 0) {
 		t.Fatal("queued but dropped ping passed denial")
 	}
 	if cleanupEvidence("complete", 0) || cleanupEvidence("disposed", 1) {
@@ -104,7 +104,7 @@ func relayExited(ctx context.Context, exited <-chan struct{}) bool {
 }
 
 func deniedEvidence(stage string, delivered int32) bool {
-	return stage == "register" && delivered == 1
+	return stage == "dial" && delivered == 1
 }
 
 func cleanupEvidence(stage string, active int32) bool {
@@ -160,30 +160,37 @@ func TestBrowserTransport(t *testing.T) {
 		ops        int
 	}{
 		{"control", "complete", 1},
-		{"denied", "deadline", 1}, // Same invitation, then enroll and run one control.
-		{"unapproved", "policy", 0},
-		{"untrusted", "handshake", 0},
-		{"protocol", "handshake", 0},
+		{"denied", "ERR_TAILCAT_TIMED_OUT", 1}, // Same invitation, then enroll and run one control.
+		{"unapproved", "ERR_TAILCAT_UNAPPROVED_RELAY", 0},
+		{"untrusted", "ERR_TAILCAT_RELAY_UNAVAILABLE", 0},
+		{"protocol", "ERR_TAILCAT_RELAY_UNAVAILABLE", 0},
 		{"split", "complete", 1},
 		{"binary", "complete", 1},
 		{"truncated", "incomplete", 1},
-		{"missing-eof", "deadline", 1},
-		{"interrupt", "interrupted", 1},
-		{"cancel", "cancelled", 0},
-		{"cancel-read", "cancelled", 1},
-		{"stall", "deadline", 0},
-		{"queue", "capacity", 0},
+		{"missing-eof", "ERR_TAILCAT_TIMED_OUT", 1},
+		{"read-timeout", "ERR_TAILCAT_TIMED_OUT", 1},
+		{"interrupt", "ERR_TAILCAT_IO", 1},
+		{"cancel", "ABORT_ERR", 0},
+		{"cancel-read", "ABORT_ERR", 1},
+		{"stall", "ERR_TAILCAT_TIMED_OUT", 0},
+		{"queue", "ERR_TAILCAT_CAPACITY", 0},
 		{"fresh", "complete", 1},
+		{"expected-omitted", "complete", 1},
+		{"expected-enforced", "ERR_TAILCAT_INVALID_KEY", 0},
+		{"idle-close", "complete", 0},
+		{"dial-invalid", "complete", 0},
 		{"consumer", "complete", 1},
 		{"consumer-peer-first", "complete", 1},
-		{"consumer-close", "closed", 1},
-		{"consumer-abort", "cancelled", 1},
+		{"consumer-close", "ERR_TAILCAT_CLOSED", 1},
+		{"consumer-abort", "ABORT_ERR", 1},
 		{"accept-native", "complete", 2},
 		{"accept-browser", "complete", 2},
-		{"accept-unlisted", "denied", 0},
+		{"accept-unlisted", "ERR_TAILCAT_PERMISSION_DENIED", 0},
 		{"accept-psk", "tunnel", 0},
+		{"accept-revoke-pending", "ERR_TAILCAT_PERMISSION_DENIED", 0},
+		{"accept-revoke-active", "ERR_TAILCAT_PERMISSION_DENIED", 1},
 	}
-	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof interrupt cancel cancel-read stall queue fresh consumer consumer-peer-first consumer-close consumer-abort accept-native accept-browser accept-unlisted accept-psk")
+	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof read-timeout interrupt cancel cancel-read stall queue fresh expected-omitted expected-enforced idle-close dial-invalid consumer consumer-peer-first consumer-close consumer-abort accept-native accept-browser accept-unlisted accept-psk accept-revoke-pending accept-revoke-active")
 	completed := make(map[string]int)
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -252,9 +259,9 @@ func TestBrowserTransport(t *testing.T) {
 			switch tc.mode {
 			case "accept-browser":
 				want = 4
-			case "denied", "fresh", "accept-native", "accept-unlisted", "accept-psk":
+			case "denied", "fresh", "accept-native", "accept-unlisted", "accept-psk", "accept-revoke-active":
 				want = 2
-			case "unapproved", "untrusted":
+			case "unapproved", "untrusted", "expected-enforced":
 				want = 0
 			}
 			var upgrades, active, contacts atomic.Int32
@@ -331,7 +338,7 @@ func TestBrowserTransport(t *testing.T) {
 				serve("/probe.js", "target/site/probe.js")
 				serve("/probe_bg.wasm", "target/site/probe_bg.wasm")
 			}
-			for _, file := range []string{"client.js", "pairing.js", "regions.js", "browser_check.js", "browser_check_bg.wasm"} {
+			for _, file := range []string{"index.mjs", "errors.mjs", "pairing.js", "regions.js", "tailcat.js", "tailcat_bg.wasm"} {
 				serve("/assets/local/"+file, "target/bundle/"+file)
 				if consumer && !strings.HasSuffix(file, ".wasm") {
 					serve("/missing/"+file, "target/bundle/"+file)
@@ -339,6 +346,7 @@ func TestBrowserTransport(t *testing.T) {
 			}
 			type event struct {
 				RejectedPairings        int
+				RejectedPorts           int
 				Invitation              string
 				Mode                    string
 				Key                     []int
@@ -452,6 +460,12 @@ func TestBrowserTransport(t *testing.T) {
 				deniedKey.Store(&key)
 			}
 			pair := func(mode string, previous string) {
+				switch mode {
+				case "read-timeout":
+					mode = "missing-eof" // The service replies, then holds the stream open.
+				case "expected-omitted", "expected-enforced", "idle-close", "dial-invalid":
+					mode = "control"
+				}
 				if _, err := fmt.Fprintf(server.in, "%s %s\n", mode, pub); err != nil {
 					t.Fatal(err)
 				}
@@ -478,14 +492,14 @@ func TestBrowserTransport(t *testing.T) {
 				ack <- true
 			}
 			result := next()
-			if result.Result == "close-timeout" {
-				t.Fatal("browser WebSocket close grace expired")
-			}
-			if tc.mode == "unapproved" && result.RejectedPairings != 16 {
+			if tc.mode == "unapproved" && result.RejectedPairings != 13 {
 				t.Fatal("missing offline pairing rejections")
 			}
+			if (tc.mode == "control" || tc.mode == "dial-invalid") && result.RejectedPorts != 3 {
+				t.Fatal("missing port rejections")
+			}
 			if result.Result != tc.want || result.Mode != tc.mode {
-				t.Fatalf("unexpected browser outcome for %s", tc.mode)
+				t.Fatalf("unexpected browser outcome %q at %q", result.Result, result.Stage)
 			}
 			if tc.mode == "binary" && (!result.Partial || !result.Rejected || result.Reads < 2 || result.Received != 8193) {
 				t.Fatal("missing binary progress, write rejection or full reply")
@@ -493,13 +507,13 @@ func TestBrowserTransport(t *testing.T) {
 			if tc.mode == "split" && result.Reads < 2 {
 				t.Fatal("response was not split")
 			}
-			if (tc.mode == "missing-eof" || tc.mode == "cancel-read") && result.Received != 5 {
+			if (tc.mode == "missing-eof" || tc.mode == "read-timeout" || tc.mode == "cancel-read") && result.Received != 5 {
 				t.Fatal("did not receive complete bytes before waiting for EOF")
 			}
 			if tc.mode == "truncated" && result.Received != 2 {
 				t.Fatal("missing truncated bytes")
 			}
-			if tc.mode == "queue" && result.Stage != "auth" {
+			if tc.mode == "queue" && result.Stage != "connect" {
 				t.Fatal("send budget not exercised during authentication")
 			}
 			// The browser reports close over a different connection from DERP.

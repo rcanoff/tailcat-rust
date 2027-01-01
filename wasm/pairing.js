@@ -1,13 +1,27 @@
-import {ApprovedNode} from './browser_check.js';
+import {ApprovedNode, validate_invitation} from './tailcat.js';
 import {host} from './regions.js';
 
-const requirePair = ok => { if (!ok) throw 'policy'; };
+const requirePair = (ok, code = 'policy') => { if (!ok) throw code; };
 
 export function checkRelay(relay, approved) {
-    requirePair(typeof relay === 'string' && relay === approved && relay.startsWith('wss://'));
+    requirePair(typeof relay === 'string' && relay.startsWith('wss://'));
     let url;
     try { url = new URL(relay); } catch { throw 'policy'; }
     requirePair(url.origin + '/derp' === relay && url.port !== '0');
+    requirePair(relay === approved, 'unapproved');
+}
+
+// Callers wipe the result.
+function encode(offer) {
+    requirePair(typeof offer === 'string' && offer.length <= 2 + Math.ceil(65536 * 4 / 3)
+        && offer.startsWith('tc'), 'offer');
+    return new TextEncoder().encode(offer);
+}
+
+// Names the invited server without trusting it or approving its relay.
+export function validateInvitation(text) {
+    const encoded = encode(text);
+    try { return validate_invitation(encoded); } finally { encoded.fill(0); }
 }
 
 // A missing approved field matches only an omitted wire field, not an
@@ -34,17 +48,19 @@ export function invitation(identity, psk, native) {
     return node(native).approved.invitation(identity, new Uint8Array(psk));
 }
 
-export function pair(identity, {offer, expected, port, native}, relay, approved) {
-    requirePair(Number.isInteger(port) && port > 0 && port <= 65535 && native);
+// Runs before any contact. Without expected, possession of the offer is the
+// only evidence for the returned peerKey.
+export function pair(identity, {offer, expected, native}, relay, approved) {
+    requirePair(native && (expected === undefined || expected?.length === 32));
     checkRelay(relay, approved);
-    requirePair(typeof offer === 'string' && offer.length <= 2 + Math.ceil(65536 * 4 / 3)
-        && offer.startsWith('tc') && expected?.length === 32);
+    const pin = node(native, true);
+    const encoded = encode(offer);
     const material = new Uint8Array(64);
-    const encoded = new TextEncoder().encode(offer);
     try {
-        const pin = node(native, true);
         const present = pin.approved.decode(encoded, material);
-        requirePair(!(present & pin.omitted) && material.subarray(0,32).every((b,i) => b === expected[i]));
-        return identity.start(material, port);
+        requirePair(!(present & pin.omitted), 'unapproved');
+        const peerKey = material.slice(0, 32);
+        requirePair(!expected || peerKey.every((b, i) => b === expected[i]), 'peer');
+        return {session:identity.start(material), peerKey};
     } finally { encoded.fill(0); material.fill(0); }
 }

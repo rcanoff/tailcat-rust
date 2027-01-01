@@ -1,23 +1,26 @@
 <!doctype html>
 <script type="module">
-import * as sdk from '/assets/local/client.js';
+import * as sdk from '/assets/local/index.mjs';
 const relay = `wss://${location.host}/derp`;
-const policy = {relay, approved:relay, timeoutMs:5000};
+const policy = {relay, approved:relay};
+const wait = {timeoutMs:5000};
+const denied = 'ERR_TAILCAT_PERMISSION_DENIED';
 const region = JSON.stringify({RegionID:1, Nodes:[{HostName:location.hostname, DERPPort:Number(location.port)}]});
 const step = body => fetch('/step', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-function check(ok) { if (!ok) throw 'mismatch'; }
+function check(ok) { if (!ok) throw {code:'mismatch'}; }
+const code = promise => promise.then(() => 'resolved', error => error.code);
 async function exchange(stream, round, dial) {
     const request = Uint8Array.from({length:8193}, (_, i) => i * 37 + round);
     async function send() {
         const bytes = dial ? request : request.map(b => ~b);
-        for (let n = 0; n < bytes.length;) n += await stream.write(bytes.subarray(n));
-        await stream.finishWriting();
+        for (let n = 0; n < bytes.length;) n += await stream.write(bytes.subarray(n), wait);
+        await stream.finishWriting(wait);
     }
     if (dial) await send();
     const buf = new Uint8Array(257);
     let offset = 0;
     for (;;) {
-        const n = await stream.read(buf);
+        const n = await stream.read(buf, wait);
         if (!n) break;
         check(offset + n <= request.length);
         for (const byte of buf.subarray(0,n)) check(byte === (request[offset++] ^ (dial ? 255 : 0)));
@@ -27,16 +30,31 @@ async function exchange(stream, round, dial) {
 }
 if (location.pathname === '/dial') {
     window.dialer = async () => {
-        const id = await sdk.createIdentity();
-        return {key:[...id.publicKey], async run(service, round) {
-            const route = round ? {region, timeoutMs:5000} : policy;
-            try { await exchange(id.open({...route, ...service}), round, true); }
-            finally { await id.close(); }
+        await sdk.init();
+        const identity = sdk.Identity.generate();
+        return {key:[...identity.publicKey], async run({offer, port, expected, native, hold}, round) {
+            const route = round ? {region} : {...policy, native};
+            let client;
+            try {
+                client = await sdk.Client.connect(offer, {...route, ...wait, identity, expected:Uint8Array.from(expected)});
+                const stream = await client.dial(port, {timeoutMs:3000});
+                if (hold) {
+                    await stream.write(Uint8Array.of(7), wait);
+                    check(await code(stream.read(new Uint8Array(1), {timeoutMs:1500})) !== 'resolved');
+                } else {
+                    await exchange(stream, round, true);
+                    await stream.close(wait);
+                }
+            } finally {
+                await client?.close();
+                await identity.close();
+            }
         }};
     };
 } else {
     let received = 0;
     async function test() {
+        await sdk.init();
         const {mode, native, expected, port} = await (await step({stage:'setup'})).json();
         check(typeof sdk.Server?.start === 'function');
         const frame = document.createElement('iframe');
@@ -46,19 +64,32 @@ if (location.pathname === '/dial') {
         }
         for (let round = 0; round < 2; round++) {
             const useRegion = round && !expected;
-            const server = await sdk.Server.start(useRegion ? {region, timeoutMs:5000} : {...policy, native});
+            const server = await sdk.Server.start(useRegion ? {region} : {...policy, native});
             const dialer = expected ? null : await frame.contentWindow.dialer();
             const key = new Uint8Array(expected ?? dialer.key);
             check(key.some((b,i) => b !== server.publicKey[i]));
             if (mode === 'accept-unlisted') key[0] ^= 1;
-            check(await server.listen(port).catch(e => e) === 'denied');
+            check(await code(server.listen(port, wait)) === denied);
             await server.allow(key);
-            const listener = await server.listen(port);
+            const listener = await server.listen(port, wait);
             check(listener.port === port);
             const abort = new AbortController();
-            const pending = listener.accept({signal:abort.signal});
+            const pending = code(listener.accept({signal:abort.signal}));
             abort.abort();
-            check(await pending.catch(e => e) === 'cancelled');
+            check(await pending === 'ABORT_ERR');
+            if (mode === 'accept-revoke-pending') {
+                let settled = false;
+                const accepting = code(listener.accept()).finally(() => { settled = true; });
+                await server.revoke(key.map(b => b ^ 1));
+                await new Promise(resolve => setTimeout(resolve, 50));
+                check(!settled);
+                await server.revoke(key);
+                check(await accepting === denied);
+                check(await code(listener.accept(wait)) === denied);
+                await listener.close();
+                await server.close();
+                return denied;
+            }
             let offer = server.address();
             if (mode === 'accept-psk') {
                 const encoding = {alphabet:'base64url', omitPadding:true};
@@ -67,20 +98,38 @@ if (location.pathname === '/dial') {
                 bytes[77] ^= 1;
                 offer = 'tc' + bytes.toBase64(encoding);
             }
-            const accepting = listener.accept().then(async stream => {
+            const service = {offer, native:useRegion ? undefined : native, port, expected:[...server.publicKey]};
+            if (mode === 'accept-revoke-active') {
+                const dialing = code(dialer.run({...service, hold:true}, round));
+                const stream = await listener.accept(wait);
+                const buf = new Uint8Array(1);
+                check(await stream.read(buf, wait) === 1 && buf[0] === 7);
+                received++;
+                const reading = code(stream.read(buf));
+                await server.revoke(key);
+                check(await reading === denied);
+                check(await code(stream.write(buf, wait)) === denied);
+                check(await code(stream.close(wait)) === denied);
+                check(await dialing === 'resolved');
+                await listener.close();
+                await server.close();
+                return denied;
+            }
+            const accepting = listener.accept(wait).then(async stream => {
                 received++;
                 check(stream.peerKey.every((b,i) => key[i] === b));
                 await exchange(stream, round, false);
-                await stream.close();
+                await stream.close(wait);
             });
-            const dialing = expected ? step({invitation:offer}) : dialer.run({offer, native:useRegion ? undefined : native, port, expected:[...server.publicKey]}, round);
+            const dialing = expected ? step({invitation:offer}) : dialer.run(service, round);
             const [a,d] = await Promise.allSettled([accepting,dialing]);
             await listener.close();
             await server.close();
             if (mode === 'accept-unlisted' || mode === 'accept-psk') {
                 check(a.status === 'rejected' && d.status === 'rejected');
-                if (mode === 'accept-unlisted') { check(a.reason === 'denied'); return 'denied'; }
-                check(a.reason === 'deadline' && d.reason === 'tunnel');
+                if (mode === 'accept-unlisted') { check(a.reason.code === denied); return denied; }
+                check(a.reason.code === 'ERR_TAILCAT_TIMED_OUT' &&
+                    ['ERR_TAILCAT_DISCOVERY_FAILED','ERR_TAILCAT_TIMED_OUT'].includes(d.reason.code));
                 return 'tunnel';
             }
             if (a.status === 'rejected') throw a.reason;
@@ -88,7 +137,7 @@ if (location.pathname === '/dial') {
         }
         return 'complete';
     }
-    const result = await test().catch(e => ['mismatch','deadline','tunnel','reset','policy','closed','denied'].includes(e) ? 'unexpected-' + e : 'failed');
+    const result = await test().catch(e => e.code ? 'unexpected-' + e.code : 'failed');
     await step({result,received});
 }
 </script>

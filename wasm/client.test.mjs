@@ -2,9 +2,9 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
-import init, {Identity} from './target/bundle/browser_check.js';
+import init, {Identity} from './target/bundle/tailcat.js';
 import {invitation, pair} from './target/bundle/pairing.js';
-import {Server, fetchDerpMap, fastestRegion, RelayError} from './target/bundle/client.js';
+import {init as load, Server, fetchDerpMap, fastestRegion, RelayError, TimeoutError} from './target/bundle/index.mjs';
 
 test('expiry during validation prevents contact', async t => {
     let now = 0;
@@ -12,7 +12,7 @@ test('expiry during validation prevents contact', async t => {
     const socket = t.mock.method(globalThis, 'WebSocket', function () { throw Error('contact'); });
     const candidates = [JSON.stringify(region)];
     Object.defineProperty(candidates, 0, {get() { now = 10; return JSON.stringify(region); }});
-    await assert.rejects(fastestRegion(candidates, {timeoutMs:10}), e => e instanceof RelayError && e.code === 'deadline');
+    await assert.rejects(fastestRegion(candidates, {timeoutMs:10}), e => e instanceof TimeoutError && e.code === 'ERR_TAILCAT_TIMED_OUT');
     assert.equal(socket.mock.callCount(), 0);
 });
 
@@ -33,7 +33,7 @@ test('late server key cannot beat a delayed timer', async t => {
             this.onmessage({data:data.buffer});
         });
     };
-    await assert.rejects(fastestRegion([JSON.stringify(region)]), {code:'unavailable'});
+    await assert.rejects(fastestRegion([JSON.stringify(region)]), {code:'ERR_TAILCAT_RELAY_UNAVAILABLE'});
 });
 
 for (const [kind, value] of [['surrogate','\ud800'], ['long','a'.repeat(257)]]) {
@@ -42,7 +42,7 @@ for (const [kind, value] of [['surrogate','\ud800'], ['long','a'.repeat(257)]]) 
             const Nodes = field === 'Name' ? [{Name:value,...node}] : [node];
             const entry = field === 'Name' ? {RegionID:1, Nodes} : {RegionID:1, [field]:value, Nodes};
             t.mock.method(globalThis, 'fetch', async () => Response.json({Regions:{1:entry}}));
-            await assert.rejects(fetchDerpMap(), {code:'invalid-map'});
+            await assert.rejects(fetchDerpMap(), {code:'ERR_TAILCAT_MAP_UNAVAILABLE'});
         });
     }
 }
@@ -56,7 +56,8 @@ for (const [name, Regions, code] of [
     test(name, async t => {
         const response = Response.json({Regions});
         t.mock.method(globalThis, 'fetch', async () => response);
-        const expected = e => e instanceof RelayError && e.code === code;
+        const expected = e => code === 'deadline' ? e instanceof TimeoutError :
+            e instanceof RelayError && e.code === 'ERR_TAILCAT_MAP_UNAVAILABLE';
         await assert.rejects(fetchDerpMap({timeoutMs:code === 'deadline' ? 1 : 3000}), expected);
         if (code === 'invalid-map') {
             await assert.rejects(fastestRegion(Object.values(Regions).map(r => JSON.stringify(r))), expected);
@@ -65,22 +66,21 @@ for (const [name, Regions, code] of [
 }
 
 test('allow snapshots a reusable Buffer', async () => {
-    const module_or_path = await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url));
-    await init({module_or_path});
+    await load(await readFile(new URL('./target/bundle/tailcat_bg.wasm', import.meta.url)));
     const relay = 'wss://localhost/derp';
-    const server = await Server.start({relay, approved:relay, timeoutMs:5000});
+    const server = await Server.start({relay, approved:relay, native, timeoutMs:5000});
     try {
         const key = Buffer.alloc(32, 1);
         await server.allow(key);
         key.fill(2);
-        await assert.rejects(server.allow(key), error => error === 'capacity');
+        await assert.rejects(server.allow(key), {code:'ERR_TAILCAT_CAPACITY'});
         await server.allow(Buffer.alloc(32, 1));
     } finally { await server.close(); }
 });
 
 const relay = 'wss://localhost/derp';
 const native = {h:'localhost', t:'', 4:'', 6:'', s:0, d:0};
-const policy = e => e === 'policy';
+const policy = e => ['offer','peer','policy','unapproved','psk','hybrid'].includes(e);
 const offerOf = bytes => 'tc' + Buffer.from(bytes).toString('base64url');
 const key = n => Buffer.alloc(32, n);
 const expected = key(1);
@@ -92,10 +92,10 @@ const compact = prefix + 'a1' + hostname;
 const explicit = prefix + 'a6' + hostname + '617460613460613660617300616400';
 const hexOffer = hex => offerOf(Buffer.from(hex, 'hex'));
 const open = (offer, node = native) => pair({start:material => material.slice()},
-    {offer, expected, native:node, port:80}, relay, relay);
+    {offer, expected, native:node}, relay, relay).session;
 
 async function linearMemory() {
-    const module_or_path = await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url));
+    const module_or_path = await readFile(new URL('./target/bundle/tailcat_bg.wasm', import.meta.url));
     return (await init({module_or_path})).memory;
 }
 
@@ -118,12 +118,12 @@ for (const refused of [true, false]) {
         const offer = offerOf(bytes);
         const identity = Identity.generate();
         const connect = () => pair(identity, {offer, expected:refused ? key(4) : expected,
-            native, port:80}, relay, relay);
+            native}, relay, relay);
         const present = () => Buffer.from(memory.buffer).includes(secret);
         try {
             assert.equal(present(), false);
             if (refused) assert.throws(connect, policy);
-            else connect().free();
+            else connect().session.free();
             assert.equal(present(), false);
         } finally { identity.free(); }
     });
@@ -142,7 +142,7 @@ test('listener close wipes PSK in JS and Wasm', async () => {
 });
 
 test('private invitation corpus', async () => {
-    await init({module_or_path:await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url))});
+    await linearMemory();
     for (const hex of [compact, explicit, compact.replace(/^a4/, 'a56179f4')]) {
         assert.ok(Buffer.concat([expected, key(3)]).equals(open(hexOffer(hex))));
     }
@@ -168,7 +168,7 @@ test('private invitation corpus', async () => {
 });
 
 test('browser emits native compact invitations and enforces host boundaries', async () => {
-    await init({module_or_path:await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url))});
+    await linearMemory();
     const id = Identity.generate();
     try {
         const emit = h => invitation(id, key(3), {...native,h});
@@ -178,7 +178,7 @@ test('browser emits native compact invitations and enforces host boundaries', as
         }
         for (const h of [max, native.h]) {
             const offer = emit(h);
-            const material = pair({start:b => b.slice()}, {offer, expected:id.public(), port:80,
+            const {session:material} = pair({start:b => b.slice()}, {offer, expected:id.public(),
                 native:{...native,h}}, relay, relay);
             assert.ok(Buffer.concat([id.public(),key(3)]).equals(material));
             if (h === native.h) assert.equal(Buffer.from(offer.slice(2),'base64url').length, compact.length/2);
@@ -187,14 +187,14 @@ test('browser emits native compact invitations and enforces host boundaries', as
 });
 
 test('64 KiB limit counts compact bytes, not omitted defaults', async () => {
-    await init({module_or_path:await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url))});
+    await linearMemory();
     const id = Identity.generate();
     try {
         // Two bytes for the t field name and three for the long text header.
         const t = 'a'.repeat(65536 - compact.length/2 - 5);
         const offer = invitation(id, key(3), {...native,t});
         assert.equal(Buffer.from(offer.slice(2),'base64url').length, 65536);
-        const material = pair({start:b => b.slice()}, {offer, expected:id.public(), port:80,
+        const {session:material} = pair({start:b => b.slice()}, {offer, expected:id.public(),
             native:{...native,t}}, relay, relay);
         assert.ok(Buffer.concat([id.public(),key(3)]).equals(material));
         assert.throws(() => invitation(id, key(3), {...native,t:t+'a'}), policy);
