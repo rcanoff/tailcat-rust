@@ -2,6 +2,10 @@
 <script type="module">
 import * as sdk from './client.js';
 const results = {};
+let contacts = 0;
+globalThis.WebSocket = class extends WebSocket {
+    constructor(...args) { contacts++; super(...args); }
+};
 async function test(name, run) {
     try { await run(); results[name] = 'ok'; }
     catch (e) { results[name] = e instanceof TypeError ? e.message : e.code ?? 'failed'; }
@@ -24,20 +28,56 @@ await test('valid', async () => {
     finally { await server.close(); }
     await rejects(sdk.fetchDerpMap({...options,url:'http://' + location.host}), 'invalid-map');
 });
+const server = await sdk.Server.start({...options, region:fast});
+const identity = await sdk.createIdentity();
+const service = {port:9031, offer:server.address(), expected:server.publicKey};
+await test('open-control', async () => {
+    const stream = identity.open({...options, ...service, region:fast});
+    await stream.close();
+    if (contacts !== 1) throw Error();
+});
+async function refused(args) {
+    const before = contacts;
+    for (const start of [() => sdk.Server.start(args), () => identity.open({...service,...args})]) {
+        try { await start(); } catch (e) { if (e === 'policy') continue; throw e; }
+        throw Error('accepted');
+    }
+    if (contacts !== before) throw Error();
+}
 for (const name of ['native','relay','approved']) {
+    const {HostName:h, DERPPort:d} = JSON.parse(fast).Nodes[0];
+    const value = name === 'native' ? {h,d,t:'',4:'',6:'',s:0} : `wss://${h}/derp`;
+    await test(name, () => refused({...options, region:fast, [name]:value}));
+}
+for (const [name, region] of Object.entries({
+    float:fast.replace('"RegionID":2', '"RegionID":2.0'),
+    duplicate:fast.replace('"HostName":', '"HostName":"localhost","HostName":'),
+    whitespace:' ' + fast,
+    unknown:fast.replace('{', '{"Other":true,'),
+})) {
     await test(name, async () => {
-        const {HostName:h, DERPPort:d} = JSON.parse(fast).Nodes[0];
-        const value = name === 'native' ? {h,d,t:'',4:'',6:'',s:0} : `wss://${h}/derp`;
-        const args = {...options, region:fast, [name]:value};
-        const identity = await sdk.createIdentity();
-        try {
-            for (const start of [() => sdk.Server.start(args), () => identity.open(args)]) {
-                try { await start(); } catch (e) { if (e === 'policy') continue; throw e; }
-                throw Error('accepted');
-            }
-        } finally { await identity.close(); }
+        const before = contacts;
+        const checks = await Promise.allSettled([
+            refused({...options, region}),
+            rejects(sdk.fastestRegion([region],options), 'invalid-map'),
+        ]);
+        if (contacts !== before || checks.some(c => c.status !== 'fulfilled')) throw Error();
     });
 }
+await identity.close();
+await server.close();
+await test('roundtrip', async () => {
+    for (const region of await map('stuffed')) {
+        if (await sdk.fastestRegion([region],options) !== region) throw Error();
+        const listener = await sdk.Server.start({...options, region});
+        await listener.close();
+        if (region.length > 1024) throw Error();
+    }
+});
+await test('native-shape', async () => {
+    [results.simple, results.publicShape] = await map('native');
+    if (results.publicShape.includes('CanPort80')) throw Error();
+});
 await test('zero-first', async () => {
     if (await sdk.fastestRegion([zero,slow],options) !== slow) throw Error();
 });

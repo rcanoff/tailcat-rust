@@ -1,4 +1,5 @@
-const limit = 8 << 20;
+const limit = 1 << 20;
+const probeLimitMs = 3000;
 const maxRegions = 256, maxNodes = 64;
 const defaultMap = 'https://tailcat.dev/derpmap.json';
 
@@ -14,46 +15,60 @@ function requireValid(ok) {
     if (!ok) throw new RelayError('invalid-map');
 }
 
+function label(value) {
+    return value === undefined || (typeof value === 'string' && value.length <= 256 && value.isWellFormed());
+}
+
 function host(value) {
     return typeof value === 'string' && value.length <= 253 &&
         value.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) &&
         new URL(`https://${value}`).hostname === value.toLowerCase();
 }
 
-function target(region, check) {
+function canonical({RegionID, RegionCode, RegionName, Nodes}, check) {
     check?.();
-    requireValid(Number.isSafeInteger(region.RegionID) && region.RegionID > 0 && Array.isArray(region.Nodes));
-    requireValid(region.Nodes.length <= maxNodes);
-    for (const label of [region.RegionCode, region.RegionName]) {
-        requireValid(label === undefined || typeof label === 'string');
-    }
+    requireValid(Number.isSafeInteger(RegionID) && RegionID > 0 && label(RegionCode) && label(RegionName));
+    requireValid(Array.isArray(Nodes) && Nodes.length <= maxNodes);
     let native;
-    for (const {HostName:h, Name = '', RegionID = 0, CertName:t = '', IPv4:v4 = '', IPv6:v6 = '',
-        STUNPort:s = 0, DERPPort:d = 0, STUNOnly = false, InsecureForTests = false} of region.Nodes) {
+    const nodes = Nodes.map(node => {
+        const {HostName:h, Name, RegionID:id = 0, CertName:t = '', IPv4:v4 = '', IPv6:v6 = '',
+            STUNPort:s = 0, DERPPort:d = 0, STUNOnly = false, InsecureForTests = false} = node;
         check?.();
-        requireValid(host(h) && typeof Name === 'string' && Number.isSafeInteger(RegionID) &&
+        requireValid(host(h) && label(Name) && Number.isSafeInteger(id) &&
             typeof STUNOnly === 'boolean' && InsecureForTests === false &&
             Number.isInteger(d) && d >= 0 && d <= 65535 && Number.isInteger(s) && s >= -1 && s <= 65535 &&
             (t === '' || host(t) || (typeof t === 'string' && /^sha256-raw:[0-9a-fA-F]{64}$/.test(t))) &&
-            (v4 === '' || v4 === 'none' || (typeof v4 === 'string' && /^\d+(?:\.\d+){3}$/.test(v4) && host(v4))) &&
-            (v6 === '' || v6 === 'none' || (typeof v6 === 'string' && /^[a-f0-9:.]+$/i.test(v6) && new URL(`https://[${v6}]`).hostname)) &&
+            (v4 === '' || v4 === 'none' || (typeof v4 === 'string' && v4.length <= 15 && /^\d+(?:\.\d+){3}$/.test(v4) && host(v4))) &&
+            (v6 === '' || v6 === 'none' || (typeof v6 === 'string' && v6.length <= 45 && /^[a-f0-9:.]+$/i.test(v6) && new URL(`https://[${v6}]`).hostname)) &&
             !(v4 === 'none' && v6 === 'none'));
         if (!STUNOnly && !native) native = {h,t,4:v4,6:v6,s,d};
-    }
+        // Preserve omitted fields, not unknown map extensions or input key order.
+        return {Name, RegionID:node.RegionID, HostName:h, CertName:node.CertName, IPv4:node.IPv4,
+            IPv6:node.IPv6, STUNPort:node.STUNPort, DERPPort:node.DERPPort,
+            InsecureForTests:node.InsecureForTests, STUNOnly:node.STUNOnly};
+    });
     requireValid(native);
     const relay = new URL(`wss://${native.h}:${native.d || 443}/derp`).href;
-    return {native, relay};
+    const region = JSON.stringify({RegionID, RegionCode, RegionName, Nodes:nodes});
+    return {region, native, relay};
+}
+
+function parseRegion(text, check) {
+    requireValid(typeof text === 'string' && text.length <= limit);
+    const selected = canonical(JSON.parse(text), check);
+    requireValid(text === selected.region);
+    return selected;
 }
 
 // The independently selected region replaces the three explicit relay pins.
 export function regionPolicy(region, relay, approved, native) {
     if (region === undefined) return {relay, approved, native};
     try {
-        requireValid(typeof region === 'string' && region.length <= limit && native === undefined);
-        const selected = target(JSON.parse(region));
+        requireValid(native === undefined);
+        const selected = parseRegion(region);
         requireValid((relay === undefined || relay === selected.relay) &&
             (approved === undefined || approved === selected.relay));
-        return {...selected, approved:selected.relay};
+        return {native:selected.native, relay:selected.relay, approved:selected.relay};
     } catch { throw 'policy'; }
 }
 
@@ -108,9 +123,8 @@ export async function fetchDerpMap({url = defaultMap, ...options} = {}) {
         const entries = Object.entries(Regions);
         requireValid(entries.length && entries.length <= maxRegions);
         return entries.map(([id, region]) => {
-            target(region, check);
             requireValid(String(region.RegionID) === id);
-            return JSON.stringify(region);
+            return canonical(region, check).region;
         });
     });
 }
@@ -123,7 +137,7 @@ function probe(relay, signal) {
         try { ws = new WebSocket(relay, 'derp'); }
         catch { resolve(Infinity); return; }
         ws.binaryType = 'arraybuffer';
-        const timer = setTimeout(fail, 3000);
+        const timer = setTimeout(fail, probeLimitMs);
         function finish(ms) {
             clearTimeout(timer);
             signal.removeEventListener('abort', fail);
@@ -138,7 +152,8 @@ function probe(relay, signal) {
             if (ws.protocol !== 'derp' || data.byteLength !== 45) return fail();
             const frame = new Uint8Array(data);
             if (!greeting.every((b,i) => frame[i] === b) || !frame.subarray(greeting.length).some(Boolean)) return fail();
-            finish(performance.now() - start);
+            const elapsed = performance.now() - start;
+            finish(elapsed < probeLimitMs ? elapsed : Infinity);
         };
     });
 }
@@ -148,8 +163,7 @@ export async function fastestRegion(regions, options = {}) {
         requireValid(Array.isArray(regions) && regions.length <= maxRegions);
         const candidates = regions.map(region => {
             check();
-            requireValid(typeof region === 'string' && region.length <= limit);
-            return {region, relay:target(JSON.parse(region), check).relay};
+            return parseRegion(region, check);
         });
         let next = 0, best = Infinity, winner;
         async function worker() {

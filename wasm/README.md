@@ -88,8 +88,15 @@ const server = await Server.start({region, signal, timeoutMs:10000});
 `fetchDerpMap` returns an array of Go DERP Region JSON **strings**, like
 Node's `region`. It reads `https://tailcat.dev/derpmap.json` or an explicit
 HTTPS `url` without redirects or credentials. The map must be `application/json`
-and at most 8 MiB after decompression. No relay is contacted by this call.
-Both helpers accept at most 256 regions and 64 nodes per region.
+and at most 1 MiB after decompression. This is deliberately tighter than native
+because JSON parsing on the browser main thread cannot be interrupted. No relay
+is contacted by this call. Both helpers accept at most 256 regions and 64 nodes
+per region. Region codes, region names and node names must be well-formed
+Unicode of at most 256 UTF-16 code units each.
+
+Keep the returned strings unchanged. `fastestRegion` and both roles require
+exactly this compact serialization, including key order. The map reader drops
+fields outside native `Region` and `Node`, including `CanPort80`.
 
 `fastestRegion` is optional: pick an approved entry directly to avoid probing.
 It measures the first non-STUN-only node per region, four probes at a time,
@@ -141,7 +148,7 @@ export TAILCAT_CHROME="$HOME/Library/Caches/ms-playwright/chromium_headless_shel
 wc -c wasm/target/bundle/browser_check_bg.wasm
 ```
 
-The `browser` tag keeps native gates independent of local browser tooling. Require the 15 original, four consumer, four listener and nine region subtests exactly once. `fresh`, `accept-native` and `accept-browser` each run two exchanges. The second browser exchange uses `region` on both sides. The listener cases check 8193 bytes each way and EOF, plus separate unlisted and wrong-PSK refusals. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
+The `browser` tag keeps native gates independent of local browser tooling. Require the 15 original, four consumer, four listener and 21 region subtests exactly once (see `interop/go/browser_regions_test.go`). `fresh`, `accept-native` and `accept-browser` each run two exchanges. The second browser exchange uses `region` on both sides. The listener cases check 8193 bytes each way and EOF, plus separate unlisted and wrong-PSK refusals. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
 
 The private driver supplies framing. It advances writes only by the accepted count, then awaits `finishWriting()`. Reads resolve to zero at EOF after buffered bytes drain. The `binary` case offers up to 4097 bytes at once to force partial progress through 4096-byte sockets. The native test peer checks all 8193 bytes and EOF before returning their bitwise complement. The browser checks rejection of a subsequent write, every reply byte and EOF. Only observations, not stream bytes, go through `/step`.
 
