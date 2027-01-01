@@ -6,9 +6,14 @@ export {InvalidInputError, RelayError, HandshakeError, AdmissionError, StreamErr
 
 const internal = Symbol();
 const setup = 10000;
-function waitOptions(options = {}, fallback) {
+function readOptions(options, read) {
     if (!options || typeof options !== 'object') throw failure('policy');
-    const {signal, timeoutMs = fallback} = options;
+    try { return read(options); } catch { throw failure('policy'); }
+}
+
+function waitOptions(options = {}, fallback, deadline) {
+    const {signal, timeoutMs = fallback} = readOptions(options, o =>
+        ({signal:o.signal, timeoutMs:deadline === undefined ? o.timeoutMs : deadline}));
     if (signal !== undefined && !(signal instanceof AbortSignal)) throw failure('policy');
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)) throw failure('timeout');
     if (signal?.aborted) throw failure('cancelled');
@@ -31,6 +36,7 @@ function waiting({signal, timeoutMs}, start, stop, stage) {
             stop?.(error);
         }
         const abort = () => interrupt('cancelled');
+        if (signal?.aborted) return abort();
         signal?.addEventListener('abort', abort, {once:true});
         if (timeoutMs !== undefined) timer = setTimeout(() => interrupt('deadline'), timeoutMs);
         try { start(value => settle(resolve, value), error => settle(reject, error)); }
@@ -73,13 +79,14 @@ function checked(action) {
     try { return action(); } catch (error) { throw failure(error); }
 }
 export function validateInvitation(text) { return checked(() => decode(text)); }
-async function discover(action, options) {
-    waitOptions(options, setup);
-    try { return await action(); }
+async function discover(action, options = {}, map = false) {
+    const url = map ? readOptions(options, o => o.url) : undefined;
+    const wait = waitOptions(options, setup);
+    try { return await action(map ? {...wait, url} : wait); }
     catch (error) { throw failure(error instanceof regions.RelayError ? error.code : 'invalid-map'); }
 }
-export function fetchDerpMap(options) { return discover(() => regions.fetchDerpMap(options), options); }
-export function fastestRegion(list, options) { return discover(() => regions.fastestRegion(list, options), options); }
+export function fetchDerpMap(options) { return discover(regions.fetchDerpMap, options, true); }
+export function fastestRegion(list, options) { return discover(wait => regions.fastestRegion(list, wait), options); }
 
 const keys = new WeakMap();
 function keyOf(identity) {
@@ -104,18 +111,22 @@ export class Identity {
     get publicKey() { return keyOf(this).key.public(); }
     exportSecret() { return keyOf(this).key.export_secret(); }
     async close(options) {
-        waitOptions(options, setup);
+        const wait = waitOptions(options, setup);
         const state = keys.get(this);
         state.key?.free();
         state.key = undefined;
-        await state.endpoint?.close(options);
+        await state.endpoint?.close(wait);
     }
 }
 
 function route(options, client) {
+    const {identity, region, relay, approved, native, expected, budget = 65536} = readOptions(options, o => {
+        if ('udp' in o || 'admission' in o) throw failure('policy');
+        const {identity, region, relay, approved, native, expected, budget} = o;
+        return {identity, region, relay, approved, native:native && {...native}, expected, budget};
+    });
     const wait = waitOptions(options, setup);
-    const {identity, region, relay, approved, native, expected, budget = 65536} = options;
-    if ('udp' in options || 'admission' in options || !Number.isInteger(budget) || budget < 1 || budget > 65536) throw failure('policy');
+    if (!Number.isInteger(budget) || budget < 1 || budget > 65536) throw failure('policy');
     if (region === undefined && (!relay || !approved || !native)) throw failure('policy');
     if (client && expected !== undefined) requireKey(expected);
     const pins = checked(() => {
@@ -125,7 +136,7 @@ function route(options, client) {
     });
     const owner = keyOf(identity === undefined ? Identity.generate() : identity);
     if (owner.endpoint) throw failure('busy');
-    return {...pins, native:{...pins.native}, expected, owner, generated:identity === undefined, wait, budget};
+    return {...pins, expected, owner, generated:identity === undefined, wait, budget};
 }
 function portNumber(port) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw failure('port');
@@ -156,7 +167,7 @@ class Endpoint {
     get publicKey() { return endpoints.get(this).publicKey.slice(); }
     async drain(timeoutMs, options) {
         if (timeoutMs === undefined) throw failure('timeout');
-        const wait = waitOptions({...options, timeoutMs});
+        const wait = waitOptions(options, undefined, timeoutMs);
         await active(this).driver?.drain(wait);
     }
     async close(options) {

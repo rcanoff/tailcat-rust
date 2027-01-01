@@ -13,7 +13,8 @@ test('a timed-out URL load releases the request and permits retry', async t => {
         request = options?.signal;
         request?.addEventListener('abort', () => reject(Error('aborted')));
     }));
-    await assert.rejects(init(new URL('https://localhost/module'), {timeoutMs:10}), TimeoutError);
+    await assert.rejects(init(new URL('https://localhost/module'), {timeoutMs:10}),
+        e => e instanceof TimeoutError && e.code === 'ERR_TAILCAT_TIMED_OUT');
     assert.equal(request?.aborted, true);
 });
 
@@ -56,6 +57,45 @@ test('typed errors never echo input and approval is mandatory', async () => {
     }
     await assert.rejects(Server.start({...options, signal:AbortSignal.abort('private')}),
         e => e instanceof AbortError && e.code === 'ABORT_ERR');
+});
+
+test('foreign option errors never escape the entry', async t => {
+    const {init, Identity, Server, Client, fetchDerpMap, fastestRegion, InvalidInputError} = await entry();
+    await init(await bytes());
+    const identity = Identity.generate();
+    const server = await Server.start(options);
+    await server.allow(identity.publicKey);
+    t.after(async () => { await server.close(); await identity.close(); });
+    t.mock.method(globalThis, 'fetch', async () => { throw Error('unexpected contact'); });
+    for (const [name, call, field = 'signal'] of [
+        ['init', o => init(undefined, o)], ['connect', o => Client.connect('', o), 'expected'],
+        ['start', o => Server.start(o), 'region'], ['listen', o => server.listen(80, o)],
+        ['drain', o => server.drain(10, o)], ['close', o => server.close(o)],
+        ['identity close', o => identity.close(o)], ['map', fetchDerpMap, 'url'],
+        ['fastest', o => fastestRegion([], o)],
+    ]) {
+        await t.test(name, async () => {
+            for (const input of [{get [field]() { throw 'foreign'; }},
+                {get signal() { throw Error('foreign'); }},
+                ...(name === 'drain' ? [] : [{get timeoutMs() { throw Error('foreign'); }}]), null, 42]) {
+                await assert.rejects(call(input), e => e instanceof InvalidInputError &&
+                    e.code === 'ERR_TAILCAT_INVALID_OPTIONS' && e.message === 'invalid options' && !('cause' in e));
+            }
+        });
+    }
+});
+
+test('discovery snapshots getters once and checks cancellation after reading url', async t => {
+    const {fetchDerpMap, AbortError} = await entry();
+    const controller = new AbortController();
+    let reads = 0;
+    const fetch = t.mock.method(globalThis, 'fetch', async () => { throw Error('unexpected contact'); });
+    await assert.rejects(fetchDerpMap({
+        get signal() { reads++; return controller.signal; },
+        get url() { controller.abort(); return 'https://localhost/'; },
+    }), e => e instanceof AbortError && e.code === 'ABORT_ERR');
+    assert.equal(reads, 1);
+    assert.equal(fetch.mock.callCount(), 0);
 });
 
 test('stage and code distinguish protocol, peer and stream failures', async () => {
