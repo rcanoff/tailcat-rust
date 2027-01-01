@@ -19,3 +19,16 @@
  use std::convert::TryInto;
 -use std::time::{Duration, SystemTime};
 +use web_time::{Duration, SystemTime};
+@@ -245,3 +245,12 @@
+ }
+ 
++impl Drop for NoiseParams {
++    fn drop(&mut self) {
++        if let Some(key) = &mut self.preshared_key {
++            key.fill(0);
++            std::hint::black_box(key);
++        }
++    }
++}
++
+ impl std::fmt::Debug for NoiseParams {

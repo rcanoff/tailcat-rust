@@ -1,20 +1,29 @@
 import init, { Identity } from './browser_check.js';
-import { pair } from './pairing.js';
+import { checkRelay, invitation, pair } from './pairing.js';
 
+const waitFor = Symbol();
 let loading;
-export async function createIdentity() {
+async function load() {
     try { await (loading ??= init()); }
     catch { loading = undefined; throw 'wasm-load'; }
+}
+
+function policy(timeoutMs, signal, budget) {
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647 ||
+        !Number.isInteger(budget) || budget < 1 || budget > 65536 ||
+        (signal !== undefined && !(signal instanceof AbortSignal))) throw 'policy';
+    if (signal?.aborted) throw 'cancelled';
+}
+
+export async function createIdentity() {
+    await load();
     let key = Identity.generate(), active;
     return {
         publicKey: key.public(),
         open({relay, approved, timeoutMs, signal, budget = 65536, ...service}) {
             if (!key) throw 'closed';
             if (active) throw 'busy';
-            if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647 ||
-                !Number.isInteger(budget) || budget < 1 || budget > 65536 ||
-                (signal !== undefined && !(signal instanceof AbortSignal))) throw 'policy';
-            if (signal?.aborted) throw 'cancelled';
+            policy(timeoutMs, signal, budget);
             const session = pair(key, service, relay, approved);
             try {
                 active = connect(session, relay, timeoutMs, signal, budget, () => { active = undefined; });
@@ -29,11 +38,79 @@ export async function createIdentity() {
     };
 }
 
+export class Server {
+    static async start({relay, approved, native, timeoutMs, signal, budget = 65536}) {
+        checkRelay(relay, approved);
+        await load();
+        policy(timeoutMs, signal, budget);
+        let key = Identity.generate(), peer, stream;
+        const material = new Uint8Array(64);
+        crypto.getRandomValues(material.subarray(32));
+        function clear() {
+            material.fill(0);
+            key?.free();
+            key = undefined;
+        }
+        function available() {
+            if (!key) throw 'closed';
+            if (stream) throw 'busy';
+        }
+        const publicKey = key.public();
+        return {
+            get publicKey() { return publicKey.slice(); },
+            address() {
+                if (!key) throw 'closed';
+                return invitation(key, material.subarray(32), native);
+            },
+            async allow(bytes) {
+                available();
+                if (!(bytes instanceof Uint8Array) || bytes.length !== 32 || !bytes.some(Boolean)) throw 'peer';
+                if (peer && !peer.every((b,i) => b === bytes[i])) throw 'capacity';
+                peer = new Uint8Array(bytes);
+            },
+            async listen(port) {
+                available();
+                if (!peer) throw 'denied';
+                if (!Number.isInteger(port) || port < 1 || port > 65535) throw 'policy';
+                policy(timeoutMs, signal, budget);
+                const input = material.slice();
+                input.set(peer);
+                const session = key.listen(input, port);
+                try { stream = connect(session, relay, timeoutMs, signal, budget, clear); }
+                catch { session.free(); clear(); throw 'handshake'; }
+                await stream[waitFor]('register');
+                let accepted = false, closed = false;
+                return {
+                    port,
+                    async accept({signal} = {}) {
+                        if (closed) throw 'closed';
+                        if (accepted) throw 'busy';
+                        await stream[waitFor]('accepted', signal);
+                        if (closed || !key) throw 'closed';
+                        if (accepted) throw 'busy';
+                        accepted = true;
+                        const {read, write, finishWriting, close} = stream;
+                        return {read, write, finishWriting, close, get peerKey() { return peer.slice(); }};
+                    },
+                    async close() {
+                        closed = true;
+                        if (!accepted) await stream.close();
+                    },
+                };
+            },
+            async close() {
+                clear();
+                await stream?.close();
+            },
+        };
+    }
+}
+
 function connect(session, relay, timeoutMs, signal, budget, release) {
     const ws = new WebSocket(relay, 'derp');
     ws.binaryType = 'arraybuffer';
     let pending = new Uint8Array(0), tick, closeTimer, result, stage, opened = false;
-    let reader, writer, settle;
+    let reader, writer, settle, waiter;
     const closed = new Promise(resolve => { settle = resolve; });
     const abort = () => finish('cancelled');
     const timer = setTimeout(() => finish('deadline'), timeoutMs);
@@ -43,6 +120,7 @@ function connect(session, relay, timeoutMs, signal, budget, release) {
         clearInterval(tick);
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
+        waiter?.reject(reason);
         reader?.reject(reason);
         writer?.reject(reason);
         reader = writer = pending = undefined;
@@ -64,6 +142,7 @@ function connect(session, relay, timeoutMs, signal, budget, release) {
         try { action(); } catch (e) { finish(typeof e === 'string' ? e : 'transport'); }
     }
     function progress() {
+        if (waiter && session.stage() === waiter.target) waiter.resolve();
         if (writer) {
             if (writer.bytes) {
                 const n = session.write(writer.bytes);
@@ -126,6 +205,26 @@ function connect(session, relay, timeoutMs, signal, budget, release) {
         });
     }
     return {
+        [waitFor](target, signal) {
+            return new Promise((resolve, reject) => {
+                if (result) return reject(result);
+                if (waiter) return reject('busy');
+                if (signal !== undefined && !(signal instanceof AbortSignal)) return reject('policy');
+                if (signal?.aborted) return reject('cancelled');
+                const cancel = () => waiter.reject('cancelled');
+                function reset() {
+                    signal?.removeEventListener('abort', cancel);
+                    waiter = undefined;
+                }
+                waiter = {
+                    target,
+                    resolve() { reset(); resolve(); },
+                    reject(reason) { reset(); reject(reason); },
+                };
+                signal?.addEventListener('abort', cancel, {once:true});
+                run(progress);
+            });
+        },
         read: bytes => submit(true, bytes),
         write: bytes => submit(false, bytes),
         finishWriting: () => submit(false, undefined, true),

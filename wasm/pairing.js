@@ -70,15 +70,61 @@ function decode(offer, expected, native) {
     const material = new Uint8Array(64);
     material.set(keys.p);
     material.set(keys.q, 32);
+    bytes.fill(0);
     return material;
 }
 
-export function pair(identity, {offer, expected, port, native}, relay, approved) {
-    requirePair(Number.isInteger(port) && port > 0 && port <= 65535 && native
-        && typeof relay === 'string' && relay === approved && relay.startsWith('wss://'));
+export function checkRelay(relay, approved) {
+    requirePair(typeof relay === 'string' && relay === approved && relay.startsWith('wss://'));
     let url;
     try { url = new URL(relay); } catch { throw 'policy'; }
     requirePair(url.origin + '/derp' === relay && url.port !== '0');
+}
+
+// CompactAddress with one explicit node, matching decode's private-region subset.
+export function invitation(identity, psk, native) {
+    requirePair(native?.h);
+    const bytes = new Uint8Array(65536);
+    let pos = 0;
+    function put(...values) {
+        requirePair(pos + values.length <= bytes.length);
+        bytes.set(values, pos);
+        pos += values.length;
+    }
+    function size(type, n) {
+        if (n < 24) put(type + n);
+        else if (n < 256) put(type + 24, n);
+        else put(type + 25, n >> 8, n);
+    }
+    try {
+        put(0xa4, 0x61, 112, 0x58, 32, ...identity.public(), 0x61, 107, 0x58, 32, ...identity.discovery());
+        put(0x61, 113, 0x58, 32);
+        bytes.set(psk, pos);
+        pos += 32;
+        put(0x61, 114, 0x81, 0xa1, 0x61, 78, 0x81, 0xa6);
+        for (const name of 'ht46sd') {
+            put(0x61, name.charCodeAt(0));
+            const value = native[name];
+            if (name === 's' || name === 'd') {
+                requirePair(Number.isInteger(value) && value >= (name === 's' ? -1 : 0) && value <= 65535);
+                if (value === -1) put(0x20);
+                else size(0, value);
+            } else {
+                requirePair(typeof value === 'string' && value.length <= bytes.length);
+                const text = new TextEncoder().encode(value);
+                size(0x60, text.length);
+                requirePair(pos + text.length <= bytes.length);
+                bytes.set(text, pos);
+                pos += text.length;
+            }
+        }
+        return 'tc' + bytes.subarray(0, pos).toBase64(encoding);
+    } finally { bytes.fill(0); }
+}
+
+export function pair(identity, {offer, expected, port, native}, relay, approved) {
+    requirePair(Number.isInteger(port) && port > 0 && port <= 65535 && native);
+    checkRelay(relay, approved);
     const material = decode(offer, expected, native);
     try { return identity.start(material, port); } finally { material.fill(0); }
 }

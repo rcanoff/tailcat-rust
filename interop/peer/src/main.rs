@@ -66,6 +66,7 @@ fn main() -> Result<()> {
                     Ok(())
                 }
                 "browser-server" => browser::run(input.trim()).await,
+                "browser-client" => browser::dial(input.trim().parse()?).await,
                 "keep-alive-server" => keep_alive_server(input.trim()).await,
                 "server" => server(input.trim(), None).await,
                 role if role.starts_with("proxy-") => {

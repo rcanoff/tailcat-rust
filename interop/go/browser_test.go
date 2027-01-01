@@ -178,8 +178,12 @@ func TestBrowserTransport(t *testing.T) {
 		{"consumer-peer-first", "complete", 1},
 		{"consumer-close", "closed", 1},
 		{"consumer-abort", "cancelled", 1},
+		{"accept-native", "complete", 2},
+		{"accept-browser", "complete", 2},
+		{"accept-unlisted", "denied", 0},
+		{"accept-psk", "tunnel", 0},
 	}
-	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof interrupt cancel cancel-read stall queue fresh consumer consumer-peer-first consumer-close consumer-abort")
+	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof interrupt cancel cancel-read stall queue fresh consumer consumer-peer-first consumer-close consumer-abort accept-native accept-browser accept-unlisted accept-psk")
 	completed := make(map[string]int)
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -215,7 +219,18 @@ func TestBrowserTransport(t *testing.T) {
 				}
 				return server, server.line(t), expected
 			}
-			server, offer, expectedKey := startService()
+			accepting := strings.HasPrefix(tc.mode, "accept-")
+			var server *peer
+			var offer string
+			var expectedKey []int
+			if !accepting {
+				server, offer, expectedKey = startService()
+			} else if tc.mode == "accept-native" {
+				server = startPeer(t, ctx, bin, "Rust", "browser-client", fmt.Sprint(port))
+				if json.Unmarshal([]byte(server.line(t)), &expectedKey) != nil || len(expectedKey) != 32 {
+					t.Fatal("invalid dialing identity")
+				}
+			}
 			finishService := func() {
 				server.replyVerified(t)
 				if server.line(t) != fmt.Sprint(tc.ops) {
@@ -235,7 +250,9 @@ func TestBrowserTransport(t *testing.T) {
 			proxy.ErrorLog = log.New(io.Discard, "", 0)
 			want := int32(1)
 			switch tc.mode {
-			case "denied", "fresh":
+			case "accept-browser":
+				want = 4
+			case "denied", "fresh", "accept-native", "accept-unlisted", "accept-psk":
 				want = 2
 			case "unapproved", "untrusted":
 				want = 0
@@ -302,7 +319,10 @@ func TestBrowserTransport(t *testing.T) {
 				})
 			}
 			endpoint := "/step"
-			if consumer {
+			if accepting {
+				serve("/{$}", "accept.html")
+				serve("/dial", "accept.html")
+			} else if consumer {
 				endpoint = "/enroll"
 				serve("/{$}", "consumer.html")
 			} else {
@@ -319,6 +339,7 @@ func TestBrowserTransport(t *testing.T) {
 			}
 			type event struct {
 				RejectedPairings        int
+				Invitation              string
 				Mode                    string
 				Key                     []int
 				Result                  string
@@ -330,7 +351,7 @@ func TestBrowserTransport(t *testing.T) {
 			ack := make(chan bool, 1)
 			mux.HandleFunc("POST "+endpoint, func(w http.ResponseWriter, r *http.Request) {
 				var e event
-				if r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&e) != nil {
+				if r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&e) != nil {
 					http.Error(w, "invalid", 400)
 					return
 				}
@@ -345,7 +366,7 @@ func TestBrowserTransport(t *testing.T) {
 					return
 				}
 				w.Header().Set("Cache-Control", "no-store")
-				if len(e.Key) == 0 {
+				if len(e.Key) == 0 && !(accepting && e.Stage == "setup") {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
@@ -382,6 +403,40 @@ func TestBrowserTransport(t *testing.T) {
 				}
 			}
 			e := next()
+			if accepting {
+				if e.Stage != "setup" {
+					t.Fatal("missing listener setup")
+				}
+				ack <- true
+				if server != nil {
+					for range 2 {
+						if invitation := next().Invitation; invitation == "" {
+							t.Fatal("missing browser invitation")
+						} else if _, err := fmt.Fprintln(server.in, invitation); err != nil {
+							t.Fatal(err)
+						}
+						ack <- true
+					}
+					server.finish(t)
+				}
+				result := next()
+				ack <- true
+				if result.Result != tc.want || result.Received != tc.ops {
+					t.Fatalf("accept outcome %q, exchanges %d", result.Result, result.Received)
+				}
+				deadline, stop := context.WithTimeout(ctx, 2*time.Second)
+				defer stop()
+				for _, exit := range exits {
+					if !relayExited(deadline, exit) {
+						t.Fatal("missing relay exit")
+					}
+				}
+				if negotiated.Load() != want || active.Load() != 0 {
+					t.Fatal("wrong listener relay lifecycle")
+				}
+				completed[tc.mode]++
+				return
+			}
 			if len(e.Key) != 32 {
 				t.Fatal("missing browser identity")
 			}
