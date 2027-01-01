@@ -160,9 +160,20 @@ Baseline observations (df93ff1): release Wasm 401,892 bytes; linear memory 1,179
 
 ## Public discovery check — 2027-01-01
 
-The single attempted cross-origin check from loopback in Chrome for Testing
-151.0.7922.34 timed out without returning observations. Map validation,
-region codes, timings and selection were not verified in this run.
+From `http://localhost` in a fresh Chrome for Testing 151.0.7922.34 profile,
+`fetchDerpMap()` fetched and validated the public map cross-origin in 373 ms.
+`fastestRegion` probed all four regions concurrently and selected `fra` in
+816 ms overall. Times from WebSocket creation to the server-key frame:
+
+| Region code | Time (ms) |
+| --- | ---: |
+| nyc | 311 |
+| sfo | 554 |
+| fra | 62 |
+| tok | 814 |
+
+Each probe stopped before client-info. No authentication or application
+data was sent. These timings reflect one network path, not a global ranking.
 
 ## Public relay WebSocket check — 2026-12-31 (#103)
 
