@@ -1,3 +1,18 @@
+// Only the browser-facing subset of these native modules is reachable here.
+#[allow(dead_code)]
+#[path = "../../src/admission.rs"]
+mod admission;
+#[path = "../../src/error.rs"]
+mod error;
+#[allow(dead_code)]
+#[path = "../../src/protocol.rs"]
+mod protocol;
+#[allow(dead_code)]
+#[path = "../../src/wire_codec.rs"]
+mod wire;
+use error::{Error, Result};
+use protocol::PeerKey;
+
 mod session;
 mod tcp;
 

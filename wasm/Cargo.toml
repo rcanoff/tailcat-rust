@@ -14,6 +14,14 @@ crate-type = ["cdylib"]
 preflight = []
 
 [dependencies]
+anyhow = { version = "=1.0.105", default-features = false, features = ["std"] }
+base64 = "0.22"
+ciborium = { version = "=0.2.2", default-features = false, features = ["std"] }
+hex = "0.4"
+rustls = { version = "=0.23.49", default-features = false }
+serde = { version = "1", features = ["derive"] }
+x25519-dalek = "2"
+zeroize = { version = "1", features = ["derive"] }
 boringtun = { path = "target/boringtun-0.7.1", version = "=0.7.1", default-features = false }
 crypto_box = { version = "0.9", features = ["salsa20", "getrandom"] }
 hmac = "0.12"
