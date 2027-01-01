@@ -107,6 +107,16 @@ pub struct Session {
     start: Instant,
     tcp: Option<Connection>,
 }
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for Session {
+    fn drop(&mut self) {
+        // NoiseParams wipes its live key, but moving Tunn into the JS-owned
+        // session leaves stack copies (14 KiB deep in the release build).
+        zeroize::zeroize_stack::<32768>();
+    }
+}
+
 impl Session {
     fn enqueue(&mut self, kind: u8, body: &[u8]) -> Check<()> {
         if self.output.len() >= 16 || body.len() > 2048 {

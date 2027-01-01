@@ -109,6 +109,38 @@ test('server close leaves no invitation in Wasm', async () => {
     assert.equal(Buffer.from(memory.buffer).includes(raw.subarray(77,109)), false);
 });
 
+for (const refused of [true, false]) {
+    test(`Wasm forgets PSK after ${refused ? 'pin refusal' : 'session close'}`, async () => {
+        const memory = await linearMemory();
+        const secret = crypto.getRandomValues(new Uint8Array(32));
+        const bytes = Buffer.from(compact, 'hex');
+        bytes.set(secret, 77);
+        const offer = offerOf(bytes);
+        const identity = Identity.generate();
+        const connect = () => pair(identity, {offer, expected:refused ? key(4) : expected,
+            native, port:80}, relay, relay);
+        const present = () => Buffer.from(memory.buffer).includes(secret);
+        try {
+            assert.equal(present(), false);
+            if (refused) assert.throws(connect, policy);
+            else connect().free();
+            assert.equal(present(), false);
+        } finally { identity.free(); }
+    });
+}
+
+test('listener close wipes PSK in JS and Wasm', async () => {
+    const memory = await linearMemory();
+    const material = crypto.getRandomValues(new Uint8Array(64));
+    const secret = material.slice(32);
+    const identity = Identity.generate();
+    try {
+        identity.listen(material, 80).free();
+        assert.ok(material.every(byte => byte === 0));
+        assert.equal(Buffer.from(memory.buffer).includes(secret), false);
+    } finally { identity.free(); }
+});
+
 test('private invitation corpus', async () => {
     await init({module_or_path:await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url))});
     for (const hex of [compact, explicit, compact.replace(/^a4/, 'a56179f4')]) {

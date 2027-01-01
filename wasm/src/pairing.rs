@@ -10,7 +10,9 @@ use zeroize::{Zeroize, Zeroizing};
 // Native decoding normalizes omissions and accepts indefinite CBOR. Check only
 // representation constraints here, before allocating the native value tree.
 // All containers in this subset are maps or singleton arrays of maps.
-fn compact_fields(mut bytes: &[u8]) -> Option<u8> {
+fn compact_fields(mut bytes: &[u8]) -> Option<(u8, usize)> {
+    let len = bytes.len();
+    let mut secret = None;
     let mut present = 0;
     let mut fields = 0;
     while let Some((&head, rest)) = bytes.split_first() {
@@ -36,7 +38,12 @@ fn compact_fields(mut bytes: &[u8]) -> Option<u8> {
             0x81 | 0xf4 | 0x20 | 0..=23 => (),
             0x18 if *bytes.first()? >= 24 => bytes = &bytes[1..],
             0x19 if *bytes.first()? != 0 => bytes = bytes.get(2..)?,
-            0x58 if *bytes.first()? == 32 => bytes = bytes.get(33..)?,
+            0x58 if *bytes.first()? == 32 => {
+                if name == b'q' && secret.replace(len - bytes.len() + 1).is_some() {
+                    return None;
+                }
+                bytes = bytes.get(33..)?;
+            }
             0x60..=0x77 => bytes = bytes.get(usize::from(value - 0x60)..)?,
             0x78 if *bytes.first()? >= 24 => bytes = bytes.get(1 + usize::from(bytes[0])..)?,
             0x79 if *bytes.first()? != 0 => {
@@ -46,7 +53,7 @@ fn compact_fields(mut bytes: &[u8]) -> Option<u8> {
             _ => return None,
         }
     }
-    Some(present)
+    Some((present, secret?))
 }
 
 #[wasm_bindgen]
@@ -117,7 +124,7 @@ impl ApprovedNode {
 }
 
 impl ApprovedNode {
-    fn validate(&self, offer: &[u8], material: &mut [u8; 64]) -> Option<u8> {
+    fn validate(&self, offer: &mut [u8], material: &mut [u8; 64]) -> Option<u8> {
         let text = std::str::from_utf8(offer).ok()?;
         let body = text.strip_prefix("tc")?;
         if body.len() > (65536usize * 4).div_ceil(3) {
@@ -125,9 +132,15 @@ impl ApprovedNode {
         }
         let mut bytes = Zeroizing::new(Vec::new());
         URL_SAFE_NO_PAD.decode_vec(body, &mut bytes).ok()?;
-        let present = compact_fields(&bytes)?;
+        let (present, offset) = compact_fields(&bytes)?;
+        // Keep q out of CBOR scratch space and by-value ConnInfo moves. The
+        // shared parser still checks the complete structure, including q.
+        let secret = &mut bytes[offset..offset + 32];
+        material[32..].copy_from_slice(secret);
+        secret.zeroize();
+        URL_SAFE_NO_PAD.encode_slice(&*bytes, &mut offer[2..]).ok()?;
         drop(bytes);
-        let info = protocol::parse_addr(text).ok()?;
+        let info = protocol::parse_addr(std::str::from_utf8(offer).ok()?).ok()?;
         let [region] = info.region.as_slice() else {
             return None;
         };
@@ -136,11 +149,11 @@ impl ApprovedNode {
         };
         let approved = &self.0;
         let disco = info.server_disco_public?;
-        let psk = info.preshared_key?;
+        info.preshared_key.as_ref()?;
         if info.server_public == [0; 32]
             || disco == [0; 32]
             || disco == info.server_public
-            || psk.0 == [0; 32]
+            || material[32..] == [0; 32]
             || node.host_name != approved.host_name
             || node.cert_name != approved.cert_name
             || node.ipv4 != approved.ipv4
@@ -151,7 +164,6 @@ impl ApprovedNode {
             return None;
         }
         material[..32].copy_from_slice(&info.server_public);
-        material[32..].copy_from_slice(&psk.0);
         Some(present)
     }
 }
@@ -183,7 +195,8 @@ mod tests {
             let address = protocol::Address::parse(&offer).unwrap();
             assert!(address.peer_key() == id.0.public_key());
             let mut material = [0; 64];
-            assert!(node().validate(offer.as_bytes(), &mut material).is_some());
+            let mut encoded = offer.into_bytes();
+            assert!(node().validate(&mut encoded, &mut material).is_some());
             assert!(material[..32] == id.0.public() && material[32..] == [3; 32]);
         }
     }
