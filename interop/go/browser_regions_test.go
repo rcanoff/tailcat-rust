@@ -36,7 +36,7 @@ func TestBrowserRegions(t *testing.T) {
 	site := serve(mux)
 	regions := map[int]any{}
 	closed := make(chan int, 8)
-	for id, delay := range []time.Duration{300 * time.Millisecond, 0, -1, -2} {
+	for id, delay := range []time.Duration{300 * time.Millisecond, 0, -1, -2, 0} {
 		s := serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.RequestURI() != "/derp" || r.Header.Get("Origin") != site.URL || r.Header.Get("Sec-WebSocket-Protocol") != "derp" {
 				t.Error("unexpected probe request")
@@ -58,6 +58,9 @@ func TestBrowserRegions(t *testing.T) {
 				time.Sleep(delay)
 				frame := make([]byte, 45)
 				copy(frame, "\x01\x00\x00\x00\x28DERP🔑")
+				if id != 4 {
+					frame[13] = 9
+				}
 				if err := c.Write(ctx, websocket.MessageBinary, frame); err != nil {
 					t.Error(err)
 					return
@@ -107,7 +110,7 @@ func TestBrowserRegions(t *testing.T) {
 	defer func() { syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); cmd.Wait() }()
 	select {
 	case got := <-results:
-		for _, name := range strings.Fields("valid malformed oversized non-json faster unreachable none cancellation deadline") {
+		for _, name := range strings.Fields("valid malformed oversized non-json faster unreachable none cancellation deadline zero-first zero-only native relay approved") {
 			t.Run(name, func(t *testing.T) {
 				if got[name] != "ok" {
 					t.Fatalf("missing or failed: %q", got[name])
@@ -118,8 +121,8 @@ func TestBrowserRegions(t *testing.T) {
 		t.Fatal("missing Chrome results")
 	}
 	if !t.Failed() {
-		counts := [4]int{}
-		for range 5 {
+		counts := [5]int{}
+		for range 8 {
 			select {
 			case id := <-closed:
 				counts[id]++
@@ -127,7 +130,7 @@ func TestBrowserRegions(t *testing.T) {
 				t.Fatal("missing probe close")
 			}
 		}
-		if counts != [4]int{1, 2, 0, 2} {
+		if counts != [5]int{2, 2, 0, 2, 2} {
 			t.Fatalf("unexpected probe counts %v", counts)
 		}
 	}

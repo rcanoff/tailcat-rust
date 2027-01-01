@@ -89,6 +89,7 @@ const server = await Server.start({region, signal, timeoutMs:10000});
 Node's `region`. It reads `https://tailcat.dev/derpmap.json` or an explicit
 HTTPS `url` without redirects or credentials. The map must be `application/json`
 and at most 8 MiB after decompression. No relay is contacted by this call.
+Both helpers accept at most 256 regions and 64 nodes per region.
 
 `fastestRegion` is optional: pick an approved entry directly to avoid probing.
 It measures the first non-STUN-only node per region, four probes at a time,
@@ -102,7 +103,9 @@ They reject with `RelayError`; inspect `code` for `policy`, `invalid-map`
 authenticated pairing, not two independent speed tests. Treat `region` as
 an explicit approval, never as information to trust from the invitation.
 It supplies `native`, `relay` and `approved` using the same first relay node
-and DERPPort (default 443). Browser WSS uses HostName and normal browser TLS,
+and DERPPort (default 443). Omit `native` even if it matches. If supplied,
+`relay` and `approved` must each exactly match the derived canonical WSS URL.
+Browser WSS uses HostName and normal browser TLS,
 not native address or certificate overrides. Use the original explicit pins
 instead for separate native and browser endpoints.
 
