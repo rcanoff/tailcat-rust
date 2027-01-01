@@ -1,8 +1,26 @@
+// Only the browser-facing subset of these native modules is reachable here.
+#[allow(dead_code)]
+#[path = "../../src/admission.rs"]
+mod admission;
+#[allow(dead_code)]
+#[path = "../../src/error.rs"]
+mod error;
+#[allow(dead_code)]
+#[path = "../../src/protocol.rs"]
+mod protocol;
+#[allow(dead_code)]
+#[path = "../../src/wire_codec.rs"]
+mod wire;
+use error::{Error, Result};
+use protocol::PeerKey;
+
+mod pairing;
 mod session;
 mod tcp;
 
 type Check<T> = Result<T, &'static str>;
 
+#[cfg(any(test, feature = "preflight"))]
 use boringtun::x25519::StaticSecret;
 #[cfg(feature = "preflight")]
 use boringtun::{
@@ -14,6 +32,7 @@ use wasm_bindgen::prelude::*;
 #[cfg(feature = "preflight")]
 use web_time::{Instant, SystemTime};
 
+#[cfg(any(test, feature = "preflight"))]
 fn secret() -> StaticSecret {
     let mut bytes = [0; 32];
     getrandom::getrandom(&mut bytes).unwrap();

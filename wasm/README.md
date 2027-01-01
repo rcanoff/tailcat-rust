@@ -51,8 +51,9 @@ is `listener.port`. `await listener.accept({signal})` returns the stream and
 its authenticated `peerKey` only after TCP connects. Cancelling this wait
 leaves the listener open. Closing the listener leaves an accepted stream open.
 Always `await server.close()` in `finally`; start a fresh server for another
-session. The server deadline runs from listen through stream close. An
-unlisted registration ends the wait with `denied`; a wrong PSK can leave
+session. The server deadline runs from listen through stream close. A
+well-formed registration from an unlisted peer ends the wait immediately
+with `denied`; a wrong PSK can leave
 the listener waiting until `deadline` because only the dialer sees the mismatch.
 
 Use nonempty Uint8Array views up to 65536 bytes, unchanged until settlement.
@@ -156,7 +157,9 @@ The private driver supplies framing. It advances writes only by the accepted cou
 
 Go owns the loopback DERP fixture, private TLS front end, ephemeral browser profile, native peer and deadlines. Only the disposable browser process trusts the fresh loopback certificate's SPKI. The private same-origin POST response carries the untouched native invitation, separately reported service public identity, fixture-approved native node and service port. The driver approves the WSS endpoint separately; its port need not match native DERP. The browser normally returns only its public identity and test observations. In `accept-native`, it also posts a private invitation to `/step` for the native dialer. This secret transfer trusts the loopback-only harness. No invitation or application bytes appear in URLs or logs.
 
-`pairing.js` adapts `src/protocol.rs` at `487f9f690801cd43b4cc6683f21c7a1e7def15cd` (BSD-3-Clause, see NOTICE). It accepts a strict private subset: canonical unpadded `tc` base64url, at most 64 KiB decoded, definite compact CBOR, nonzero distinct server and discovery keys, required nonzero classic PSK, one embedded region and one exactly approved node. No region lookup during pairing, hybrid, alternate nodes or trust overrides. The caller must provision an approved region or independent native and WSS pins. Requires browser Uint8Array base64 support. The `unapproved` case also requires 16 offline pairing rejections and zero contacts. The binary test failed against a listener on 8443 before port selection; it now uses 8443 while the other cases use 4433.
+Browser invitations are byte-compatible with native compact output. `server.address()` omits empty node strings and zero ports, applies the 64 KiB limit to that compact form, and requires the same host syntax as relay selection (253 characters maximum). Older invitations with explicit defaults still work. Pairing uses the native Rust parser with stricter browser checks: canonical unpadded `tc` base64url, at most 64 KiB decoded, definite minimally encoded CBOR, nonzero distinct server and discovery keys, required nonzero classic PSK, one embedded region and one exactly approved node. No region lookup during pairing, hybrid, alternate nodes or trust overrides. The caller must provision an approved region or independent native and WSS pins. The `unapproved` case requires 16 offline pairing rejections and zero contacts.
+
+Unlike the previous browser listener, the browser now follows native behavior and ignores registration pings with an all-zero sender instead of returning `denied`. The listener keeps waiting for the listed peer until the original deadline.
 
 The browser runs the RNG and clock preflight before each case. The WebAssembly endpoint performs DERP box authentication and registration, WireGuard and IPv6 TCP. The browser supplies WSS to `/derp` with `derp` negotiated. Both relay front ends terminate at the same real Tailscale DERP server. Only the endpoints see application bytes. The browser writes the example's single newline-framed request on port 4433 and half-closes. The native peer checks authenticated identity, complete request and EOF; the browser checks the exact reply and FIN. No request replay or reconnect.
 
@@ -193,8 +196,10 @@ All four connections negotiated `derp` and received a binary server-key frame (t
 
 ## Source and notices
 
-Adapted only the client-side registration, address mapping, DERP framing/authentication, tunnel and socket device from `src/{protocol,derp,wire,runtime}.rs` and example framing from `examples/common/mod.rs` at `8253d14ea1f86adeeba34e6e11fb3c161101eb33`. `build.sh` checks SHA-256 of those inputs. The separate target replaces native Tokio networking and scheduling with browser WSS and bounded, single-session polling. It does not import the native server or proxy application plaintext. Preserve [the project license](../LICENSE), [inherited notices and original revisions](../THIRD_PARTY_NOTICES.md) and [dependency notices](../DEPENDENCY_LICENSES.txt).
+The browser crate compiles `src/{protocol,wire_codec,admission,error}.rs` directly by path from the same checkout. These modules supply native identities, keys, relay types, compact invitations, IPv6 mapping, discovery, frame checks, headers and authenticated boxes. The browser keeps its own WSS, session and TCP drivers with bounded single-session polling instead of Tokio.
 
-The native split from `e82b76bbc04247407242a9559cb2ef22316305ed` moved relay map I/O and probing from `src/protocol.rs` to `src/relay_map.rs`, and frame checks, header encoding and boxes from `src/wire.rs` to `src/wire_codec.rs`. `build.sh` checks both halves of each split. The browser still builds its own copies.
+`build.sh` checks SHA-256 only for mirrored sources: `src/{derp,runtime,wire,relay_map}.rs` and `examples/common/mod.rs`. These adaptations began at `8253d14ea1f86adeeba34e6e11fb3c161101eb33`, before the native relay-map and wire-codec split. Preserve [the project license](../LICENSE), [inherited notices and original revisions](../THIRD_PARTY_NOTICES.md), [dependency notices](../DEPENDENCY_LICENSES.txt) and the [browser lock inventory](NOTICE). The inventory lists all locked packages except `browser-check`, including target-specific dependencies, from `cargo metadata --locked --format-version 1 --manifest-path wasm/Cargo.toml`.
 
 `prepare.sh` verifies the crates.io BoringTun 0.7.1 archive against the native lock before unpacking locally. `clock.patch` replaces the clock providers in that copy with web-time 1.1.0 and clears its stored PSK on drop. BoringTun session keys are not cleared on close. Defaults remain off. getrandom 0.2.17 uses its JS backend, js-sys 0.3.107 and wasm-bindgen 0.2.130. Registry checksums are in `Cargo.lock`. See [BSD and MIT/Apache notices](NOTICE) and [LLVM tools notice](LLVM-NOTICE). Generated source, binaries, isolated tools and browser state do not belong in version control.
+
+The session stack scrub is sized for this build, so rerun the memory-disposal tests whenever the compiler, release profile or BoringTun changes.

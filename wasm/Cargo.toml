@@ -5,6 +5,7 @@ exclude = ["target/boringtun-0.7.1"]
 name = "browser-check"
 version = "0.0.0"
 edition = "2024"
+license = "BSD-3-Clause"
 publish = false
 
 [lib]
@@ -14,6 +15,14 @@ crate-type = ["cdylib"]
 preflight = []
 
 [dependencies]
+anyhow = { version = "=1.0.105", default-features = false, features = ["std"] }
+base64 = "0.22"
+ciborium = { version = "=0.2.2", default-features = false, features = ["std"] }
+hex = "0.4"
+rustls = { version = "=0.23.49", default-features = false }
+serde = { version = "1", features = ["derive"] }
+x25519-dalek = "2"
+zeroize = { version = "1", features = ["derive"] }
 boringtun = { path = "target/boringtun-0.7.1", version = "=0.7.1", default-features = false }
 crypto_box = { version = "0.9", features = ["salsa20", "getrandom"] }
 hmac = "0.12"
@@ -25,3 +34,8 @@ getrandom = { version = "=0.2.17", features = ["js"] }
 js-sys = "=0.3.107"
 wasm-bindgen = "=0.2.130"
 web-time = "=1.1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1

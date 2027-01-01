@@ -19,7 +19,7 @@ function label(value) {
     return value === undefined || (typeof value === 'string' && value.length <= 256 && value.isWellFormed());
 }
 
-function host(value) {
+export function host(value) {
     return typeof value === 'string' && value.length <= 253 &&
         value.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) &&
         new URL(`https://${value}`).hostname === value.toLowerCase();

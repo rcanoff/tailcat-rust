@@ -1,38 +1,32 @@
 // Copyright (c) 2020 Tailscale Inc & contributors.
 // SPDX-License-Identifier: BSD-3-Clause
-// Adapted from src/{wire,derp,protocol,runtime}.rs; see ../THIRD_PARTY_NOTICES.md.
-use crate::{Check, tcp::Connection};
+// Browser driver adapted from src/{derp,runtime}.rs; see ../NOTICE.
+use crate::{
+    Check, PeerKey,
+    protocol::{self, PresharedKey},
+    tcp::Connection,
+    wire,
+};
 use boringtun::{
     noise::{Tunn, TunnResult, errors::WireGuardError},
-    x25519::{PublicKey, StaticSecret},
+    x25519::StaticSecret,
 };
-use crypto_box::{
-    SalsaBox, SecretKey,
-    aead::{Aead, AeadCore},
-};
-use hmac::{Hmac, Mac};
-use rand::rngs::OsRng;
-use sha2::Sha256;
 use std::{cell::Cell, collections::VecDeque};
 use wasm_bindgen::prelude::*;
 use web_time::Instant;
 
 #[wasm_bindgen]
-pub struct Identity(StaticSecret, Cell<u32>);
+pub struct Identity(pub(crate) protocol::Identity, Cell<u32>);
 #[wasm_bindgen]
 impl Identity {
     pub fn generate() -> Self {
-        let mut bytes = crate::secret().to_bytes();
-        bytes[0] &= 248;
-        bytes[31] &= 127;
-        bytes[31] |= 64;
-        Self(bytes.into(), Cell::new(rand::random()))
+        Self(protocol::Identity::generate(), Cell::new(rand::random()))
     }
     pub fn public(&self) -> Vec<u8> {
-        PublicKey::from(&self.0).as_bytes().to_vec()
+        self.0.public().to_vec()
     }
     pub fn discovery(&self) -> Check<Vec<u8>> {
-        Ok(self.disco()?.to_vec())
+        Ok(self.0.discovery_key().to_vec())
     }
     pub fn listen(&self, material: &mut [u8], port: u16) -> Check<Session> {
         let session = self.session(material, port, true);
@@ -46,24 +40,22 @@ impl Identity {
     }
 }
 impl Identity {
-    fn disco(&self) -> Check<[u8; 32]> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(self.0.as_bytes()).map_err(|_| "identity")?;
-        mac.update(b"github.com/tailscale/tailcat disco key v1");
-        let disco = StaticSecret::from(<[u8; 32]>::from(mac.finalize().into_bytes()));
-        Ok(PublicKey::from(&disco).to_bytes())
-    }
     fn session(&self, offer: &[u8], port: u16, listening: bool) -> Check<Session> {
         if offer.len() != 64 || port == 0 {
             return Err("offer");
         }
-        let peer: [u8; 32] = offer[..32].try_into().unwrap();
-        let psk: [u8; 32] = offer[32..].try_into().unwrap();
-        if peer == [0; 32] || psk == [0; 32] {
+        let peer = PeerKey::from_bytes(offer[..32].try_into().unwrap()).map_err(|_| "offer")?;
+        let psk = PresharedKey::from(<[u8; 32]>::try_from(&offer[32..]).unwrap());
+        if psk.0 == [0; 32] {
             return Err("offer");
         }
+        let secret = StaticSecret::from(self.0.export_secret());
+        let node = self.0.public_key();
         if listening
-            && (peer == PublicKey::from(&self.0).to_bytes()
-                || !self.0.diffie_hellman(&peer.into()).was_contributory())
+            && (peer == node
+                || !secret
+                    .diffie_hellman(&peer.to_bytes().into())
+                    .was_contributory())
         {
             return Err("peer");
         }
@@ -73,16 +65,16 @@ impl Identity {
         let index = self.1.get();
         self.1.set(index.wrapping_add(1));
         Ok(Session {
-            key: SecretKey::from(self.0.to_bytes()),
-            node: PublicKey::from(&self.0).to_bytes(),
-            disco: self.disco()?,
+            key: self.0.clone(),
+            node: node.to_bytes(),
+            disco: self.0.discovery_key(),
             listening,
-            peer,
+            peer: peer.to_bytes(),
             port,
             tunnel: Tunn::new(
-                self.0.clone(),
-                peer.into(),
-                Some(psk),
+                secret,
+                peer.to_bytes().into(),
+                Some(psk.0),
                 (!listening).then_some(25),
                 index & 0xff_ffff,
                 None,
@@ -97,13 +89,13 @@ impl Identity {
 
 enum Phase {
     Greeting,
-    Auth(Box<SalsaBox>),
+    Auth([u8; 32]),
     Register,
     Connected,
 }
 #[wasm_bindgen]
 pub struct Session {
-    key: SecretKey,
+    key: protocol::Identity,
     node: [u8; 32],
     disco: [u8; 32],
     peer: [u8; 32],
@@ -115,14 +107,23 @@ pub struct Session {
     start: Instant,
     tcp: Option<Connection>,
 }
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for Session {
+    fn drop(&mut self) {
+        // NoiseParams wipes its live key, but moving Tunn into the JS-owned
+        // session leaves stack copies (14 KiB deep in the release build).
+        zeroize::zeroize_stack::<32768>();
+    }
+}
+
 impl Session {
     fn enqueue(&mut self, kind: u8, body: &[u8]) -> Check<()> {
         if self.output.len() >= 16 || body.len() > 2048 {
             return Err("capacity");
         }
         let mut frame = Vec::with_capacity(body.len() + 5);
-        frame.push(kind);
-        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&wire::encode_frame_header(kind, body).map_err(|_| "capacity")?);
         frame.extend_from_slice(body);
         self.output.push_back(frame);
         Ok(())
@@ -134,9 +135,10 @@ impl Session {
     }
     fn network(&mut self, packet: &[u8]) -> Check<()> {
         if self.listening && packet[32..].starts_with(b"meow\x01") && packet.len() >= 101 {
-            let sender = &packet[37..69];
-            let disco = &packet[69..101];
-            if sender != &packet[..32] || disco == [0; 32] || disco == sender {
+            let Some((sender, _)) = protocol::parse_meow_ping(&packet[32..]) else {
+                return Ok(());
+            };
+            if sender != packet[..32] {
                 return Ok(());
             }
             if sender != self.peer {
@@ -150,14 +152,14 @@ impl Session {
                 self.tcp = Some(Connection::listen(&self.node, &self.peer, self.port)?);
                 self.phase = Phase::Connected;
             }
-            return self.send(b"meow\x02");
+            return self.send(&protocol::encode_meowed());
         }
         if !packet.starts_with(&self.peer) {
             return Ok(());
         }
         let packet = &packet[32..];
         if matches!(self.phase, Phase::Register) {
-            if !self.listening && packet == b"meow\x02" {
+            if !self.listening && packet.len() == 5 && protocol::is_meowed_packet(packet) {
                 self.tcp = Some(Connection::new(&self.node, &self.peer, self.port)?);
                 self.phase = Phase::Connected;
             }
@@ -197,37 +199,28 @@ impl Session {
 #[wasm_bindgen]
 impl Session {
     pub fn frame(&mut self, kind: u8, body: &[u8]) -> Check<()> {
-        if body.len() > 65568 {
+        if body.len() > wire::MAX_PACKET + 32 {
             return Err("capacity");
         }
+        wire::check_frame_length(body.len()).map_err(|_| "capacity")?;
         match (&self.phase, kind) {
-            (Phase::Greeting, 1)
-                if body.len() >= 40 && body.starts_with(b"DERP\xf0\x9f\x94\x91") =>
-            {
+            (Phase::Greeting, 1) if body.len() >= 40 && body.starts_with(wire::DERP_MAGIC) => {
                 let remote: [u8; 32] = body[8..40].try_into().unwrap();
                 if remote == [0; 32] {
                     return Err("greeting");
                 }
-                let cipher = SalsaBox::new(&remote.into(), &self.key);
-                let nonce = SalsaBox::generate_nonce(&mut OsRng);
                 let mut data = self.node.to_vec();
-                data.extend_from_slice(&nonce);
                 let info = &br#"{"version":2,"CanAckPings":true,"AppName":"tailcat-client"}"#[..];
-                data.extend(cipher.encrypt(&nonce, info).map_err(|_| "auth")?);
+                data.extend(wire::seal_box(&self.key.0, &remote, info).map_err(|_| "auth")?);
                 self.enqueue(2, &data)?;
-                self.phase = Phase::Auth(Box::new(cipher));
+                self.phase = Phase::Auth(remote);
             }
-            (Phase::Auth(cipher), 3) if body.len() >= 40 => {
-                let info = cipher
-                    .decrypt(body[..24].into(), &body[24..])
-                    .map_err(|_| "auth")?;
+            (Phase::Auth(remote), 3) if body.len() >= 40 => {
+                let info = wire::open_box(&self.key.0, remote, body).map_err(|_| "auth")?;
                 let _: serde_json::Value = serde_json::from_slice(&info).map_err(|_| "auth")?;
                 self.enqueue(7, &[1])?;
                 if !self.listening {
-                    let mut ping = b"meow\x01".to_vec();
-                    ping.extend_from_slice(&self.node);
-                    ping.extend_from_slice(&self.disco);
-                    self.send(&ping)?;
+                    self.send(&protocol::encode_meow_ping(&self.node, &self.disco))?;
                 }
                 self.phase = Phase::Register;
             }
@@ -289,6 +282,12 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boringtun::x25519::PublicKey;
+    use crypto_box::{
+        SalsaBox, SecretKey,
+        aead::{Aead, AeadCore},
+    };
+    use rand::rngs::OsRng;
 
     struct Peer {
         key: StaticSecret,
@@ -299,7 +298,7 @@ mod tests {
         fn new(browser: &Identity) -> Self {
             let key = crate::secret();
             let psk = crate::secret().to_bytes();
-            let public = PublicKey::from(&browser.0);
+            let public = PublicKey::from(browser.0.public());
             let tunnel = Tunn::new(key.clone(), public, Some(psk), None, 1, None);
             Self { key, psk, tunnel }
         }
@@ -307,7 +306,7 @@ mod tests {
             PublicKey::from(&self.key).to_bytes()
         }
         fn listen(&self, browser: &Identity, port: u16) -> Connection {
-            let node = PublicKey::from(&browser.0).to_bytes();
+            let node = browser.0.public();
             Connection::listen(&self.public(), &node, port).unwrap()
         }
         /// Authenticates to a relay and registers with this peer.
@@ -315,6 +314,12 @@ mod tests {
             let mut offer = self.public().to_vec();
             offer.extend_from_slice(&self.psk);
             let mut session = browser.start(&mut offer, port).unwrap();
+            Self::authenticate(&mut session);
+            session.frame(5, &self.relayed(b"meow\x02")).unwrap();
+            assert_eq!(session.stage(), "tcp");
+            session
+        }
+        fn authenticate(session: &mut Session) {
             let relay = SecretKey::from(crate::secret().to_bytes());
             let mut greeting = b"DERP\xf0\x9f\x94\x91".to_vec();
             greeting.extend_from_slice(relay.public_key().as_bytes());
@@ -325,9 +330,6 @@ mod tests {
             info.extend(cipher.encrypt(&nonce, &b"{}"[..]).unwrap());
             session.frame(3, &info).unwrap();
             while session.drain().is_some() {}
-            session.frame(5, &self.relayed(b"meow\x02")).unwrap();
-            assert_eq!(session.stage(), "tcp");
-            session
         }
         fn relayed(&self, packet: &[u8]) -> Vec<u8> {
             let mut body = self.public().to_vec();
@@ -380,6 +382,46 @@ mod tests {
             }
             sent
         }
+    }
+
+    #[test]
+    fn listener_registration_filters_senders() {
+        let browser = Identity::generate();
+        let listed = Peer::new(&browser);
+        let unlisted = Peer::new(&browser).public();
+        let listen = || {
+            let mut material = [listed.public(), listed.psk].concat();
+            let mut session = browser.listen(&mut material, 4433).unwrap();
+            Peer::authenticate(&mut session);
+            session
+        };
+        let ping = |sender: [u8; 32]| [&sender[..], b"meow\x01", &sender, &[1; 32]].concat();
+        let valid = ping(listed.public());
+        let mut no_disco = ping(unlisted);
+        no_disco[69..].fill(0);
+        let mut mismatch = ping(unlisted);
+        mismatch[..32].copy_from_slice(&listed.public());
+        let mut truncated = ping(unlisted);
+        truncated.pop();
+        let mut wrong_version = ping(unlisted);
+        wrong_version[36] = 3;
+
+        let mut session = listen();
+        for (case, packet) in [
+            ("zero discovery", no_disco),
+            ("mismatched sender", mismatch),
+            ("truncated", truncated),
+            ("wrong version", wrong_version),
+            ("zero sender", ping([0; 32])),
+        ] {
+            assert_eq!(session.frame(5, &packet), Ok(()), "{case}");
+            assert_eq!(session.stage(), "register", "{case}");
+            assert!(session.drain().is_none(), "{case}");
+        }
+        session.frame(5, &valid).unwrap();
+        assert_eq!(session.stage(), "tcp");
+        assert_eq!(&session.drain().unwrap()[37..], b"meow\x02");
+        assert_eq!(listen().frame(5, &ping(unlisted)), Err("denied"));
     }
 
     /// Returns bytes readable now and whether EOF followed them.

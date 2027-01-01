@@ -1,7 +1,7 @@
 // Copyright (c) 2020 Tailscale Inc & contributors.
 // SPDX-License-Identifier: BSD-3-Clause
-// Adapted from src/runtime.rs and src/protocol.rs; see ../THIRD_PARTY_NOTICES.md.
-use super::Check;
+// Adapted from src/runtime.rs; see ../NOTICE.
+use crate::{Check, protocol::tc_addr_for_key as address};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
@@ -10,13 +10,6 @@ use smoltcp::{
     wire::{HardwareAddress, IpCidr, IpProtocol, Ipv6Packet, TcpPacket},
 };
 use std::{collections::VecDeque, io::Read, net::Ipv6Addr};
-
-fn address(key: &[u8; 32]) -> Ipv6Addr {
-    let mut ip = [0; 16];
-    ip[..6].copy_from_slice(&[0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]);
-    ip[6..].copy_from_slice(&key[..10]);
-    ip.into()
-}
 
 pub struct Connection {
     device: Packets,
