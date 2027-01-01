@@ -1,0 +1,48 @@
+<!doctype html>
+<script type="module">
+import * as sdk from './client.js';
+const results = {};
+async function test(name, run) {
+    try { await run(); results[name] = 'ok'; }
+    catch (e) { results[name] = e instanceof TypeError ? e.message : e.code ?? 'failed'; }
+}
+async function rejects(promise, code) {
+    try { await promise; } catch (e) {
+        if (e instanceof sdk.RelayError && e.code === code) return;
+        throw e;
+    }
+    throw Error('accepted');
+}
+const options = {timeoutMs:3000};
+const map = (name, opts = options) => sdk.fetchDerpMap({...opts, url:location.origin + '/map/' + name});
+let slow, fast, down, stall;
+await test('valid', async () => {
+    [slow, fast, down, stall] = await map('valid');
+    if (JSON.parse(fast).Nodes[0].HostName !== location.hostname) throw Error();
+    const server = await sdk.Server.start({...options, region:fast});
+    try { if (!server.address().startsWith('tc')) throw Error(); }
+    finally { await server.close(); }
+    await rejects(sdk.fetchDerpMap({...options,url:'http://' + location.host}), 'invalid-map');
+});
+for (const name of ['malformed','oversized','non-json']) {
+    await test(name, () => rejects(map(name), 'invalid-map'));
+}
+for (const [name, other] of [['faster',slow], ['unreachable',down]]) {
+    await test(name, async () => {
+        if (await sdk.fastestRegion([other,fast],options) !== fast) throw Error();
+    });
+}
+await test('none', () => rejects(sdk.fastestRegion([down],options), 'unavailable'));
+for (const name of ['cancellation','deadline']) {
+    await test(name, async () => {
+        const controller = new AbortController();
+        const abort = name === 'cancellation';
+        const opts = {signal:controller.signal, timeoutMs:abort ? 3000 : 250};
+        const code = abort ? 'cancelled' : 'deadline';
+        const pending = Promise.all([rejects(map('stall',opts),code), rejects(sdk.fastestRegion([stall],opts),code)]);
+        if (abort) setTimeout(() => controller.abort(), 250);
+        await pending;
+    });
+}
+await fetch('/results', {method:'POST', body:JSON.stringify(results)});
+</script>

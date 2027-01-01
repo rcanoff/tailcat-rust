@@ -25,10 +25,10 @@ mkdir "$out/generated"
 wasm-bindgen --target web --no-typescript --out-dir "$out/generated" "$module"
 mv "$out/generated/browser_check.js" "$out/generated/browser_check_bg.wasm" "$out/"
 rm -rf "$out/generated"
-cp client.js pairing.js NOTICE LLVM-NOTICE ../LICENSE ../THIRD_PARTY_NOTICES.md ../DEPENDENCY_LICENSES.txt "$out/"
+cp client.js pairing.js regions.js NOTICE LLVM-NOTICE ../LICENSE ../THIRD_PARTY_NOTICES.md ../DEPENDENCY_LICENSES.txt "$out/"
 {
     git rev-parse HEAD
-    shasum -a 256 Cargo.toml Cargo.lock src/*.rs clock.patch prepare.sh build.sh client.js pairing.js
+    shasum -a 256 Cargo.toml Cargo.lock src/*.rs clock.patch prepare.sh build.sh client.js pairing.js regions.js
 } > "$out/SOURCE"
 (cd "$out" && shasum -a 256 * > SHA256SUMS)
 rm -rf target/bundle

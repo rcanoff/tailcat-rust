@@ -72,6 +72,40 @@ identity for a new enrollment. Errors are short strings: check MIME/path for
 operation ordering for `busy`/`finished`, sizes for `capacity`. Treat `deadline`,
 `cancelled`, `interrupted` and transport errors as terminal; delivery may be partial.
 
+## Choosing a relay
+
+```js
+import {fetchDerpMap, fastestRegion, Server} from './assets/local/client.js';
+
+const regions = await fetchDerpMap({signal, timeoutMs:10000});
+const allowed = regions.filter(json => approve(JSON.parse(json)));
+const region = await fastestRegion(allowed, {signal, timeoutMs:10000});
+const server = await Server.start({region, signal, timeoutMs:10000});
+// On the other peer, after independent approval and authenticated pairing:
+// id.open({region, offer, expected, port, signal, timeoutMs:10000})
+```
+
+`fetchDerpMap` returns an array of Go DERP Region JSON **strings**, like
+Node's `region`. It reads `https://tailcat.dev/derpmap.json` or an explicit
+HTTPS `url` without redirects or credentials. The map must be `application/json`
+and at most 8 MiB after decompression. No relay is contacted by this call.
+
+`fastestRegion` is optional: pick an approved entry directly to avoid probing.
+It measures the first non-STUN-only node per region, four probes at a time,
+from WebSocket creation to the binary DERP server key, allowing three seconds
+per node. It closes without sending client-info or application messages.
+Both helpers accept an AbortSignal and a total `timeoutMs` (default 10000).
+They reject with `RelayError`; inspect `code` for `policy`, `invalid-map`
+(including fetch failures), `unavailable`, `cancelled` or `deadline`.
+
+**Both peers must use the same region.** Share the selected JSON during
+authenticated pairing, not two independent speed tests. Treat `region` as
+an explicit approval, never as information to trust from the invitation.
+It supplies `native`, `relay` and `approved` using the same first relay node
+and DERPPort (default 443). Browser WSS uses HostName and normal browser TLS,
+not native address or certificate overrides. Use the original explicit pins
+instead for separate native and browser endpoints.
+
 `consumer.html` is a separate executable consumer in the Go test below.
 It checks missing Wasm, a binary reversal on 9031, a final binary write after
 peer EOF, pending read settlement and terminal close/abort status. The native
@@ -100,12 +134,11 @@ export AR_wasm32_unknown_unknown="$tools/llvm-tools-1.100.1-aarch64-apple-darwin
 export PATH="$tools/tools/bin:$PATH"
 export CARGO_NET_OFFLINE=true GOPROXY=off
 export TAILCAT_CHROME="$HOME/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell"
-(cd interop/go && go test -tags browser -count=1 -timeout 5m -v -run '^TestBrowserTransport$' .)
+(cd interop/go && go test -tags browser -count=1 -timeout 5m -v -run '^TestBrowser' .)
 wc -c wasm/target/bundle/browser_check_bg.wasm
-(cd interop/go && go test -tags browser -count=1 -run '^TestBrowserEvidence$' .)
 ```
 
-The `browser` tag keeps native gates independent of local browser tooling. Require the parent and each of the 15 original, four consumer and four listener subtests exactly once. `fresh`, `accept-native` and `accept-browser` each run two exchanges. The listener cases check 8193 bytes each way and EOF, plus separate unlisted and wrong-PSK refusals. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
+The `browser` tag keeps native gates independent of local browser tooling. Require the 15 original, four consumer, four listener and nine region subtests exactly once. `fresh`, `accept-native` and `accept-browser` each run two exchanges. The second browser exchange uses `region` on both sides. The listener cases check 8193 bytes each way and EOF, plus separate unlisted and wrong-PSK refusals. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
 
 The private driver supplies framing. It advances writes only by the accepted count, then awaits `finishWriting()`. Reads resolve to zero at EOF after buffered bytes drain. The `binary` case offers up to 4097 bytes at once to force partial progress through 4096-byte sockets. The native test peer checks all 8193 bytes and EOF before returning their bitwise complement. The browser checks rejection of a subsequent write, every reply byte and EOF. Only observations, not stream bytes, go through `/step`.
 
@@ -113,7 +146,7 @@ The private driver supplies framing. It advances writes only by the accepted cou
 
 Go owns the loopback DERP fixture, private TLS front end, ephemeral browser profile, native peer and deadlines. Only the disposable browser process trusts the fresh loopback certificate's SPKI. The private same-origin POST response carries the untouched native invitation, separately reported service public identity, fixture-approved native node and service port. The driver approves the WSS endpoint separately; its port need not match native DERP. The browser normally returns only its public identity and test observations. In `accept-native`, it also posts a private invitation to `/step` for the native dialer. This secret transfer trusts the loopback-only harness. No invitation or application bytes appear in URLs or logs.
 
-`pairing.js` adapts `src/protocol.rs` at `487f9f690801cd43b4cc6683f21c7a1e7def15cd` (BSD-3-Clause, see NOTICE). It accepts a strict private subset: canonical unpadded `tc` base64url, at most 64 KiB decoded, definite compact CBOR, nonzero distinct server and discovery keys, required nonzero classic PSK, one embedded region and one exactly approved node. No region lookup, hybrid, alternate nodes or trust overrides. The caller must provision a validated native node and canonical WSS `/derp` URL independently. Requires browser Uint8Array base64 support. The `unapproved` case also requires 16 offline pairing rejections and zero contacts. The binary test failed against a listener on 8443 before port selection; it now uses 8443 while the other cases use 4433.
+`pairing.js` adapts `src/protocol.rs` at `487f9f690801cd43b4cc6683f21c7a1e7def15cd` (BSD-3-Clause, see NOTICE). It accepts a strict private subset: canonical unpadded `tc` base64url, at most 64 KiB decoded, definite compact CBOR, nonzero distinct server and discovery keys, required nonzero classic PSK, one embedded region and one exactly approved node. No region lookup during pairing, hybrid, alternate nodes or trust overrides. The caller must provision an approved region or independent native and WSS pins. Requires browser Uint8Array base64 support. The `unapproved` case also requires 16 offline pairing rejections and zero contacts. The binary test failed against a listener on 8443 before port selection; it now uses 8443 while the other cases use 4433.
 
 The browser runs the RNG and clock preflight before each case. The WebAssembly endpoint performs DERP box authentication and registration, WireGuard and IPv6 TCP. The browser supplies WSS to `/derp` with `derp` negotiated. Both relay front ends terminate at the same real Tailscale DERP server. Only the endpoints see application bytes. The browser writes the example's single newline-framed request on port 4433 and half-closes. The native peer checks authenticated identity, complete request and EOF; the browser checks the exact reply and FIN. No request replay or reconnect.
 
@@ -124,6 +157,12 @@ Before enrollment Go requires one registration matching both DERP sender and adv
 The `fresh` case runs twice in one page on the same relay. After the first session and identity are freed and its WSS handler exits, Go verifies one operation and waits for the native service to exit. A new service supplies a distinct invitation for the second browser identity. Both Go and the page reject invitation reuse. The second exchange must independently complete one operation, dispose its session and identity, and leave no active browser relay handler before teardown.
 
 Baseline observations (df93ff1): release Wasm 401,892 bytes; linear memory 1,179,648 bytes at result time in each case (not browser RSS); control receiver CPU 98.913 ms in one run. Control subtest 0.86 s, full parent 26.41 s including builds. Isolated preflight also passed in WebKit. Full exchanges were tested only in Chromium on this host. Authentication and data exchange through a public relay remain unverified. No production invitation parser in Wasm, direct UDP, hybrid mode, reconnect, broad browser compatibility or production resource guarantee is claimed.
+
+## Public discovery check — 2027-01-01
+
+The single attempted cross-origin check from loopback in Chrome for Testing
+151.0.7922.34 timed out without returning observations. Map validation,
+region codes, timings and selection were not verified in this run.
 
 ## Public relay WebSocket check — 2026-12-31 (#103)
 

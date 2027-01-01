@@ -1,5 +1,7 @@
 import init, { Identity } from './browser_check.js';
 import { checkRelay, invitation, pair } from './pairing.js';
+import { regionPolicy } from './regions.js';
+export { fetchDerpMap, fastestRegion, RelayError } from './regions.js';
 
 const waitFor = Symbol();
 let loading;
@@ -20,10 +22,11 @@ export async function createIdentity() {
     let key = Identity.generate(), active;
     return {
         publicKey: key.public(),
-        open({relay, approved, timeoutMs, signal, budget = 65536, ...service}) {
+        open({region, relay, approved, timeoutMs, signal, budget = 65536, ...service}) {
             if (!key) throw 'closed';
             if (active) throw 'busy';
             policy(timeoutMs, signal, budget);
+            ({relay, approved, native:service.native} = regionPolicy(region, relay, approved, service.native));
             const session = pair(key, service, relay, approved);
             try {
                 active = connect(session, relay, timeoutMs, signal, budget, () => { active = undefined; });
@@ -39,7 +42,8 @@ export async function createIdentity() {
 }
 
 export class Server {
-    static async start({relay, approved, native, timeoutMs, signal, budget = 65536}) {
+    static async start({region, relay, approved, native, timeoutMs, signal, budget = 65536}) {
+        ({relay, approved, native} = regionPolicy(region, relay, approved, native));
         checkRelay(relay, approved);
         await load();
         policy(timeoutMs, signal, budget);
