@@ -4,7 +4,8 @@ import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 import init, {Identity} from './target/bundle/tailcat.js';
 import {invitation, pair} from './target/bundle/pairing.js';
-import {init as load, Server, fetchDerpMap, fastestRegion, RelayError, TimeoutError} from './target/bundle/index.mjs';
+import {init as load, Identity as BrowserIdentity, Server, fetchDerpMap, fastestRegion,
+    AdmissionError, RelayError, TimeoutError} from './target/bundle/index.mjs';
 
 test('expiry during validation prevents contact', async t => {
     let now = 0;
@@ -33,7 +34,8 @@ test('late server key cannot beat a delayed timer', async t => {
             this.onmessage({data:data.buffer});
         });
     };
-    await assert.rejects(fastestRegion([JSON.stringify(region)]), {code:'ERR_TAILCAT_RELAY_UNAVAILABLE'});
+    await assert.rejects(fastestRegion([JSON.stringify(region)]),
+        e => e instanceof RelayError && e.code === 'ERR_TAILCAT_RELAY_UNAVAILABLE');
 });
 
 for (const [kind, value] of [['surrogate','\ud800'], ['long','a'.repeat(257)]]) {
@@ -42,7 +44,7 @@ for (const [kind, value] of [['surrogate','\ud800'], ['long','a'.repeat(257)]]) 
             const Nodes = field === 'Name' ? [{Name:value,...node}] : [node];
             const entry = field === 'Name' ? {RegionID:1, Nodes} : {RegionID:1, [field]:value, Nodes};
             t.mock.method(globalThis, 'fetch', async () => Response.json({Regions:{1:entry}}));
-            await assert.rejects(fetchDerpMap(), {code:'ERR_TAILCAT_MAP_UNAVAILABLE'});
+            await assert.rejects(fetchDerpMap(), e => e instanceof RelayError && e.code === 'ERR_TAILCAT_MAP_UNAVAILABLE');
         });
     }
 }
@@ -56,7 +58,7 @@ for (const [name, Regions, code] of [
     test(name, async t => {
         const response = Response.json({Regions});
         t.mock.method(globalThis, 'fetch', async () => response);
-        const expected = e => code === 'deadline' ? e instanceof TimeoutError :
+        const expected = e => code === 'deadline' ? e instanceof TimeoutError && e.code === 'ERR_TAILCAT_TIMED_OUT' :
             e instanceof RelayError && e.code === 'ERR_TAILCAT_MAP_UNAVAILABLE';
         await assert.rejects(fetchDerpMap({timeoutMs:code === 'deadline' ? 1 : 3000}), expected);
         if (code === 'invalid-map') {
@@ -73,14 +75,13 @@ test('allow snapshots a reusable Buffer', async () => {
         const key = Buffer.alloc(32, 1);
         await server.allow(key);
         key.fill(2);
-        await assert.rejects(server.allow(key), {code:'ERR_TAILCAT_CAPACITY'});
+        await assert.rejects(server.allow(key), e => e instanceof AdmissionError && e.code === 'ERR_TAILCAT_CAPACITY');
         await server.allow(Buffer.alloc(32, 1));
     } finally { await server.close(); }
 });
 
 const relay = 'wss://localhost/derp';
 const native = {h:'localhost', t:'', 4:'', 6:'', s:0, d:0};
-const policy = e => ['offer','peer','policy','unapproved','psk','hybrid'].includes(e);
 const offerOf = bytes => 'tc' + Buffer.from(bytes).toString('base64url');
 const key = n => Buffer.alloc(32, n);
 const expected = key(1);
@@ -99,15 +100,27 @@ async function linearMemory() {
     return (await init({module_or_path})).memory;
 }
 
-test('server close leaves no invitation in Wasm', async () => {
-    const memory = await linearMemory();
-    const server = await Server.start({relay, approved:relay, native, timeoutMs:5000});
-    let address;
-    try { address = server.address(); } finally { await server.close(); }
-    assert.equal(Buffer.from(memory.buffer).includes(address), false);
+function forgotten(memory, address) {
+    const heap = Buffer.from(memory.buffer);
     const raw = Buffer.from(address.slice(2), 'base64url');
-    assert.equal(Buffer.from(memory.buffer).includes(raw.subarray(77,109)), false);
-});
+    assert.equal(raw[74], 113);
+    assert.equal(heap.includes(address), false);
+    assert.equal(heap.includes(raw.subarray(77,109)), false, 'raw PSK');
+    assert.equal(heap.includes(address.slice(14,174)), false, 'encoded invitation span');
+    assert.equal(heap.includes(address.slice(106,146)), false, 'encoded PSK');
+}
+
+for (const supplied of [false, true]) {
+    test(`server close forgets invitation with ${supplied ? 'supplied' : 'generated'} identity`, async () => {
+        await load(await readFile(new URL('./target/bundle/tailcat_bg.wasm', import.meta.url)));
+        const memory = await linearMemory();
+        const identity = supplied ? BrowserIdentity.generate() : undefined;
+        const server = await Server.start({identity, region:JSON.stringify(region)});
+        const address = server.address();
+        await server.close();
+        try { forgotten(memory, address); } finally { await identity?.close(); }
+    });
+}
 
 for (const refused of [true, false]) {
     test(`Wasm forgets PSK after ${refused ? 'pin refusal' : 'session close'}`, async () => {
@@ -119,12 +132,12 @@ for (const refused of [true, false]) {
         const identity = Identity.generate();
         const connect = () => pair(identity, {offer, expected:refused ? key(4) : expected,
             native}, relay, relay);
-        const present = () => Buffer.from(memory.buffer).includes(secret);
+        const check = () => forgotten(memory, offer);
         try {
-            assert.equal(present(), false);
-            if (refused) assert.throws(connect, policy);
+            check();
+            if (refused) assert.throws(connect, e => e === 'peer');
             else connect().session.free();
-            assert.equal(present(), false);
+            check();
         } finally { identity.free(); }
     });
 }
@@ -135,9 +148,10 @@ test('listener close wipes PSK in JS and Wasm', async () => {
     const secret = material.slice(32);
     const identity = Identity.generate();
     try {
+        const address = invitation(identity, secret, native);
         identity.listen(material, 80).free();
         assert.ok(material.every(byte => byte === 0));
-        assert.equal(Buffer.from(memory.buffer).includes(secret), false);
+        forgotten(memory, address);
     } finally { identity.free(); }
 });
 
@@ -154,17 +168,18 @@ test('private invitation corpus', async () => {
             compact.replace('7281','729f') + 'ff', compact.replace('7281','7280'),
             compact.replace('7281','7282') + 'a0', compact.replace('4e81','4e82') + 'a0',
             compact.replace('4e81','4e80'), compact.replace(/^a4/, 'a5616900'),
-            compact.replace(/^a4/, 'a56179f5'), compact.replace(/^a4/, 'a56179f4') + '6179f4',
+            compact.replace(/^a4/, 'a56179f4') + '6179f4',
             compact.replace('a1'+hostname, 'a2'+hostname+hostname),
             compact.replace('a1'+hostname, 'a2'+hostname+'6178f4'),
             compact.replace('02'.repeat(32),'01'.repeat(32)),
             ...[1,2,3].map(n => compact.replace(key(n).toString('hex'),'00'.repeat(32))),
-            compact.replace('01'.repeat(32),'04'.repeat(32)),
         ].map(hexOffer),
     ];
-    for (const value of invalid) assert.throws(() => open(value), policy);
-    assert.throws(() => open(hexOffer(compact), {...native,h:'other'}), policy);
-    assert.throws(() => open(hexOffer(explicit), {...native,d:443}), policy);
+    for (const value of invalid) assert.throws(() => open(value), e => e === 'offer');
+    assert.throws(() => open(hexOffer(compact.replace(/^a4/, 'a56179f5'))), e => e === 'hybrid');
+    assert.throws(() => open(hexOffer(compact.replace('01'.repeat(32),'04'.repeat(32)))), e => e === 'peer');
+    assert.throws(() => open(hexOffer(compact), {...native,h:'other'}), e => e === 'unapproved');
+    assert.throws(() => open(hexOffer(explicit), {...native,d:443}), e => e === 'unapproved');
 });
 
 test('browser emits native compact invitations and enforces host boundaries', async () => {
@@ -174,7 +189,7 @@ test('browser emits native compact invitations and enforces host boundaries', as
         const emit = h => invitation(id, key(3), {...native,h});
         const max = ['a'.repeat(63),'b'.repeat(63),'c'.repeat(63),'d'.repeat(61)].join('.');
         for (const h of [max+'d', 'a'.repeat(65400), 'a'.repeat(64), '-bad', 'bad.']) {
-            assert.throws(() => emit(h), policy);
+            assert.throws(() => emit(h), e => e === 'policy');
         }
         for (const h of [max, native.h]) {
             const offer = emit(h);
@@ -197,6 +212,6 @@ test('64 KiB limit counts compact bytes, not omitted defaults', async () => {
         const {session:material} = pair({start:b => b.slice()}, {offer, expected:id.public(),
             native:{...native,t}}, relay, relay);
         assert.ok(Buffer.concat([id.public(),key(3)]).equals(material));
-        assert.throws(() => invitation(id, key(3), {...native,t:t+'a'}), policy);
+        assert.throws(() => invitation(id, key(3), {...native,t:t+'a'}), e => e === 'policy');
     } finally { id.free(); }
 });

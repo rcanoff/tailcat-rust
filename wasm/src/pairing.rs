@@ -180,12 +180,15 @@ impl ApprovedNode {
 
     pub fn invitation(self, identity: &Identity, psk: &mut [u8]) -> Check<JsValue> {
         // Copy into JS before dropping the Rust allocation, not via a freed String ABI.
-        let address = Zeroizing::new(self.address(identity, psk)?);
-        Ok(JsValue::from_str(&address))
+        let address = self.address(identity, psk);
+        // The base64 encoder also leaves invitation text in its retired stack frame.
+        zeroize::zeroize_stack::<32768>();
+        Ok(JsValue::from_str(&Zeroizing::new(address?)))
     }
 }
 
 impl ApprovedNode {
+    #[inline(never)]
     fn address(self, identity: &Identity, psk: &mut [u8]) -> Check<String> {
         let key = <[u8; 32]>::try_from(&*psk).map(PresharedKey::from);
         psk.zeroize();
