@@ -4,16 +4,18 @@ import * as sdk from './index.mjs';
 const results = {};
 let contacts = 0, opened;
 globalThis.WebSocket = class extends WebSocket {
-    constructor(...args) { contacts++; super(...args); opened?.(); }
+    constructor(...args) { contacts++; super(...args); opened?.(this); }
 };
 async function test(name, run) {
     try { await run(); results[name] = 'ok'; }
     catch (e) { results[name] = e instanceof TypeError ? e.message : e.code ?? 'failed'; }
 }
-async function rejects(promise, code) {
+async function rejects(promise, want) {
     try { await promise; } catch (e) {
-        if (e.code === code) return;
-        throw e;
+        if (e.constructor !== sdk[e.name]) throw e;
+        const got = `${e.name} ${e.code}`;
+        if (got === want) return;
+        throw {code:got};
     }
     throw Error('accepted');
 }
@@ -27,30 +29,30 @@ await test('valid', async () => {
     const server = await sdk.Server.start({region:fast});
     try { if (!server.address().startsWith('tc')) throw Error(); }
     finally { await server.close(); }
-    await rejects(sdk.fetchDerpMap({...options,url:'http://' + location.host}), 'ERR_TAILCAT_MAP_UNAVAILABLE');
+    await rejects(sdk.fetchDerpMap({...options,url:'http://' + location.host}), 'RelayError ERR_TAILCAT_MAP_UNAVAILABLE');
 });
 const server = await sdk.Server.start({region:fast});
 const identity = sdk.Identity.generate();
 const offer = server.address();
 const service = {identity, expected:server.publicKey};
 await test('open-control', async () => {
-    // Stop before the socket opens: this relay fails the test if it receives data.
+    // Stop as the socket opens: this relay fails the test if it receives data or no clean close.
     const controller = new AbortController();
-    opened = () => queueMicrotask(() => controller.abort());
-    try { await rejects(sdk.Client.connect(offer, {...options, ...service, region:fast, signal:controller.signal}), 'ABORT_ERR'); }
+    opened = ws => ws.addEventListener('open', () => controller.abort());
+    try { await rejects(sdk.Client.connect(offer, {...options, ...service, region:fast, signal:controller.signal}), 'AbortError ABORT_ERR'); }
     finally { opened = undefined; }
     if (contacts !== 1) throw Error();
 });
-async function refused(args, code) {
+async function refused(args, want) {
     const before = contacts;
-    await rejects(sdk.Server.start(args), code);
-    await rejects(sdk.Client.connect(offer, {...options, ...service, ...args}), code);
+    await rejects(sdk.Server.start(args), want);
+    await rejects(sdk.Client.connect(offer, {...options, ...service, ...args}), want);
     if (contacts !== before) throw Error();
 }
 for (const name of ['native','relay','approved']) {
     const {HostName:h, DERPPort:d} = JSON.parse(fast).Nodes[0];
     const value = name === 'native' ? {h,d,t:'',4:'',6:'',s:0} : `wss://${h}/derp`;
-    await test(name, () => refused({region:fast, [name]:value}, 'ERR_TAILCAT_INVALID_OPTIONS'));
+    await test(name, () => refused({region:fast, [name]:value}, 'InvalidInputError ERR_TAILCAT_INVALID_OPTIONS'));
 }
 for (const [name, region] of Object.entries({
     float:fast.replace('"RegionID":2', '"RegionID":2.0'),
@@ -61,8 +63,8 @@ for (const [name, region] of Object.entries({
     await test(name, async () => {
         const before = contacts;
         const checks = await Promise.allSettled([
-            refused({region}, 'ERR_TAILCAT_INVALID_REGION'),
-            rejects(sdk.fastestRegion([region],options), 'ERR_TAILCAT_MAP_UNAVAILABLE'),
+            refused({region}, 'InvalidInputError ERR_TAILCAT_INVALID_REGION'),
+            rejects(sdk.fastestRegion([region],options), 'RelayError ERR_TAILCAT_MAP_UNAVAILABLE'),
         ]);
         if (contacts !== before || checks.some(c => c.status !== 'fulfilled')) throw Error();
     });
@@ -84,23 +86,23 @@ await test('native-shape', async () => {
 await test('zero-first', async () => {
     if (await sdk.fastestRegion([zero,slow],options) !== slow) throw Error();
 });
-await test('zero-only', () => rejects(sdk.fastestRegion([zero],options), 'ERR_TAILCAT_RELAY_UNAVAILABLE'));
+await test('zero-only', () => rejects(sdk.fastestRegion([zero],options), 'RelayError ERR_TAILCAT_RELAY_UNAVAILABLE'));
 for (const name of ['malformed','oversized','non-json']) {
-    await test(name, () => rejects(map(name), 'ERR_TAILCAT_MAP_UNAVAILABLE'));
+    await test(name, () => rejects(map(name), 'RelayError ERR_TAILCAT_MAP_UNAVAILABLE'));
 }
 for (const [name, other] of [['faster',slow], ['unreachable',down]]) {
     await test(name, async () => {
         if (await sdk.fastestRegion([other,fast],options) !== fast) throw Error();
     });
 }
-await test('none', () => rejects(sdk.fastestRegion([down],options), 'ERR_TAILCAT_RELAY_UNAVAILABLE'));
+await test('none', () => rejects(sdk.fastestRegion([down],options), 'RelayError ERR_TAILCAT_RELAY_UNAVAILABLE'));
 for (const name of ['cancellation','deadline']) {
     await test(name, async () => {
         const controller = new AbortController();
         const abort = name === 'cancellation';
         const opts = {signal:controller.signal, timeoutMs:abort ? 3000 : 250};
-        const code = abort ? 'ABORT_ERR' : 'ERR_TAILCAT_TIMED_OUT';
-        const pending = Promise.all([rejects(map('stall',opts),code), rejects(sdk.fastestRegion([stall],opts),code)]);
+        const want = abort ? 'AbortError ABORT_ERR' : 'TimeoutError ERR_TAILCAT_TIMED_OUT';
+        const pending = Promise.all([rejects(map('stall',opts),want), rejects(sdk.fastestRegion([stall],opts),want)]);
         if (abort) setTimeout(() => controller.abort(), 250);
         await pending;
     });

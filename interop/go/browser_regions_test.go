@@ -38,7 +38,7 @@ func TestBrowserRegions(t *testing.T) {
 	site := serve(mux)
 	regions := map[int]any{}
 	var fastPort int
-	closed := make(chan int, 10)
+	closed := make(chan int, 11)
 	for id, delay := range []time.Duration{300 * time.Millisecond, 0, -1, -2, 0} {
 		s := serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.RequestURI() != "/derp" || r.Header.Get("Origin") != site.URL || r.Header.Get("Sec-WebSocket-Protocol") != "derp" {
@@ -158,7 +158,7 @@ func TestBrowserRegions(t *testing.T) {
 	}
 	if !t.Failed() {
 		counts := [5]int{}
-		for range 10 {
+		for range 11 {
 			select {
 			case id := <-closed:
 				counts[id]++
@@ -166,7 +166,7 @@ func TestBrowserRegions(t *testing.T) {
 				t.Fatal("missing probe close")
 			}
 		}
-		if counts != [5]int{2, 4, 0, 2, 2} {
+		if counts != [5]int{2, 5, 0, 2, 2} {
 			t.Fatalf("unexpected probe counts %v", counts)
 		}
 	}

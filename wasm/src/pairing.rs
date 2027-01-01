@@ -25,6 +25,7 @@ fn compact_fields(mut bytes: &[u8]) -> Option<Fields> {
         region_id: false,
     };
     let mut fields = 0;
+    let mut public_keys = [false; 2];
     while let Some((&head, rest)) = bytes.split_first() {
         bytes = rest;
         match head {
@@ -39,7 +40,15 @@ fn compact_fields(mut bytes: &[u8]) -> Option<Fields> {
         let (&name, rest) = bytes.split_first()?;
         bytes = rest;
         match name {
-            b'p' | b'k' | b'q' | b'y' | b'r' | b'N' => (),
+            // A corrupted q tag can send secret bytes into public-key parser scratch.
+            b'p' | b'k' => {
+                let seen = &mut public_keys[usize::from(name == b'k')];
+                if *seen {
+                    return None;
+                }
+                *seen = true;
+            }
+            b'q' | b'y' | b'r' | b'N' => (),
             b'i' => found.region_id = true,
             _ => found.present |= 1 << b"ht46sd".iter().position(|&n| n == name)?,
         }

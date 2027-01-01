@@ -2,7 +2,8 @@
 <meta charset="utf-8">
 <title>Independent binary client</title>
 <script type="module">
-import { init, Client, Identity } from './assets/local/index.mjs';
+import * as sdk from './assets/local/index.mjs';
+const { init, Client, Identity } = sdk;
 
 async function post(data) {
     const response = await fetch('/enroll', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -10,13 +11,16 @@ async function post(data) {
     if (!response.ok) throw Error('enrollment');
     if (response.status !== 204) return response.json();
 }
-async function expect(promise, code) {
-    try { await promise; } catch (error) { if (error.code === code) return; throw error; }
+async function expect(promise, want) {
+    try { await promise; } catch (error) {
+        if (error.constructor === sdk[error.name] && `${error.name} ${error.code}` === want) return;
+        throw error;
+    }
     throw Error('missing rejection');
 }
 const broken = await import('./missing/index.mjs');
 const failure = await broken.init().catch(error => error);
-if (!(failure instanceof broken.WasmLoadError) || failure.code !== 'ERR_TAILCAT_INTERNAL') throw Error('missing load failure');
+if (failure.constructor !== broken.WasmLoadError || failure.code !== 'ERR_TAILCAT_INTERNAL') throw Error('missing load failure');
 await init();
 const id = Identity.generate();
 const {mode, offer, expected, native} = await post({key:[...id.publicKey]});
@@ -28,7 +32,7 @@ const client = await Client.connect(offer, {identity:id, expected:Uint8Array.fro
 const stream = await client.dial(9031, wait);
 const request = Uint8Array.of(0, 255, 17, 128, 42);
 const buf = new Uint8Array(2);
-await expect(stream.write(new Uint8Array(65537), wait), 'ERR_TAILCAT_CAPACITY');
+await expect(stream.write(new Uint8Array(65537), wait), 'StreamError ERR_TAILCAT_CAPACITY');
 const peerFirst = mode === 'consumer-peer-first';
 if (peerFirst && await stream.read(buf, wait) !== 0) throw Error('expected peer EOF');
 for (let n = 0; n < request.length;) n += await stream.write(request.subarray(n), wait);
@@ -46,9 +50,9 @@ let result = 'complete';
 if (mode === 'consumer' || peerFirst) {
     if (await pending !== 0) throw Error('expected EOF');
 } else {
-    await expect(stream.read(buf, wait), 'ERR_TAILCAT_CAPACITY');
+    await expect(stream.read(buf, wait), 'StreamError ERR_TAILCAT_CAPACITY');
     const close = mode === 'consumer-close';
-    result = close ? 'ERR_TAILCAT_CLOSED' : 'ABORT_ERR';
+    result = close ? 'StreamError ERR_TAILCAT_CLOSED' : 'AbortError ABORT_ERR';
     const rejected = expect(pending, result);
     if (close) await stream.close(wait); else controller.abort();
     await rejected;

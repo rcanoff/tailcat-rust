@@ -65,7 +65,7 @@ func browserTLS(t *testing.T, h http.Handler, contacts *atomic.Int32) *httptest.
 }
 
 func TestBrowserEvidence(t *testing.T) {
-	if deniedEvidence("dial", 0) {
+	if deniedEvidence("register", 0) {
 		t.Fatal("queued but dropped ping passed denial")
 	}
 	if cleanupEvidence("complete", 0) || cleanupEvidence("disposed", 1) {
@@ -104,7 +104,7 @@ func relayExited(ctx context.Context, exited <-chan struct{}) bool {
 }
 
 func deniedEvidence(stage string, delivered int32) bool {
-	return stage == "dial" && delivered == 1
+	return stage == "register" && delivered == 1
 }
 
 func cleanupEvidence(stage string, active int32) bool {
@@ -160,37 +160,38 @@ func TestBrowserTransport(t *testing.T) {
 		ops        int
 	}{
 		{"control", "complete", 1},
-		{"denied", "ERR_TAILCAT_TIMED_OUT", 1}, // Same invitation, then enroll and run one control.
-		{"unapproved", "ERR_TAILCAT_UNAPPROVED_RELAY", 0},
-		{"untrusted", "ERR_TAILCAT_RELAY_UNAVAILABLE", 0},
-		{"protocol", "ERR_TAILCAT_RELAY_UNAVAILABLE", 0},
+		{"denied", "HandshakeError ERR_TAILCAT_TIMED_OUT", 1}, // Same invitation, then enroll and run one control.
+		{"unapproved", "RelayError ERR_TAILCAT_UNAPPROVED_RELAY", 0},
+		{"untrusted", "RelayError ERR_TAILCAT_RELAY_UNAVAILABLE", 0},
+		{"protocol", "RelayError ERR_TAILCAT_RELAY_UNAVAILABLE", 0},
 		{"split", "complete", 1},
 		{"binary", "complete", 1},
 		{"truncated", "incomplete", 1},
-		{"missing-eof", "ERR_TAILCAT_TIMED_OUT", 1},
-		{"read-timeout", "ERR_TAILCAT_TIMED_OUT", 1},
-		{"interrupt", "ERR_TAILCAT_IO", 1},
-		{"cancel", "ABORT_ERR", 0},
-		{"cancel-read", "ABORT_ERR", 1},
-		{"stall", "ERR_TAILCAT_TIMED_OUT", 0},
-		{"queue", "ERR_TAILCAT_CAPACITY", 0},
+		{"missing-eof", "TimeoutError ERR_TAILCAT_TIMED_OUT", 1},
+		{"read-timeout", "TimeoutError ERR_TAILCAT_TIMED_OUT", 1},
+		{"interrupt", "StreamError ERR_TAILCAT_IO", 1},
+		{"cancel", "AbortError ABORT_ERR", 0},
+		{"cancel-read", "AbortError ABORT_ERR", 1},
+		{"connect-abort", "AbortError ABORT_ERR", 0}, // Aborted while connect reads its options.
+		{"stall", "TimeoutError ERR_TAILCAT_TIMED_OUT", 0},
+		{"queue", "RelayError ERR_TAILCAT_CAPACITY", 0},
 		{"fresh", "complete", 1},
 		{"expected-omitted", "complete", 1},
-		{"expected-enforced", "ERR_TAILCAT_INVALID_KEY", 0},
+		{"expected-enforced", "InvalidInputError ERR_TAILCAT_INVALID_KEY", 0},
 		{"idle-close", "complete", 0},
 		{"dial-invalid", "complete", 0},
 		{"consumer", "complete", 1},
 		{"consumer-peer-first", "complete", 1},
-		{"consumer-close", "ERR_TAILCAT_CLOSED", 1},
-		{"consumer-abort", "ABORT_ERR", 1},
+		{"consumer-close", "StreamError ERR_TAILCAT_CLOSED", 1},
+		{"consumer-abort", "AbortError ABORT_ERR", 1},
 		{"accept-native", "complete", 2},
 		{"accept-browser", "complete", 2},
-		{"accept-unlisted", "ERR_TAILCAT_PERMISSION_DENIED", 0},
+		{"accept-unlisted", "AdmissionError ERR_TAILCAT_PERMISSION_DENIED", 0},
 		{"accept-psk", "tunnel", 0},
-		{"accept-revoke-pending", "ERR_TAILCAT_PERMISSION_DENIED", 0},
-		{"accept-revoke-active", "ERR_TAILCAT_PERMISSION_DENIED", 1},
+		{"accept-revoke-pending", "AdmissionError ERR_TAILCAT_PERMISSION_DENIED", 0},
+		{"accept-revoke-active", "AdmissionError ERR_TAILCAT_PERMISSION_DENIED", 1},
 	}
-	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof read-timeout interrupt cancel cancel-read stall queue fresh expected-omitted expected-enforced idle-close dial-invalid consumer consumer-peer-first consumer-close consumer-abort accept-native accept-browser accept-unlisted accept-psk accept-revoke-pending accept-revoke-active")
+	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof read-timeout interrupt cancel cancel-read connect-abort stall queue fresh expected-omitted expected-enforced idle-close dial-invalid consumer consumer-peer-first consumer-close consumer-abort accept-native accept-browser accept-unlisted accept-psk accept-revoke-pending accept-revoke-active")
 	completed := make(map[string]int)
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -261,7 +262,7 @@ func TestBrowserTransport(t *testing.T) {
 				want = 4
 			case "denied", "fresh", "accept-native", "accept-unlisted", "accept-psk", "accept-revoke-active":
 				want = 2
-			case "unapproved", "untrusted", "expected-enforced":
+			case "unapproved", "untrusted", "expected-enforced", "connect-abort":
 				want = 0
 			}
 			var upgrades, active, contacts atomic.Int32
@@ -270,7 +271,7 @@ func TestBrowserTransport(t *testing.T) {
 				exits[i] = make(chan struct{})
 			}
 			var wrong string
-			if tc.mode == "untrusted" || tc.mode == "unapproved" {
+			if tc.mode == "untrusted" || tc.mode == "unapproved" || tc.mode == "connect-abort" {
 				bad := browserTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected HTTP request to rejected relay") }), &contacts)
 				wrong = "wss" + strings.TrimPrefix(bad.URL, "https") + "/derp"
 			}
@@ -347,6 +348,9 @@ func TestBrowserTransport(t *testing.T) {
 			type event struct {
 				RejectedPairings        int
 				RejectedPorts           int
+				RejectedOptions         int
+				Opened                  int
+				Live                    []int // Sockets, then timers.
 				Invitation              string
 				Mode                    string
 				Key                     []int
@@ -463,7 +467,7 @@ func TestBrowserTransport(t *testing.T) {
 				switch mode {
 				case "read-timeout":
 					mode = "missing-eof" // The service replies, then holds the stream open.
-				case "expected-omitted", "expected-enforced", "idle-close", "dial-invalid":
+				case "expected-omitted", "expected-enforced", "idle-close", "dial-invalid", "connect-abort":
 					mode = "control"
 				}
 				if _, err := fmt.Fprintf(server.in, "%s %s\n", mode, pub); err != nil {
@@ -492,15 +496,31 @@ func TestBrowserTransport(t *testing.T) {
 				ack <- true
 			}
 			result := next()
-			if tc.mode == "unapproved" && result.RejectedPairings != 13 {
-				t.Fatal("missing offline pairing rejections")
-			}
-			if (tc.mode == "control" || tc.mode == "dial-invalid") && result.RejectedPorts != 3 {
-				t.Fatal("missing port rejections")
+			checkLeft := func(result event) {
+				if consumer {
+					return // Only adapter.js instruments the page.
+				}
+				opened := 1
+				if tc.mode == "unapproved" || tc.mode == "expected-enforced" || tc.mode == "connect-abort" {
+					opened = 0
+				}
+				if result.Opened != opened || !slices.Equal(result.Live, []int{0, 0}) {
+					t.Fatalf("browser opened %d sockets, want %d; left sockets and timers %v", result.Opened, opened, result.Live)
+				}
 			}
 			if result.Result != tc.want || result.Mode != tc.mode {
 				t.Fatalf("unexpected browser outcome %q at %q", result.Result, result.Stage)
 			}
+			if tc.mode == "unapproved" && result.RejectedPairings != 13 {
+				t.Fatal("missing offline pairing rejections")
+			}
+			if (tc.mode == "control" || tc.mode == "dial-invalid") && result.RejectedOptions != 6 {
+				t.Fatal("missing dial option rejections")
+			}
+			if (tc.mode == "control" || tc.mode == "dial-invalid") && result.RejectedPorts != 3 {
+				t.Fatal("missing port rejections")
+			}
+			checkLeft(result)
 			if tc.mode == "binary" && (!result.Partial || !result.Rejected || result.Reads < 2 || result.Received != 8193) {
 				t.Fatal("missing binary progress, write rejection or full reply")
 			}
@@ -513,7 +533,7 @@ func TestBrowserTransport(t *testing.T) {
 			if tc.mode == "truncated" && result.Received != 2 {
 				t.Fatal("missing truncated bytes")
 			}
-			if tc.mode == "queue" && result.Stage != "connect" {
+			if tc.mode == "queue" && result.Stage != "auth" {
 				t.Fatal("send budget not exercised during authentication")
 			}
 			// The browser reports close over a different connection from DERP.
@@ -549,6 +569,7 @@ func TestBrowserTransport(t *testing.T) {
 				if result.Result != "complete" || result.Mode != "control" {
 					t.Fatal("same-invitation enrollment failed")
 				}
+				checkLeft(result)
 			}
 			if tc.mode == "fresh" {
 				checkDisposed()
@@ -576,6 +597,7 @@ func TestBrowserTransport(t *testing.T) {
 				if result.Mode != "fresh" || result.Result != "complete" || f.data.Load() <= first {
 					t.Fatal("second fresh exchange failed")
 				}
+				checkLeft(result)
 			}
 			checkDisposed()
 			ack <- true
@@ -584,7 +606,7 @@ func TestBrowserTransport(t *testing.T) {
 			if upgrades.Load() != want {
 				t.Fatal("wrong WSS upgrade count")
 			}
-			if (tc.mode == "unapproved" && contacts.Load() != 0) || (tc.mode == "untrusted" && contacts.Load() == 0) {
+			if ((tc.mode == "unapproved" || tc.mode == "connect-abort") && contacts.Load() != 0) || (tc.mode == "untrusted" && contacts.Load() == 0) {
 				t.Fatal("relay contact mismatch")
 			}
 			if expected == 1 && f.data.Load() == 0 {
