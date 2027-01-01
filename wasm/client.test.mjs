@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
-import init from './target/bundle/browser_check.js';
+import init, {Identity} from './target/bundle/browser_check.js';
+import {invitation, pair} from './target/bundle/pairing.js';
 import {Server, fetchDerpMap, fastestRegion, RelayError} from './target/bundle/client.js';
 
 test('expiry during validation prevents contact', async t => {
@@ -75,4 +76,80 @@ test('allow snapshots a reusable Buffer', async () => {
         await assert.rejects(server.allow(key), error => error === 'capacity');
         await server.allow(Buffer.alloc(32, 1));
     } finally { await server.close(); }
+});
+
+const relay = 'wss://localhost/derp';
+const native = {h:'localhost', t:'', 4:'', 6:'', s:0, d:0};
+const policy = e => e === 'policy';
+const offerOf = bytes => 'tc' + Buffer.from(bytes).toString('base64url');
+const key = n => Buffer.alloc(32, n);
+const expected = key(1);
+// Fixed synthetic CBOR fixtures: old six-field node and native host-only node.
+const prefix = 'a461705820' + '01'.repeat(32) + '616b5820' + '02'.repeat(32)
+    + '61715820' + '03'.repeat(32) + '617281a1614e81';
+const hostname = '6168696c6f63616c686f7374';
+const compact = prefix + 'a1' + hostname;
+const explicit = prefix + 'a6' + hostname + '617460613460613660617300616400';
+const hexOffer = hex => offerOf(Buffer.from(hex, 'hex'));
+const open = (offer, node = native) => pair({start:material => material.slice()},
+    {offer, expected, native:node, port:80}, relay, relay);
+
+test('private invitation corpus', async () => {
+    await init({module_or_path:await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url))});
+    for (const hex of [compact, explicit, compact.replace(/^a4/, 'a56179f4')]) {
+        assert.ok(Buffer.concat([expected, key(3)]).equals(open(hexOffer(hex))));
+    }
+    const invalid = [
+        hexOffer(compact) + '=', 'tc++//', 'tc' + 'A'.repeat(87383),
+        ...[
+            compact + '00', compact.slice(0,-2), compact.replace(/^a4/, 'bf') + 'ff',
+            compact.replace(/^a4/, 'b804'), compact.replace('5820','590020'),
+            compact.replace('7281','729f') + 'ff', compact.replace('7281','7280'),
+            compact.replace('7281','7282') + 'a0', compact.replace('4e81','4e82') + 'a0',
+            compact.replace('4e81','4e80'), compact.replace(/^a4/, 'a5616900'),
+            compact.replace(/^a4/, 'a56179f5'), compact.replace(/^a4/, 'a56179f4') + '6179f4',
+            compact.replace('a1'+hostname, 'a2'+hostname+hostname),
+            compact.replace('a1'+hostname, 'a2'+hostname+'6178f4'),
+            compact.replace('02'.repeat(32),'01'.repeat(32)),
+            ...[1,2,3].map(n => compact.replace(key(n).toString('hex'),'00'.repeat(32))),
+            compact.replace('01'.repeat(32),'04'.repeat(32)),
+        ].map(hexOffer),
+    ];
+    for (const value of invalid) assert.throws(() => open(value), policy);
+    assert.throws(() => open(hexOffer(compact), {...native,h:'other'}), policy);
+    assert.throws(() => open(hexOffer(explicit), {...native,d:443}), policy);
+});
+
+test('browser emits native compact invitations and enforces host boundaries', async () => {
+    await init({module_or_path:await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url))});
+    const id = Identity.generate();
+    try {
+        const emit = h => invitation(id, key(3), {...native,h});
+        const max = ['a'.repeat(63),'b'.repeat(63),'c'.repeat(63),'d'.repeat(61)].join('.');
+        for (const h of [max+'d', 'a'.repeat(65400), 'a'.repeat(64), '-bad', 'bad.']) {
+            assert.throws(() => emit(h), policy);
+        }
+        for (const h of [max, native.h]) {
+            const offer = emit(h);
+            const material = pair({start:b => b.slice()}, {offer, expected:id.public(), port:80,
+                native:{...native,h}}, relay, relay);
+            assert.ok(Buffer.concat([id.public(),key(3)]).equals(material));
+            if (h === native.h) assert.equal(Buffer.from(offer.slice(2),'base64url').length, compact.length/2);
+        }
+    } finally { id.free(); }
+});
+
+test('64 KiB limit counts compact bytes, not omitted defaults', async () => {
+    await init({module_or_path:await readFile(new URL('./target/bundle/browser_check_bg.wasm', import.meta.url))});
+    const id = Identity.generate();
+    try {
+        // Two bytes for the t field name and three for the long text header.
+        const t = 'a'.repeat(65536 - compact.length/2 - 5);
+        const offer = invitation(id, key(3), {...native,t});
+        assert.equal(Buffer.from(offer.slice(2),'base64url').length, 65536);
+        const material = pair({start:b => b.slice()}, {offer, expected:id.public(), port:80,
+            native:{...native,t}}, relay, relay);
+        assert.ok(Buffer.concat([id.public(),key(3)]).equals(material));
+        assert.throws(() => invitation(id, key(3), {...native,t:t+'a'}), policy);
+    } finally { id.free(); }
 });
