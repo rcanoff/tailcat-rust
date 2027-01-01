@@ -314,6 +314,12 @@ mod tests {
             let mut offer = self.public().to_vec();
             offer.extend_from_slice(&self.psk);
             let mut session = browser.start(&mut offer, port).unwrap();
+            Self::authenticate(&mut session);
+            session.frame(5, &self.relayed(b"meow\x02")).unwrap();
+            assert_eq!(session.stage(), "tcp");
+            session
+        }
+        fn authenticate(session: &mut Session) {
             let relay = SecretKey::from(crate::secret().to_bytes());
             let mut greeting = b"DERP\xf0\x9f\x94\x91".to_vec();
             greeting.extend_from_slice(relay.public_key().as_bytes());
@@ -324,9 +330,6 @@ mod tests {
             info.extend(cipher.encrypt(&nonce, &b"{}"[..]).unwrap());
             session.frame(3, &info).unwrap();
             while session.drain().is_some() {}
-            session.frame(5, &self.relayed(b"meow\x02")).unwrap();
-            assert_eq!(session.stage(), "tcp");
-            session
         }
         fn relayed(&self, packet: &[u8]) -> Vec<u8> {
             let mut body = self.public().to_vec();
@@ -379,6 +382,46 @@ mod tests {
             }
             sent
         }
+    }
+
+    #[test]
+    fn listener_registration_filters_senders() {
+        let browser = Identity::generate();
+        let listed = Peer::new(&browser);
+        let unlisted = Peer::new(&browser).public();
+        let listen = || {
+            let mut material = [listed.public(), listed.psk].concat();
+            let mut session = browser.listen(&mut material, 4433).unwrap();
+            Peer::authenticate(&mut session);
+            session
+        };
+        let ping = |sender: [u8; 32]| [&sender[..], b"meow\x01", &sender, &[1; 32]].concat();
+        let valid = ping(listed.public());
+        let mut no_disco = ping(unlisted);
+        no_disco[69..].fill(0);
+        let mut mismatch = ping(unlisted);
+        mismatch[..32].copy_from_slice(&listed.public());
+        let mut truncated = ping(unlisted);
+        truncated.pop();
+        let mut wrong_version = ping(unlisted);
+        wrong_version[36] = 3;
+
+        let mut session = listen();
+        for (case, packet) in [
+            ("zero discovery", no_disco),
+            ("mismatched sender", mismatch),
+            ("truncated", truncated),
+            ("wrong version", wrong_version),
+            ("zero sender", ping([0; 32])),
+        ] {
+            assert_eq!(session.frame(5, &packet), Ok(()), "{case}");
+            assert_eq!(session.stage(), "register", "{case}");
+            assert!(session.drain().is_none(), "{case}");
+        }
+        session.frame(5, &valid).unwrap();
+        assert_eq!(session.stage(), "tcp");
+        assert_eq!(&session.drain().unwrap()[37..], b"meow\x02");
+        assert_eq!(listen().frame(5, &ping(unlisted)), Err("denied"));
     }
 
     /// Returns bytes readable now and whether EOF followed them.
