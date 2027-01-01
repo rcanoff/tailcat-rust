@@ -10,6 +10,7 @@ mod discovery;
 mod error;
 mod listener;
 mod protocol;
+mod relay_map;
 mod runtime;
 mod server;
 mod stream;

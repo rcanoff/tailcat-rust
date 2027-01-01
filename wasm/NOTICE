@@ -3,6 +3,11 @@ at 487f9f690801cd43b4cc6683f21c7a1e7def15cd (spullara/tailcat-rs b24e19b).
 Copyright (c) 2020 Tailscale Inc & contributors.
 BSD-3-Clause; preserve ../LICENSE and ../THIRD_PARTY_NOTICES.md.
 
+Browser protocol and framing adapted from src/protocol.rs and src/wire.rs
+at 8253d14ea1f86adeeba34e6e11fb3c161101eb33 (BSD-3-Clause, as above).
+The native split from e82b76bbc04247407242a9559cb2ef22316305ed moved relay
+networking to src/relay_map.rs and framing and boxes to src/wire_codec.rs.
+
 BoringTun 0.7.1 — https://github.com/cloudflare/boringtun revision 051c9d47dc9c5cb36e461b7d36dcd673820dc98b (LICENSE.md), BSD-3-Clause. Browser-only clock.patch substitutes web-time monotonic and wall clocks and clears the stored pre-shared key on drop. Crates.io archive SHA-256 in prepare.sh. Other crates.io checksums in Cargo.lock.
 Copyright (c) 2019 Cloudflare, Inc. All rights reserved.
 
