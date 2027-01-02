@@ -161,6 +161,10 @@ jobs:
           rustup target add wasm32-unknown-unknown
           rustup component add llvm-tools-preview
           export AR_wasm32_unknown_unknown="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-ar"
+          # Xcode 26 clang has no wasm32 target. The runner image ships Homebrew llvm@20, unlinked.
+          export CC_wasm32_unknown_unknown="$(brew --prefix llvm@20)/bin/clang"
+          "$CC_wasm32_unknown_unknown" --version
+          "$CC_wasm32_unknown_unknown" --print-targets | grep wasm32
           cargo install --locked --version '=0.2.130' wasm-bindgen-cli --bin wasm-bindgen
           cargo fetch --locked
           sh wasm/prepare.sh
