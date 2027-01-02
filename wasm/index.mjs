@@ -6,18 +6,42 @@ export {InvalidInputError, RelayError, HandshakeError, AdmissionError, StreamErr
 
 const internal = Symbol();
 const setup = 10000;
+// Caller objects are read once, by snapshot(), which turns any failure into one
+// fixed error. Byte arrays, URLs and signals are only touched through these
+// captured intrinsics, never through their own properties or methods.
+const bind = fn => Function.prototype.call.bind(fn);
+const getter = (proto, name) => bind(Object.getOwnPropertyDescriptor(proto, name).get);
+const typed = Object.getPrototypeOf(Uint8Array.prototype);
+const byteType = getter(typed, Symbol.toStringTag);
+const lengthOf = getter(typed, 'length');
+const setBytes = bind(typed.set);
+const href = getter(URL.prototype, 'href');
+const bufferLength = getter(ArrayBuffer.prototype, 'byteLength');
+
+function snapshot(read) {
+    try { return read(); } catch { throw failure('policy'); }
+}
 function readOptions(options, read) {
     if (!options || typeof options !== 'object') throw failure('policy');
-    try { return read(options); } catch { throw failure('policy'); }
+    return snapshot(() => read(options));
 }
 
+function checkSignal(signal) {
+    if (signal !== undefined && snapshot(() => regions.isAborted(signal))) throw failure('cancelled');
+}
+
+// Validates without acting on an abort. Every caller then checks its own state,
+// which option getters may have changed, and the signal before doing anything.
 function waitOptions(options = {}, fallback, deadline) {
     const {signal, timeoutMs = fallback} = readOptions(options, o =>
         ({signal:o.signal, timeoutMs:deadline === undefined ? o.timeoutMs : deadline}));
-    if (signal !== undefined && !(signal instanceof AbortSignal)) throw failure('policy');
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647)) throw failure('timeout');
-    if (signal?.aborted) throw failure('cancelled');
+    if (signal !== undefined) snapshot(() => regions.isAborted(signal));
     return {signal, timeoutMs};
+}
+function live(wait) {
+    checkSignal(wait.signal);
+    return wait;
 }
 
 function waiting({signal, timeoutMs}, start, stop, stage) {
@@ -27,7 +51,7 @@ function waiting({signal, timeoutMs}, start, stop, stage) {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
-            signal?.removeEventListener('abort', abort);
+            regions.unsubscribe(signal, abort);
             fn(value);
         }
         function interrupt(tag) {
@@ -36,26 +60,36 @@ function waiting({signal, timeoutMs}, start, stop, stage) {
             stop?.(error);
         }
         const abort = () => interrupt('cancelled');
-        if (signal?.aborted) return abort();
-        signal?.addEventListener('abort', abort, {once:true});
-        if (timeoutMs !== undefined) timer = setTimeout(() => interrupt('deadline'), timeoutMs);
-        try { start(value => settle(resolve, value), error => settle(reject, error)); }
-        catch (error) { settle(reject, failure(error)); }
+        try {
+            checkSignal(signal);
+            snapshot(() => regions.subscribe(signal, abort));
+            if (timeoutMs !== undefined) timer = setTimeout(() => interrupt('deadline'), timeoutMs);
+            start(value => settle(resolve, value), error => settle(reject, error));
+        } catch (error) { interrupt(error); }
     });
 }
 
 let loading, ready = false;
+function address(value) {
+    return typeof value === 'string' ? value : href(value);
+}
+function moduleSource(value) {
+    if (byteType(value) === 'Uint8Array') return copyBytes(value, lengthOf(value));
+    let length;
+    try { length = bufferLength(value); } catch { return address(value); }
+    return copyBytes(new Uint8Array(value, 0, length), length);
+}
 export async function init(source = new URL('./tailcat_bg.wasm', import.meta.url), options) {
-    const wait = waitOptions(options, setup);
+    source = snapshot(() => moduleSource(source));
+    const wait = live(waitOptions(options, setup));
     if (ready) return;
-    if (!(source instanceof URL || typeof source === 'string' || source instanceof Uint8Array || source instanceof ArrayBuffer)) throw failure('policy');
     if (!loading) {
         const controller = new AbortController();
         const request = {controller, users:0};
         loading = request;
         request.promise = (async () => {
             try {
-                const module_or_path = source instanceof URL || typeof source === 'string'
+                const module_or_path = typeof source === 'string'
                     ? await fetch(source, {signal:controller.signal}) : source;
                 await load({module_or_path});
                 ready = true;
@@ -65,6 +99,7 @@ export async function init(source = new URL('./tailcat_bg.wasm', import.meta.url
         })();
     }
     const request = loading;
+    request.promise.catch(() => {}); // Each waiter reports it.
     request.users++;
     try { await waiting(wait, (ok, fail) => request.promise.then(ok, fail)); }
     finally {
@@ -79,14 +114,19 @@ function checked(action) {
     try { return action(); } catch (error) { throw failure(error); }
 }
 export function validateInvitation(text) { return checked(() => decode(text)); }
-async function discover(action, options = {}, map = false) {
-    const url = map ? readOptions(options, o => o.url) : undefined;
-    const wait = waitOptions(options, setup);
-    try { return await action(map ? {...wait, url} : wait); }
+async function discover(action, options = {}, list) {
+    const started = performance.now();
+    const map = action === regions.fetchDerpMap;
+    const input = map ? readOptions(options, o => {
+        const url = o.url;
+        return url === undefined ? undefined : address(url);
+    }) : snapshot(() => regions.snapshotRegions(list));
+    const wait = {...waitOptions(options, setup), started};
+    try { return await (map ? action({...wait, url:input}) : action(input, wait)); }
     catch (error) { throw failure(error instanceof regions.RelayError ? error.code : 'invalid-map'); }
 }
 export function fetchDerpMap(options) { return discover(regions.fetchDerpMap, options, true); }
-export function fastestRegion(list, options) { return discover(wait => regions.fastestRegion(list, wait), options); }
+export function fastestRegion(list, options) { return discover(regions.fastestRegion, options, list); }
 
 const keys = new WeakMap();
 function keyOf(identity) {
@@ -95,8 +135,25 @@ function keyOf(identity) {
     if (!state.key) throw failure('closed');
     return state;
 }
+function byteLength(bytes) {
+    return snapshot(() => {
+        if (byteType(bytes) !== 'Uint8Array') throw failure('policy');
+        return lengthOf(bytes);
+    });
+}
+// The copy has the length that was checked, even if a shared buffer grows.
+function copyBytes(bytes, length) {
+    return snapshot(() => {
+        const copy = new Uint8Array(length);
+        setBytes(copy, bytes);
+        return copy;
+    });
+}
 function requireKey(bytes) {
-    if (!(bytes instanceof Uint8Array) || bytes.length !== 32 || !bytes.some(Boolean)) throw failure('peer');
+    if (byteLength(bytes) !== 32) throw failure('peer');
+    const copy = copyBytes(bytes, 32);
+    if (!copy.some(Boolean)) throw failure('peer');
+    return copy;
 }
 export class Identity {
     constructor(token, key) {
@@ -105,13 +162,14 @@ export class Identity {
     }
     static generate() { return new Identity(internal, checked(() => Key.generate())); }
     static fromSecret(bytes) {
-        requireKey(bytes);
-        return new Identity(internal, checked(() => Key.from_secret(new Uint8Array(bytes))));
+        const secret = requireKey(bytes);
+        try { return new Identity(internal, checked(() => Key.from_secret(secret))); }
+        finally { secret.fill(0); }
     }
     get publicKey() { return keyOf(this).key.public(); }
     exportSecret() { return keyOf(this).key.export_secret(); }
     async close(options) {
-        const wait = waitOptions(options, setup);
+        const wait = live(waitOptions(options, setup));
         const state = keys.get(this);
         state.key?.free();
         state.key = undefined;
@@ -123,12 +181,13 @@ function route(options, client) {
     const {identity, region, relay, approved, native, expected, budget = 65536} = readOptions(options, o => {
         if ('udp' in o || 'admission' in o) throw failure('policy');
         const {identity, region, relay, approved, native, expected, budget} = o;
-        return {identity, region, relay, approved, native:native && {...native}, expected, budget};
+        const pin = native && {h:native.h, t:native.t, 4:native[4], 6:native[6], s:native.s, d:native.d};
+        return {identity, region, relay, approved, native:pin, expected, budget};
     });
     const wait = waitOptions(options, setup);
+    const peer = client && expected !== undefined ? requireKey(expected) : undefined;
     if (!Number.isInteger(budget) || budget < 1 || budget > 65536) throw failure('policy');
     if (region === undefined && (!relay || !approved || !native)) throw failure('policy');
-    if (client && expected !== undefined) requireKey(expected);
     const pins = checked(() => {
         const pins = regions.regionPolicy(region, relay, approved, native);
         checkRelay(pins.relay, pins.approved);
@@ -136,7 +195,7 @@ function route(options, client) {
     });
     const owner = keyOf(identity === undefined ? Identity.generate() : identity);
     if (owner.endpoint) throw failure('busy');
-    return {...pins, expected, owner, generated:identity === undefined, wait, budget};
+    return {...pins, expected:peer, owner, generated:identity === undefined, wait, budget};
 }
 function portNumber(port) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw failure('port');
@@ -168,10 +227,11 @@ class Endpoint {
     async drain(timeoutMs, options) {
         if (timeoutMs === undefined) throw failure('timeout');
         const wait = waitOptions(options, undefined, timeoutMs);
-        await active(this).driver?.drain(wait);
+        const state = active(this);
+        await state.driver?.drain(live(wait));
     }
     async close(options) {
-        const wait = waitOptions(options, setup);
+        const wait = live(waitOptions(options, setup));
         const state = endpoints.get(this);
         release(state);
         await state.driver?.close(wait);
@@ -184,7 +244,7 @@ export class Client extends Endpoint {
         const client = new Client(internal, state);
         try {
             const {session, peerKey} = checked(() => pair(state.owner.key, {offer, expected:state.expected,
-                native:state.native}, state.relay, state.approved));
+                native:state.native}, state.relay, state.approved, () => checkSignal(state.wait.signal)));
             state.peer = peerKey;
             state.driver = transport(session, state);
             await state.driver.until('idle', state.wait);
@@ -195,10 +255,11 @@ export class Client extends Endpoint {
         }
     }
     async dial(port, options) {
-        const state = active(this);
-        if (state.used) throw failure('busy');
         portNumber(port);
         const wait = waitOptions(options, setup);
+        const state = active(this);
+        if (state.used) throw failure('busy');
+        checkSignal(wait.signal);
         state.used = true;
         await state.driver.until('established', wait, port);
         return new TailcatStream(internal, state);
@@ -209,6 +270,8 @@ export class Server extends Endpoint {
     static async start(options = {}) {
         const state = route(options, false);
         state.material = new Uint8Array(64);
+        try { checkSignal(state.wait.signal); }
+        catch (error) { release(state); throw error; }
         try { crypto.getRandomValues(state.material.subarray(32)); }
         catch { release(state); throw failure('state'); }
         return new Server(internal, state);
@@ -219,23 +282,24 @@ export class Server extends Endpoint {
     }
     async allow(bytes) {
         const state = active(this);
-        requireKey(bytes);
+        bytes = requireKey(bytes);
         if (state.driver || (state.peer && !state.peer.every((b,i) => b === bytes[i]))) throw failure('capacity', AdmissionError);
-        state.peer = new Uint8Array(bytes);
+        state.peer = bytes;
     }
     async revoke(bytes) {
         const state = active(this);
-        requireKey(bytes);
+        bytes = requireKey(bytes);
         if (!state.peer?.every((b,i) => b === bytes[i])) return;
         state.peer = undefined;
         state.driver?.stop(failure('denied'));
     }
     async listen(port, options) {
+        portNumber(port);
+        const wait = waitOptions(options, setup);
         const state = active(this);
         if (state.driver) throw failure('busy');
         if (!state.peer) throw failure('denied');
-        portNumber(port);
-        const wait = waitOptions(options, setup);
+        checkSignal(wait.signal);
         const input = state.material.slice();
         input.set(state.peer);
         const session = checked(() => state.owner.key.listen(input, port));
@@ -254,9 +318,10 @@ export class Listener {
     }
     get port() { return this.#port; }
     async accept(options) {
+        const wait = waitOptions(options);
         if (this.#closed) throw failure('closed');
         if (this.#accepted) throw failure('busy');
-        await this.#state.driver.until('accepted', waitOptions(options));
+        await this.#state.driver.until('accepted', live(wait));
         if (this.#closed || this.#state.closed) throw failure('closed');
         if (!this.#state.peer) throw failure('denied');
         if (this.#accepted) throw failure('busy');
@@ -264,7 +329,7 @@ export class Listener {
         return new TailcatStream(internal, this.#state);
     }
     async close(options) {
-        const wait = waitOptions(options, setup);
+        const wait = live(waitOptions(options, setup));
         this.#closed = true;
         if (!this.#accepted) await this.#state.driver.close(wait);
     }
@@ -278,15 +343,17 @@ export class TailcatStream {
         this.#peer = state.peer;
     }
     get peerKey() { return this.#peer.slice(); }
-    async read(bytes, options) { return this.#driver.submit('read', bytes, waitOptions(options)); }
-    async write(bytes, options) { return this.#driver.submit('write', bytes, waitOptions(options)); }
-    async finishWriting(options) { await this.#driver.submit('finish', undefined, waitOptions(options)); }
+    async read(bytes, options) { return this.#driver.submit('read', bytes, options); }
+    async write(bytes, options) { return this.#driver.submit('write', bytes, options); }
+    async finishWriting(options) { await this.#driver.submit('finish', undefined, options); }
     cancel() { this.#driver.stop(failure('cancelled')); }
-    async close(options) { await this.#driver.close(waitOptions(options, setup), true); }
+    async close(options) { await this.#driver.close(live(waitOptions(options, setup)), true); }
 }
 
 function transport(session, {relay, budget, wait}) {
     let ws;
+    try { checkSignal(wait.signal); }
+    catch (error) { session.free(); throw error; }
     try { ws = new WebSocket(relay, 'derp'); }
     catch { session.free(); throw failure('handshake'); }
     ws.binaryType = 'arraybuffer';
@@ -294,7 +361,7 @@ function transport(session, {relay, budget, wait}) {
     let stage = RelayError, finished = false, flushed = false, settle;
     const closed = new Promise(resolve => { settle = resolve; });
     const abortIdle = () => stop(failure('cancelled'));
-    const leaveIdle = () => wait.signal?.removeEventListener('abort', abortIdle);
+    const leaveIdle = () => regions.unsubscribe(wait.signal, abortIdle);
     function stop(error) {
         if (result) return;
         result = error;
@@ -341,7 +408,11 @@ function transport(session, {relay, budget, wait}) {
         }
         if (reader) {
             const n = session.read(reader.bytes);
-            if (n !== undefined) { reader.ok(n); reader = undefined; }
+            if (n !== undefined) {
+                snapshot(() => setBytes(reader.destination, reader.bytes.subarray(0, n)));
+                reader.ok(n);
+                reader = undefined;
+            }
         }
     }
     function pump() {
@@ -388,7 +459,7 @@ function transport(session, {relay, budget, wait}) {
                         session.dial(port);
                         pump();
                     } else {
-                        if (target === 'idle') wait.signal?.addEventListener('abort', abortIdle, {once:true});
+                        if (target === 'idle') snapshot(() => regions.subscribe(wait.signal, abortIdle));
                         progress();
                     }
                 });
@@ -397,15 +468,22 @@ function transport(session, {relay, budget, wait}) {
                 if (target !== 'accepted') stop(error);
             }, port === undefined ? undefined : HandshakeError);
         },
-        submit(kind, bytes, wait) {
+        submit(kind, source, options) {
+            const read = kind === 'read', finish = kind === 'finish';
+            const wait = waitOptions(options);
+            const length = finish ? 0 : byteLength(source);
+            if (!finish && (!length || length > 65536)) throw failure('capacity');
             if (result) throw result;
-            const read = kind === 'read';
             if (read ? reader : writer) throw failure('busy');
             if (!read && finished) throw failure('finished');
-            if (kind !== 'finish' && (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 65536)) throw failure('capacity');
+            checkSignal(wait.signal);
+            // Wasm never sees a caller view. A read fills an owned buffer, then copies only the
+            // received prefix out. If the destination was detached or shrunk meanwhile, those
+            // bytes are lost, so the stream ends with an options error.
+            const bytes = finish ? undefined : read ? new Uint8Array(length) : copyBytes(source, length);
             return waiting(wait, (ok, fail) => {
-                if (read) reader = {bytes, ok, fail};
-                else { finished = kind === 'finish'; writer = {bytes, ok, fail}; }
+                if (read) reader = {bytes, destination:source, ok, fail};
+                else { finished = finish; writer = {bytes, ok, fail}; }
                 run(progress);
             }, stop);
         },

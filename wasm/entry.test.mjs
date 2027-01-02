@@ -75,14 +75,149 @@ test('foreign option errors never escape the entry', async t => {
         ['fastest', o => fastestRegion([], o)],
     ]) {
         await t.test(name, async () => {
+            const signal = new AbortController().signal;
+            const revoked = Proxy.revocable(signal, {});
+            revoked.revoke();
             for (const input of [{get [field]() { throw 'foreign'; }},
                 {get signal() { throw Error('foreign'); }},
+                {signal:new Proxy(signal, {get() { throw Error('foreign'); }})}, {signal:revoked.proxy},
                 ...(name === 'drain' ? [] : [{get timeoutMs() { throw Error('foreign'); }}]), null, 42]) {
                 await assert.rejects(call(input), e => e instanceof InvalidInputError &&
                     e.code === 'ERR_TAILCAT_INVALID_OPTIONS' && e.message === 'invalid options' && !('cause' in e));
             }
         });
     }
+});
+
+test('key snapshot ignores overrides and refuses proxies before contact', async t => {
+    const {init, Server, Client, InvalidInputError, AbortError} = await entry();
+    await init(await bytes());
+    const server = await Server.start(options);
+    t.after(() => server.close());
+    const offer = server.address();
+    const socket = t.mock.method(globalThis, 'WebSocket', function () { throw Error('contact'); });
+    const expected = server.publicKey;
+    const controller = new AbortController();
+    expected.some = () => { controller.abort(); return true; };
+    const connect = extra => Client.connect(offer, {...options, signal:controller.signal, ...extra});
+    await assert.rejects(connect({expected:new Proxy(expected, {get() { throw Error('foreign'); }})}),
+        e => e instanceof InvalidInputError && e.code === 'ERR_TAILCAT_INVALID_OPTIONS');
+    await assert.rejects(Client.connect(offer, {...options, signal:controller.signal,
+        get expected() { controller.abort(); return expected; }}), AbortError);
+    assert.equal(socket.mock.callCount(), 0);
+});
+
+test('validation never invokes an aborting key method', async t => {
+    const {init, Server, Client, InvalidInputError} = await entry();
+    await init(await bytes());
+    const server = await Server.start(options);
+    t.after(() => server.close());
+    const expected = new Uint8Array(32);
+    const controller = new AbortController();
+    expected.some = () => { controller.abort(); return true; };
+    const socket = t.mock.method(globalThis, 'WebSocket', function () { throw Error('contact'); });
+    await assert.rejects(Client.connect(server.address(), {...options, expected, signal:controller.signal}), InvalidInputError);
+    assert.equal(controller.signal.aborted, false);
+    assert.equal(socket.mock.callCount(), 0);
+});
+
+test('byte inputs refuse proxies with typed errors', async t => {
+    const {init, Identity, Server, InvalidInputError} = await entry();
+    const hostile = target => new Proxy(target, {
+        get() { throw Error('foreign'); }, getPrototypeOf() { throw Error('foreign'); },
+    });
+    const refused = e => e instanceof InvalidInputError && e.code === 'ERR_TAILCAT_INVALID_OPTIONS';
+    await assert.rejects(init(hostile(new ArrayBuffer(8))), refused);
+    await assert.rejects(init(hostile(new Uint8Array(8))), refused);
+    await init(await bytes());
+    const server = await Server.start(options);
+    t.after(() => server.close());
+    const key = hostile(new Uint8Array(32).fill(1));
+    assert.throws(() => Identity.fromSecret(key), refused);
+    await assert.rejects(server.allow(key), refused);
+    await assert.rejects(server.revoke(key), refused);
+});
+
+test('inputs are validated before the signal, and the signal before any contact', async t => {
+    const {init, Identity, Server, Client, fetchDerpMap, fastestRegion, InvalidInputError, AbortError} = await entry();
+    await init(await bytes());
+    const identity = Identity.generate();
+    const server = await Server.start(options);
+    await server.allow(identity.publicKey);
+    t.after(async () => { await server.close(); await identity.close(); });
+    const socket = t.mock.method(globalThis, 'WebSocket', function () { throw Error('contact'); });
+    const fetch = t.mock.method(globalThis, 'fetch', async () => { throw Error('contact'); });
+    const signal = AbortSignal.abort();
+    const offer = server.address();
+    for (const [name, invalid, valid] of [
+        ['connect offer', () => Client.connect('tc', {...options, signal}), () => Client.connect(offer, {...options, signal})],
+        ['connect pin', () => Client.connect(offer, {...options, signal, expected:new Uint8Array(32).fill(1)})],
+        ['connect budget', () => Client.connect(offer, {...options, signal, budget:0})],
+        ['start', () => Server.start({...options, signal, region:'x'}), () => Server.start({...options, signal})],
+        ['listen', () => server.listen(0, {signal}), () => server.listen(80, {signal})],
+        ['listen timeout', () => server.listen(80, {signal, timeoutMs:0})],
+    ]) {
+        await assert.rejects(invalid(), InvalidInputError, name);
+        if (valid) await assert.rejects(valid(), AbortError, name);
+    }
+    for (const [invalid, valid] of [
+        [() => fetchDerpMap({signal, url:'http://localhost/'}), () => fetchDerpMap({signal, url:'https://localhost/'})],
+        [() => fastestRegion(['x'], {signal}), () => fastestRegion([options.region], {signal})],
+    ]) {
+        await assert.rejects(invalid(), e => e.code === 'ERR_TAILCAT_MAP_UNAVAILABLE');
+        await assert.rejects(valid(), AbortError);
+    }
+    assert.equal(socket.mock.callCount(), 0);
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('closing the server while listen reads its options prevents contact', async t => {
+    const {init, Identity, Server} = await entry();
+    await init(await bytes());
+    const identity = Identity.generate();
+    const server = await Server.start({...options, identity});
+    await server.allow(identity.publicKey);
+    const socket = t.mock.method(globalThis, 'WebSocket', function () { throw Error('contact'); });
+    await assert.rejects(server.listen(80, {get signal() { server.close(); }}), e => e.code === 'ERR_TAILCAT_CLOSED');
+    assert.equal(socket.mock.callCount(), 0);
+    await identity.close();
+});
+
+// Node reads its signal state through a symbol property, so a Proxy can pass the
+// first check and throw later. No such moment may leave a call pending or a socket open.
+test('a signal that turns hostile leaves no open socket or pending call', async t => {
+    const {init, Server, Client} = await entry();
+    await init(await bytes());
+    const server = await Server.start(options);
+    t.after(() => server.close());
+    const offer = server.address();
+    const sockets = [];
+    const original = globalThis.WebSocket;
+    t.after(() => { globalThis.WebSocket = original; });
+    globalThis.WebSocket = function () {
+        this.close = () => { this.closed = true; this.onclose?.(); };
+        sockets.push(this);
+    };
+    const pending = Symbol();
+    let completed = false;
+    for (let allowed = 0; !completed; allowed++) {
+        assert.ok(allowed < 100);
+        let reads = 0;
+        const signal = new Proxy(new AbortController().signal, {get(target, name) {
+            if (reads++ >= allowed) throw Error('foreign');
+            const value = Reflect.get(target, name);
+            return typeof value === 'function' ? value.bind(target) : value;
+        }});
+        const before = sockets.length;
+        const call = Client.connect(offer, {...options, signal, timeoutMs:20})
+            .then(() => { throw Error('connected'); }, error => error);
+        const error = await Promise.race([call, new Promise(resolve => setTimeout(resolve, 500, pending))]);
+        assert.notEqual(error, pending, `pending after ${allowed} reads`);
+        assert.match(error.code ?? 'untyped', /^ERR_TAILCAT_/);
+        assert.ok(sockets.slice(before).every(ws => ws.closed), `open socket after ${allowed} reads`);
+        completed = reads <= allowed;
+    }
+    assert.ok(sockets.length > 0);
 });
 
 test('discovery snapshots getters once and checks cancellation after reading url', async t => {

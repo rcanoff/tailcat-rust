@@ -71,21 +71,36 @@ export function regionPolicy(region, relay, approved, native) {
     return {native:selected.native, relay:selected.relay, approved:selected.relay};
 }
 
-async function bounded({signal, timeoutMs = 10000}, run) {
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647 ||
-        (signal !== undefined && !(signal instanceof AbortSignal))) throw new RelayError('policy');
-    if (signal?.aborted) throw new RelayError('cancelled');
+// Captured so that a caller's signal is never asked for its own properties.
+export const isAborted = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get);
+const listen = Function.prototype.call.bind(EventTarget.prototype.addEventListener);
+const unlisten = Function.prototype.call.bind(EventTarget.prototype.removeEventListener);
+export function subscribe(signal, listener) {
+    if (signal !== undefined) listen(signal, 'abort', listener, {once:true});
+}
+// Cleanup must always finish, so a listener that cannot be removed is ignored.
+export function unsubscribe(signal, listener) {
+    try { if (signal !== undefined) unlisten(signal, 'abort', listener); } catch {}
+}
+
+async function bounded({signal, timeoutMs = 10000, started = performance.now()}, run) {
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) throw new RelayError('policy');
     const controller = new AbortController();
-    const end = performance.now() + timeoutMs;
+    const end = started + timeoutMs;
     function check() {
         controller.signal.throwIfAborted();
         if (performance.now() >= end) throw new RelayError('deadline');
     }
     const cancel = () => controller.abort(new RelayError('cancelled'));
+    // Runs once the input is valid, just before the first contact.
+    function begin() {
+        if (signal !== undefined && isAborted(signal)) cancel();
+        check();
+    }
+    subscribe(signal, cancel);
     const timer = setTimeout(() => controller.abort(new RelayError('deadline')), timeoutMs);
-    signal?.addEventListener('abort', cancel);
     try {
-        const result = await run(controller.signal, check);
+        const result = await run(controller.signal, check, begin);
         check();
         return result;
     } catch (error) {
@@ -93,16 +108,16 @@ async function bounded({signal, timeoutMs = 10000}, run) {
         throw error instanceof RelayError ? error : new RelayError('invalid-map');
     } finally {
         clearTimeout(timer);
-        signal?.removeEventListener('abort', cancel);
+        unsubscribe(signal, cancel);
         controller.abort();
     }
 }
 
 export async function fetchDerpMap({url = defaultMap, ...options} = {}) {
-    return bounded(options, async (signal, check) => {
+    return bounded(options, async (signal, check, begin) => {
         const address = new URL(url);
         requireValid(address.protocol === 'https:' && !address.username && !address.password);
-        check();
+        begin();
         const response = await fetch(address, {signal, redirect:'error', credentials:'omit', cache:'no-store', referrerPolicy:'no-referrer'});
         requireValid(response.ok && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json');
         const reader = response.body.getReader();
@@ -157,13 +172,23 @@ function probe(relay, signal) {
     });
 }
 
+export function snapshotRegions(list) {
+    if (!Array.isArray(list)) return undefined;
+    const length = list.length;
+    if (!Number.isInteger(length) || length < 0 || length > maxRegions) return undefined;
+    const copy = [];
+    for (let i = 0; i < length; i++) copy.push(list[i]);
+    return copy;
+}
+
 export async function fastestRegion(regions, options = {}) {
-    return bounded(options, async (signal, check) => {
+    return bounded(options, async (signal, check, begin) => {
         requireValid(Array.isArray(regions) && regions.length <= maxRegions);
         const candidates = regions.map(region => {
             check();
             return parseRegion(region, check);
         });
+        begin();
         let next = 0, best = Infinity, winner;
         async function worker() {
             while (!signal.aborted && next < candidates.length) {

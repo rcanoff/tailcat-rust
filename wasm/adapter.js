@@ -86,7 +86,10 @@ function connect({lateAbort, ...options}) {
     const settings = {identity, native, ...wait, ...rest,
         ...(expected && {expected:Uint8Array.from(expected)})};
     // Aborts while connect reads its options, after the signal was still live on entry.
-    if (lateAbort) Object.defineProperty(settings, 'region', {enumerable:true, get() { lateAbort.abort(); }});
+    if (lateAbort) {
+        settings.expected.some = () => { throw Error('caller key method invoked'); };
+        Object.defineProperty(settings, 'region', {enumerable:true, get() { lateAbort.abort(); }});
+    }
     return Client.connect(offer, settings);
 }
 
@@ -165,7 +168,19 @@ async function exchange(stream, test, seen) {
         seen.partial ||= n < chunk.length;
         sent += n;
     }
-    await stream.finishWriting(wait);
+    if (binary) {
+        // Refused inputs must not end the stream, and a call made while options are read wins.
+        const hostile = target => new Proxy(target, {get() { throw Error('foreign'); }});
+        const refused = 'InvalidInputError ERR_TAILCAT_INVALID_OPTIONS';
+        for (const method of ['read', 'write']) {
+            await rejects(() => stream[method](hostile(new Uint8Array(1)), wait), refused);
+            await rejects(() => stream[method](new Uint8Array(1), {signal:hostile(AbortSignal.timeout(1000))}), refused);
+        }
+        let inner;
+        await rejects(() => stream.finishWriting({get signal() { inner = stream.finishWriting(wait); }}),
+            'StreamError ERR_TAILCAT_CAPACITY');
+        await inner;
+    } else await stream.finishWriting(wait);
     if (binary) {
         await rejects(() => stream.write(request.subarray(0, 1), wait), 'StreamError ERR_TAILCAT_CLOSED');
         seen.rejected = true;
@@ -212,6 +227,22 @@ for (const test of tests) {
     let client, stream, failed;
     ended = undefined;
     try {
+        if (test === 'connect-abort') {
+            const controller = new AbortController();
+            const key = Uint8Array.from(pairing.expected);
+            key.some = () => { controller.abort(); return true; };
+            await rejects(() => Client.connect(pairing.offer, {identity, native:pairing.native,
+                relay:wrong, approved:wrong, signal:controller.signal,
+                get expected() { controller.abort(); return key; }}), 'AbortError ABORT_ERR');
+            // The reviewed defect: an overridden key method aborted after the last signal check.
+            const untouched = new AbortController();
+            const pin = Uint8Array.from(pairing.expected, b => b ^ 1);
+            pin.some = () => { untouched.abort(); return true; };
+            await rejects(() => Client.connect(pairing.offer, {identity, native:pairing.native, relay:wrong,
+                approved:wrong, signal:untouched.signal, expected:pin}), 'InvalidInputError ERR_TAILCAT_INVALID_KEY');
+            if (untouched.signal.aborted) throw Error('caller key method invoked');
+            if (sockets.length) throw Error('contact after abort');
+        }
         client = await connect(options);
         if (test === 'control' || test === 'dial-invalid') {
             seen.rejectedPorts = await rejectedPorts(client);

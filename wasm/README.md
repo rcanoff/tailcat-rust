@@ -70,8 +70,11 @@ pending or active work locally; no remote notification is guaranteed. Unlisted
 registration ends the wait with `AdmissionError`. A wrong PSK can leave the
 listener waiting because only the dialer sees the mismatch.
 
-Use nonempty Uint8Array views up to 65536 bytes, unchanged until settlement.
-Writes return accepted bytes, reads return bytes filled or zero at EOF.
+Use nonempty Uint8Array views up to 65536 bytes. Keys and write sources are
+copied during the call. A read destination is filled just before the read
+resolves; if it was detached or shrunk by then, the stream ends with
+`InvalidInputError`. Writes return accepted bytes, reads return bytes filled
+or zero at EOF.
 `finishWriting()` ends only output and waits for
 TCP acknowledgement of accepted bytes and FIN, even after peer EOF. This
 does not prove the peer application consumed the data. Await finish before
@@ -81,7 +84,9 @@ closing; `close()` cancels pending work rather than flushing it.
 one write or finish can be pending. `budget` can lower the 65536-byte WebSocket
 send ceiling; overflow terminates the stream. `cancel()` aborts it immediately.
 
-All waits accept `{signal, timeoutMs}` (integer 1–2147483647). Setup, relay
+All waits accept `{signal, timeoutMs}` (integer 1–2147483647). Each call reads
+its options once and validates them, then checks the signal, then acts. Invalid
+input is therefore reported even when the signal is already aborted. Setup, relay
 helpers and close default to 10 seconds, with a 500 ms WebSocket close cap.
 `drain` requires its positional timeout. The connect signal can also cancel
 the authenticated idle client until `dial` starts. A dial deadline is reported
@@ -239,6 +244,6 @@ The browser crate compiles `src/{protocol,wire_codec,admission,error}.rs` direct
 
 `build.sh` checks SHA-256 only for mirrored sources: `src/{derp,runtime,wire,relay_map}.rs` and `examples/common/mod.rs`. These adaptations began at `8253d14ea1f86adeeba34e6e11fb3c161101eb33`, before the native relay-map and wire-codec split. Preserve [the project license](../LICENSE), [inherited notices and original revisions](../THIRD_PARTY_NOTICES.md), [dependency notices](../DEPENDENCY_LICENSES.txt) and the [browser lock inventory](NOTICE). The inventory lists all locked packages except `tailcat-wasm`, including target-specific dependencies, from `cargo metadata --locked --format-version 1 --manifest-path wasm/Cargo.toml`.
 
-`prepare.sh` verifies the crates.io BoringTun 0.7.1 archive against the native lock before unpacking locally. `clock.patch` replaces the clock providers in that copy with web-time 1.1.0 and clears its stored PSK on drop. BoringTun session keys are not cleared on close. Defaults remain off. getrandom 0.2.17 uses its JS backend, js-sys 0.3.107 and wasm-bindgen 0.2.130. Registry checksums are in `Cargo.lock`. See [BSD and MIT/Apache notices](NOTICE) and [LLVM tools notice](LLVM-NOTICE). Generated source, binaries, isolated tools and browser state do not belong in version control.
+`prepare.sh` verifies the crates.io BoringTun 0.7.1 archive against the native lock before unpacking locally. `clock.patch` replaces the clock providers in that copy with web-time 1.1.0 and clears its stored PSK on drop. The crate's allocator clears every heap block when it is freed, and pairing clears the stack it used, so invitation bytes do not outlive a call whatever its outcome. BoringTun session keys are not cleared on close. Defaults remain off. getrandom 0.2.17 uses its JS backend, js-sys 0.3.107 and wasm-bindgen 0.2.130. Registry checksums are in `Cargo.lock`. See [BSD and MIT/Apache notices](NOTICE) and [LLVM tools notice](LLVM-NOTICE). Generated source, binaries, isolated tools and browser state do not belong in version control.
 
 The session stack scrub is sized for this build, so rerun the memory-disposal tests whenever the compiler, release profile or BoringTun changes.

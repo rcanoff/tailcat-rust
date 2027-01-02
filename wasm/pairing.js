@@ -49,8 +49,9 @@ export function invitation(identity, psk, native) {
 }
 
 // Runs before any contact. Without expected, possession of the offer is the
-// only evidence for the returned peerKey.
-export function pair(identity, {offer, expected, native}, relay, approved) {
+// only evidence for the returned peerKey. ready runs once every input is valid
+// and may throw to prevent the session.
+export function pair(identity, {offer, expected, native}, relay, approved, ready) {
     requirePair(native && (expected === undefined || expected?.length === 32));
     checkRelay(relay, approved);
     const pin = node(native, true);
@@ -61,6 +62,7 @@ export function pair(identity, {offer, expected, native}, relay, approved) {
         requirePair(!(present & pin.omitted), 'unapproved');
         const peerKey = material.slice(0, 32);
         requirePair(!expected || peerKey.every((b, i) => b === expected[i]), 'peer');
+        ready?.();
         return {session:identity.start(material), peerKey};
     } finally { encoded.fill(0); material.fill(0); }
 }
