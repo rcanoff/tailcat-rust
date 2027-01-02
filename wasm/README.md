@@ -189,7 +189,7 @@ export AR_wasm32_unknown_unknown="$tools/llvm-tools-1.100.1-aarch64-apple-darwin
 export PATH="$tools/tools/bin:$PATH"
 export CARGO_NET_OFFLINE=true GOPROXY=off
 export TAILCAT_CHROME="$HOME/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell"
-(cd interop/go && go test -tags browser -count=1 -timeout 5m -v -run '^TestBrowser' .)
+(cd interop/go && go test -tags browser -count=1 -timeout 10m -v -run '^TestBrowser' .)
 wc -c wasm/target/bundle/tailcat_bg.wasm
 node --test wasm/*.test.mjs
 sh wasm/typecheck.sh # tsc on PATH and Node dev types installed under node/
@@ -197,11 +197,30 @@ sh wasm/typecheck.sh # tsc on PATH and Node dev types installed under node/
 
 The `browser` tag keeps native gates independent of local browser tooling. Require all transport, consumer, listener and region subtests exactly once. `fresh`, `accept-native` and `accept-browser` each run two exchanges. The second browser exchange uses `region` on both sides. Listener cases check 8193 bytes each way and EOF, unlisted and wrong-PSK refusals, and local revocation. Idle and invalid-dial cases check optimized Wasm memory after disposal.
 
+On macOS enable **Safari Settings → Developer → Allow remote automation** once, or authenticate `safaridriver --enable`. The harness never changes this setting. Turn it off manually afterwards if desired. Safari needs a logged-in desktop, uses a visible automation window and permits one session at a time. Go opens Safari in the background before each session, deletes the automation session and reaps its driver, without quitting personal windows. The disposable GitHub macOS runner enables automation before testing.
+
+Tested with Chrome for Testing 151.0.7922.34 and Safari 27.2 (safaridriver 22625.2.8.11.9). A macOS run has 65 named cases: the 52 Chrome cases under their own names, plus six pairings and seven failure cases. Linux runs 55 and explicitly excludes the ten Safari cases; missing tools or cases on supported platforms fail.
+
+Pairings are named server-client: `Chrome-Safari`, `Safari-Chrome`, `Rust-Chrome`, `Chrome-Rust`, `Rust-Safari` and `Safari-Rust`. Each exchanges 8193 bytes each way, verifies every byte and EOF, closes and repeats. The second cross-browser session uses region selection.
+
+Chrome runs each failure below under its plain name and Safari under `Safari/<name>`. The refused upgrade is `Chrome/relay-refused` and `Safari/relay-refused`.
+
+| Case | Outcome |
+| --- | --- |
+| `accept-unlisted` | `ERR_TAILCAT_PERMISSION_DENIED` at the listener, `HandshakeError` `ERR_TAILCAT_TIMED_OUT` at the dialer |
+| `accept-psk` | `ERR_TAILCAT_TIMED_OUT` at the listener, `HandshakeError` `ERR_TAILCAT_DISCOVERY_FAILED` at the dialer |
+| `relay-refused` | `RelayError` `ERR_TAILCAT_RELAY_UNAVAILABLE` |
+| `cancel` | `AbortError` `ABORT_ERR` |
+| `interrupt` | `StreamError` `ERR_TAILCAT_IO` |
+| `truncated` | `incomplete`: the short reply ends in a normal EOF, which the caller's framing must detect |
+
+The fixture checks timers, sockets and relay exits. Safari may report close before the pending upgrade disconnects; its cancellation case allows eight seconds for the observed disconnect, Chrome two.
+
 The private driver supplies framing. It advances writes only by the accepted count, then awaits `finishWriting()`. Reads resolve to zero at EOF after buffered bytes drain. The `binary` case offers up to 4097 bytes at once to force partial progress through 4096-byte sockets. The native test peer checks all 8193 bytes and EOF before returning their bitwise complement. The browser checks rejection of a subsequent write, every reply byte and EOF. Only observations, not stream bytes, go through `/step`.
 
 ## What the proof measures
 
-Go owns the loopback DERP fixture, private TLS front end, ephemeral browser profile, native peer and deadlines. Only the disposable browser process trusts the fresh loopback certificate's SPKI. The private same-origin POST response carries the untouched native invitation, separately reported service public identity, fixture-approved native node and service port. The driver approves the WSS endpoint separately; its port need not match native DERP. The browser normally returns only its public identity and test observations. In `accept-native`, it also posts a private invitation to `/step` for the native dialer. This secret transfer trusts the loopback-only harness. No invitation or application bytes appear in URLs or logs.
+Go owns the loopback DERP fixture, private TLS front end, native peer and deadlines. Chrome pins the fresh certificate's SPKI in a disposable profile. Safari's `acceptInsecureCerts` applies to all requests in the automation session, including WSS, so only loopback pages and fixtures run there. No certificate or trust setting is installed. The independent untrusted-certificate control runs in Chrome. The private same-origin POST response carries the untouched native invitation, separately reported service public identity, fixture-approved native node and service port. The driver approves the WSS endpoint separately; its port need not match native DERP. The browser normally returns only its public identity and test observations. In `accept-native`, it also posts a private invitation to `/step` for the native dialer. Cross-browser peers exchange their setup through `/bridge` and application data only over DERP. These secret transfers trust the loopback-only harness. No invitation or application bytes appear in URLs or logs.
 
 Browser invitations are byte-compatible with native compact output. `server.address()` omits empty node strings and zero ports, applies the 64 KiB limit to that compact form, and requires the same host syntax as relay selection (253 characters maximum). Older invitations with explicit defaults still work. Pairing uses the native Rust parser with stricter browser checks: canonical unpadded `tc` base64url, at most 64 KiB decoded, definite minimally encoded CBOR, nonzero distinct server and discovery keys, required nonzero classic PSK, one embedded region and one exactly approved node. No region lookup during pairing, hybrid, alternate nodes or trust overrides. The `unapproved` case requires 13 offline pairing rejections and zero contacts; three invalid ports are checked after relay authentication.
 
