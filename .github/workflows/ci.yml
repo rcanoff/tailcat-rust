@@ -132,7 +132,7 @@ jobs:
 
   apple:
     needs: scope
-    if: *project_ci
+    if: github.event_name == 'pull_request' || needs.scope.outputs.site_only != 'true'
     # Exercise the Intel slice too. The native matrix runs on Apple silicon.
     runs-on: macos-26-intel
     steps:
@@ -148,8 +148,25 @@ jobs:
           go-version-file: interop/go/go.mod
           cache-dependency-path: interop/go/go.sum
       - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
+        if: needs.scope.outputs.site_only != 'true'
       - name: Build the Swift package and connect to private Go peers
+        if: needs.scope.outputs.site_only != 'true'
         run: just apple-check
+      - name: Test loopback browser transport in Safari and Chrome
+        if: github.event_name == 'pull_request'
+        env:
+          TAILCAT_CHROME: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+        run: |
+          sudo safaridriver --enable
+          rustup target add wasm32-unknown-unknown
+          rustup component add llvm-tools-preview
+          export AR_wasm32_unknown_unknown="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-ar"
+          cargo install --locked --version '=0.2.130' wasm-bindgen-cli --bin wasm-bindgen
+          cargo fetch --locked
+          sh wasm/prepare.sh
+          cargo fetch --locked --manifest-path wasm/Cargo.toml
+          cd interop/go
+          go test -tags browser -count=1 -timeout 10m -v -run '^TestBrowser' .
 
   node:
     needs: scope
