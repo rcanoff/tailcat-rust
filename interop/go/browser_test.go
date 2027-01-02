@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -92,6 +93,33 @@ func TestBrowserEvidence(t *testing.T) {
 	if relayExited(ctx, exited) {
 		t.Fatal("cancelled wait passed")
 	}
+	// The helper outlives its reaped leader, like a surviving browser process.
+	leader := exec.Command("sh", "-c", "sleep 30 &")
+	leader.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := leader.Run(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := leader.Process.Pid
+	survived := !groupExited(pgid, 50*time.Millisecond)
+	syscall.Kill(-pgid, syscall.SIGKILL)
+	if !survived {
+		t.Fatal("surviving process passed group exit")
+	}
+	if !groupExited(pgid, 2*time.Second) {
+		t.Fatal("killed group rejected")
+	}
+}
+
+// Wait reaps only the leader; its killed helpers can take a moment longer to go.
+func groupExited(pgid int, grace time.Duration) bool {
+	for deadline := time.Now().Add(grace); ; time.Sleep(5 * time.Millisecond) {
+		if syscall.Kill(-pgid, 0) == syscall.ESRCH {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
 }
 
 func relayExited(ctx context.Context, exited <-chan struct{}) bool {
@@ -150,15 +178,11 @@ func TestBrowserTransport(t *testing.T) {
 	if chrome == "" {
 		t.Fatal("TAILCAT_CHROME required")
 	}
-	cmd := exec.CommandContext(t.Context(), "sh", "../../wasm/build.sh", "proof")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("wasm build: %v: %s", err, out)
-	}
-	bin := buildPeer(t)
-	cases := []struct {
+	type transportCase struct {
 		mode, want string
 		ops        int
-	}{
+	}
+	cases := []transportCase{
 		{"control", "complete", 1},
 		{"denied", "HandshakeError ERR_TAILCAT_TIMED_OUT", 1}, // Same invitation, then enroll and run one control.
 		{"unapproved", "RelayError ERR_TAILCAT_UNAPPROVED_RELAY", 0},
@@ -190,11 +214,58 @@ func TestBrowserTransport(t *testing.T) {
 		{"accept-psk", "tunnel", 0},
 		{"accept-revoke-pending", "AdmissionError ERR_TAILCAT_PERMISSION_DENIED", 0},
 		{"accept-revoke-active", "AdmissionError ERR_TAILCAT_PERMISSION_DENIED", 1},
+		{"matrix", "complete", 1}, // The binary exchange twice, with a fresh service and identity.
+		{"relay-refused", "RelayError ERR_TAILCAT_RELAY_UNAVAILABLE", 0},
 	}
 	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof read-timeout interrupt cancel cancel-read connect-abort stall queue fresh expected-omitted expected-enforced idle-close dial-invalid consumer consumer-peer-first consumer-close consumer-abort accept-native accept-browser accept-unlisted accept-psk accept-revoke-pending accept-revoke-active")
+	matrix := strings.Fields("Rust-Chrome Chrome-Rust Chrome/relay-refused")
+	if runtime.GOOS == "darwin" {
+		matrix = append(matrix, strings.Fields("Rust-Safari Safari-Rust Chrome-Safari Safari-Chrome Safari/relay-refused Safari/accept-unlisted Safari/accept-psk Safari/cancel Safari/interrupt Safari/truncated")...)
+	} else {
+		t.Log("Safari cases not applicable on Linux")
+	}
+	required = append(required, matrix...)
+	version, err := exec.CommandContext(t.Context(), chrome, "--version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(strings.TrimSpace(string(version)))
+	cmd := exec.CommandContext(t.Context(), "sh", "../../wasm/build.sh", "proof")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wasm build: %v: %s", err, out)
+	}
+	bin := buildPeer(t)
 	completed := make(map[string]int)
+	type run struct {
+		name string
+		tc   transportCase
+	}
+	var runs []run
 	for _, tc := range cases {
-		t.Run(tc.mode, func(t *testing.T) {
+		names := []string{tc.mode} // Chrome alone, unless the name says otherwise.
+		switch tc.mode {
+		case "matrix":
+			names = []string{"Rust-Chrome", "Rust-Safari"}
+		case "accept-native":
+			names = append(names, "Chrome-Rust", "Safari-Rust")
+		case "accept-browser":
+			names = append(names, "Chrome-Safari", "Safari-Chrome")
+		case "relay-refused":
+			names = []string{"Chrome/relay-refused", "Safari/relay-refused"}
+		case "accept-unlisted", "accept-psk", "cancel", "interrupt", "truncated":
+			names = append(names, "Safari/"+tc.mode)
+		}
+		for _, name := range names {
+			if runtime.GOOS == "linux" && strings.Contains(name, "Safari") {
+				continue
+			}
+			runs = append(runs, run{name, tc})
+		}
+	}
+	for _, entry := range runs {
+		name, tc := entry.name, entry.tc
+		t.Run(name, func(t *testing.T) {
+			cross := name == "Chrome-Safari" || name == "Safari-Chrome"
 			ctx, cancel := context.WithTimeout(t.Context(), 18*time.Second)
 			defer cancel()
 			f := localRelay(t)
@@ -216,7 +287,7 @@ func TestBrowserTransport(t *testing.T) {
 			if consumer {
 				port = 9031
 			}
-			if tc.mode == "binary" {
+			if tc.mode == "binary" || tc.mode == "matrix" {
 				port = 8443
 			}
 			startService := func() (*peer, string, []int) {
@@ -260,7 +331,7 @@ func TestBrowserTransport(t *testing.T) {
 			switch tc.mode {
 			case "accept-browser":
 				want = 4
-			case "denied", "fresh", "accept-native", "accept-unlisted", "accept-psk", "accept-revoke-active":
+			case "denied", "fresh", "matrix", "accept-native", "accept-unlisted", "accept-psk", "accept-revoke-active":
 				want = 2
 			case "unapproved", "untrusted", "expected-enforced", "connect-abort":
 				want = 0
@@ -291,6 +362,10 @@ func TestBrowserTransport(t *testing.T) {
 				defer close(exits[n-1])
 				active.Add(1)
 				defer active.Add(-1)
+				if tc.mode == "relay-refused" {
+					http.Error(w, "refused", 503)
+					return
+				}
 				if tc.mode == "stall" || tc.mode == "cancel" {
 					select {
 					case <-r.Context().Done():
@@ -326,10 +401,14 @@ func TestBrowserTransport(t *testing.T) {
 					http.ServeFile(w, r, filepath.Join("../../wasm", file))
 				})
 			}
+			serve("/browser-resources.js", "browser-resources.js")
 			endpoint := "/step"
 			if accepting {
 				serve("/{$}", "accept.html")
 				serve("/dial", "accept.html")
+				if cross {
+					bridge(ctx, mux, origin)
+				}
 			} else if consumer {
 				endpoint = "/enroll"
 				serve("/{$}", "consumer.html")
@@ -391,20 +470,31 @@ func TestBrowserTransport(t *testing.T) {
 					},
 				})
 			})
-			pin := sha256.Sum256(site.Certificate().RawSubjectPublicKeyInfo)
-			browser := exec.CommandContext(ctx, chrome, "--user-data-dir="+t.TempDir(), "--disable-background-networking", "--disable-component-update", "--no-first-run", "--no-proxy-server", "--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(pin[:]), origin+"/")
-			browser.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			if err := browser.Start(); err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				cancel()
-				syscall.Kill(-browser.Process.Pid, syscall.SIGKILL)
-				browser.Wait()
-				if syscall.Kill(-browser.Process.Pid, 0) == nil {
-					t.Error("browser group survived")
+			launch := func(safari bool, page string) {
+				if safari {
+					startSafari(t, ctx, page)
+					return
 				}
-			}()
+				pin := sha256.Sum256(site.Certificate().RawSubjectPublicKeyInfo)
+				browser := exec.CommandContext(ctx, chrome, "--headless", "--user-data-dir="+t.TempDir(), "--disable-background-networking", "--disable-component-update", "--no-first-run", "--no-proxy-server", "--ignore-certificate-errors-spki-list="+base64.StdEncoding.EncodeToString(pin[:]), page)
+				browser.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				if err := browser.Start(); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					syscall.Kill(-browser.Process.Pid, syscall.SIGKILL)
+					browser.Wait()
+					if !groupExited(browser.Process.Pid, 2*time.Second) {
+						t.Error("browser group survived")
+					}
+				})
+			}
+			if cross {
+				launch(name == "Safari-Chrome", origin+"/?cross")
+				launch(name == "Chrome-Safari", origin+"/dial?cross")
+			} else {
+				launch(strings.Contains(name, "Safari"), origin+"/")
+			}
 			next := func() event {
 				select {
 				case e := <-events:
@@ -446,7 +536,7 @@ func TestBrowserTransport(t *testing.T) {
 				if negotiated.Load() != want || active.Load() != 0 {
 					t.Fatal("wrong listener relay lifecycle")
 				}
-				completed[tc.mode]++
+				completed[name]++
 				return
 			}
 			if len(e.Key) != 32 {
@@ -469,6 +559,8 @@ func TestBrowserTransport(t *testing.T) {
 					mode = "missing-eof" // The service replies, then holds the stream open.
 				case "expected-omitted", "expected-enforced", "idle-close", "dial-invalid", "connect-abort":
 					mode = "control"
+				case "matrix":
+					mode = "binary"
 				}
 				if _, err := fmt.Fprintf(server.in, "%s %s\n", mode, pub); err != nil {
 					t.Fatal(err)
@@ -521,7 +613,7 @@ func TestBrowserTransport(t *testing.T) {
 				t.Fatal("missing port rejections")
 			}
 			checkLeft(result)
-			if tc.mode == "binary" && (!result.Partial || !result.Rejected || result.Reads < 2 || result.Received != 8193) {
+			if (tc.mode == "binary" || tc.mode == "matrix") && (!result.Partial || !result.Rejected || result.Reads < 2 || result.Received != 8193) {
 				t.Fatal("missing binary progress, write rejection or full reply")
 			}
 			if tc.mode == "split" && result.Reads < 2 {
@@ -542,7 +634,12 @@ func TestBrowserTransport(t *testing.T) {
 				if want == 0 {
 					return
 				}
-				deadline, stop := context.WithTimeout(ctx, 2*time.Second)
+				// WebKit can deliver close several seconds before abandoning a pending upgrade.
+				grace := 2 * time.Second
+				if name == "Safari/cancel" {
+					grace = 8 * time.Second
+				}
+				deadline, stop := context.WithTimeout(ctx, grace)
 				defer stop()
 				if !relayExited(deadline, exits[completedRelays]) {
 					t.Fatalf("relay handler %d did not exit: %v", completedRelays+1, deadline.Err())
@@ -571,7 +668,7 @@ func TestBrowserTransport(t *testing.T) {
 				}
 				checkLeft(result)
 			}
-			if tc.mode == "fresh" {
+			if tc.mode == "fresh" || tc.mode == "matrix" {
 				checkDisposed()
 				if upgrades.Load() != 1 || negotiated.Load() != 1 || f.data.Load() == 0 {
 					t.Fatal("wrong first session relay evidence")
@@ -592,9 +689,9 @@ func TestBrowserTransport(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				pair("fresh", "")
+				pair(tc.mode, "")
 				result = next()
-				if result.Mode != "fresh" || result.Result != "complete" || f.data.Load() <= first {
+				if result.Mode != tc.mode || result.Result != "complete" || tc.mode == "matrix" && (result.Reads < 2 || result.Received != 8193) || f.data.Load() <= first {
 					t.Fatal("second fresh exchange failed")
 				}
 				checkLeft(result)
@@ -615,11 +712,11 @@ func TestBrowserTransport(t *testing.T) {
 			if active.Load() != 0 {
 				t.Fatal("leftover relay session")
 			}
-			if tc.mode != "stall" && tc.mode != "cancel" && negotiated.Load() != want {
+			if tc.mode != "stall" && tc.mode != "cancel" && tc.mode != "relay-refused" && negotiated.Load() != want {
 				t.Fatal("upstream negotiation count mismatch")
 			}
 			t.Logf("Wasm linear memory: %d bytes; receiver CPU: %s", result.Memory, server.cmd.ProcessState.UserTime()+server.cmd.ProcessState.SystemTime())
-			completed[tc.mode]++
+			completed[name]++
 		})
 	}
 	for _, name := range required {
