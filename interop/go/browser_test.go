@@ -217,9 +217,9 @@ func TestBrowserTransport(t *testing.T) {
 		{"matrix", "complete", 1}, // The binary exchange twice, with a fresh service and identity.
 	}
 	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof read-timeout interrupt cancel cancel-read connect-abort stall queue fresh expected-omitted expected-enforced idle-close dial-invalid consumer consumer-peer-first consumer-close consumer-abort accept-native accept-browser accept-unlisted accept-psk accept-revoke-pending accept-revoke-active")
-	matrix := strings.Fields("Rust-Chrome Chrome-Rust")
+	matrix := strings.Fields("Rust-Chrome Chrome-Rust Chrome/relay-refused")
 	if runtime.GOOS == "darwin" {
-		matrix = append(matrix, strings.Fields("Rust-Safari Safari-Rust Chrome-Safari Safari-Chrome")...)
+		matrix = append(matrix, strings.Fields("Rust-Safari Safari-Rust Chrome-Safari Safari-Chrome Safari/relay-refused Safari/accept-unlisted Safari/accept-psk Safari/cancel Safari/interrupt Safari/truncated")...)
 	} else {
 		t.Log("Safari cases not applicable on Linux")
 	}
