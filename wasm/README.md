@@ -7,43 +7,57 @@ After the environment setup below, run `sh wasm/build.sh` and
 intact under any HTTPS prefix with JavaScript and `application/wasm` MIME
 types. Replace it as a unit: `SOURCE` records Git HEAD plus actual input hashes
 (including uncommitted changes); `SHA256SUMS` identifies the matching output,
-not a signature. Only `client.js` is the interface. The proof-only preflight
+not a signature. Only `index.mjs` is the interface (`index.d.mts` for types). The proof-only preflight
 build, enrollment endpoint and application framing are not part of the bundle.
 
 ```js
-import { createIdentity } from './assets/local/client.js';
+import {init, Identity, Client} from './assets/local/index.mjs';
+await init(); // sibling tailcat_bg.wasm, or pass its URL or bytes
 
 // Host provides authenticated enrollment, independent configuration and framing.
 export async function exchange(enroll, {expected, native, approved, port}, request, consume, signal) {
-    const id = await createIdentity();
+    const identity = Identity.generate();
     try {
-        const {offer, relay} = await enroll(id.publicKey);
-        const stream = id.open({offer, relay, expected, native, approved, port, signal, timeoutMs:10000});
+        const {offer, relay} = await enroll(identity.publicKey);
+        const client = await Client.connect(offer, {identity, relay, expected, native, approved, signal});
+        const stream = await client.dial(port, {signal});
         for (let n = 0; n < request.length;) {
-            n += await stream.write(request.subarray(n, n + 65536));
+            n += await stream.write(request.subarray(n, n + 65536), {signal});
         }
-        await stream.finishWriting();
+        await stream.finishWriting({signal});
         const buf = new Uint8Array(4096);
         for (;;) {
-            const n = await stream.read(buf);
+            const n = await stream.read(buf, {signal});
             if (!n) return;
             consume(buf.subarray(0, n)); // consume synchronously before reuse
         }
-    } finally { await id.close(); }
+    } finally { await identity.close(); }
 }
 ```
 
-Enroll the 32-byte public key, never the private identity. Keep the private `tc`
-offer out of logs, storage and URLs. Pin `expected` (32 server public bytes),
-`approved` (canonical `wss://host[:port]/derp`) and `native` independently of
-the offer: `{h,t,4,6,s,d}` denotes hostname, TLS name, IPv4, IPv6, STUN and DERP
-ports for that same relay. Use empty strings/zero for absent fields. Select
-TCP port 1–65535. `open` validates synchronously; I/O waits for connection.
+Enroll the 32-byte public key, never the private identity. Keep invitations and
+`exportSecret()` bytes out of logs, storage and URLs. Restore a saved identity
+with `Identity.fromSecret(bytes)`. Keys are fresh Uint8Array copies. Browser-only
+`identity.close()` disposes the identity and closes its endpoint.
 
-One active stream per identity, one pending read and one write or finish.
-To receive one stream, import `Server` from `client.js`. Call
-`await Server.start({relay, approved, native, timeoutMs, signal, budget})`
-with the same relay policy as above, then `await server.allow(peerKey)` with
+`validateInvitation(text)` returns the server key without granting trust. If
+you enrolled that key separately, pass it as `expected`: a mismatch fails
+before network contact. **Change from the old browser API:** omitting `expected`
+trusts the private invitation and its PSK, as in Node. This never approves a
+relay. Both endpoints require an independently approved `region` or explicit
+`relay`, `approved` (same canonical `wss://host[:port]/derp`) and `native`
+(`{h,t,4,6,s,d}`: hostname, TLS name, IPv4, IPv6, STUN and DERP ports; use
+empty strings/zero for absent fields). Missing approval is `InvalidInputError`
+with `ERR_TAILCAT_INVALID_OPTIONS`. There is no implicit relay map.
+
+`Client.connect` authenticates the relay only. `dial(port)` registers once
+and waits for the TCP handshake. One endpoint per identity, one session per
+endpoint, no replay. Only virtual ports 1–65535: no ephemeral 0, local TCP
+listeners, system sockets, direct connections, `udp` or `networkChanged`.
+Browsers control network routing and TLS. No `admission: 'any'`.
+
+To receive, call `await Server.start({identity, region})` (identity optional;
+each start creates a fresh PSK), then `await server.allow(peerKey)` with
 one independently trusted 32-byte Uint8Array. No peer is allowed by default.
 Call `const listener = await server.listen(port)` before sharing the private
 `server.address()` and pin `server.publicKey` separately. The listening port
@@ -51,39 +65,70 @@ is `listener.port`. `await listener.accept({signal})` returns the stream and
 its authenticated `peerKey` only after TCP connects. Cancelling this wait
 leaves the listener open. Closing the listener leaves an accepted stream open.
 Always `await server.close()` in `finally`; start a fresh server for another
-session. The server deadline runs from listen through stream close. A
-well-formed registration from an unlisted peer ends the wait immediately
-with `denied`; a wrong PSK can leave
-the listener waiting until `deadline` because only the dialer sees the mismatch.
+session. `await server.revoke(key)` removes the grant and terminates matching
+pending or active work locally; no remote notification is guaranteed. Unlisted
+registration ends the wait with `AdmissionError`. A wrong PSK can leave the
+listener waiting because only the dialer sees the mismatch.
 
-Use nonempty Uint8Array views up to 65536 bytes, unchanged until settlement.
-Writes return accepted bytes, reads return bytes filled or zero at EOF.
-`finishWriting()` ends only output and waits under the stream deadline for
+Use nonempty Uint8Array views up to 65536 bytes. Keys and write sources are
+copied during the call. A read destination is filled just before the read
+resolves; if it was detached or shrunk by then, the stream ends with
+`InvalidInputError`. Writes return accepted bytes, reads return bytes filled
+or zero at EOF.
+`finishWriting()` ends only output and waits for
 TCP acknowledgement of accepted bytes and FIN, even after peer EOF. This
 does not prove the peer application consumed the data. Await finish before
 closing; `close()` cancels pending work rather than flushing it.
-`budget` can lower the 65536-byte WebSocket send ceiling. The required integer
-`timeoutMs` (1–2147483647) covers the entire stream, not loading or enrollment.
-AbortSignal cancellation or `close()` rejects pending I/O; await stream close
-for the terminal status (`closed` normally, `cancelled` on abort, or
-`close-timeout` if WebSocket closure takes more than 500 ms).
-Identity close also closes its stream. No reconnect or replay. Use a fresh
-identity for a new enrollment. Errors are short strings: check MIME/path for
-`wasm-load`, pins and invitation for `policy`, TLS/subprotocol for `handshake`,
-operation ordering for `busy`/`finished`, sizes for `capacity`. Treat `deadline`,
-`cancelled`, `interrupted` and transport errors as terminal; delivery may be partial.
+`drain(timeoutMs, {signal})` waits for finished output; it doesn't initiate FIN.
+`TailcatStream` is not a Node Duplex or Web Streams adapter. One read and
+one write or finish can be pending. `budget` can lower the 65536-byte WebSocket
+send ceiling; overflow terminates the stream. `cancel()` aborts it immediately.
+
+Methods need the original library object as receiver, not a `Proxy` of it.
+
+All waits accept `{signal, timeoutMs}` (integer 1–2147483647). Each call reads
+its options once and validates them, then checks the signal, then acts. Invalid
+input is therefore reported even when the signal is already aborted. Setup, relay
+helpers and close default to 10 seconds, with a 500 ms WebSocket close cap.
+`drain` requires its positional timeout. The connect signal can also cancel
+the authenticated idle client until `dial` starts. A dial deadline is reported
+as `HandshakeError` with `TIMED_OUT`. `accept`, `read`, `write` and
+`finishWriting` have no default deadline. A timed-out or aborted accept
+leaves the listener usable. I/O timeout or cancellation is terminal: later
+I/O and stream close reject with the same error; delivery may be partial.
+There is no session deadline or extra idle heartbeat. The browser answers
+DERP pings. Supply a signal or timeout to bound waits on a silent connection.
+
+### Migrating string errors
+
+Inspect `error.code` (prefix `ERR_TAILCAT_` except `ABORT_ERR`). No raw causes.
+
+| Old tag | Class and code suffix |
+|---|---|
+| policy, peer, offer | InvalidInputError: INVALID_OPTIONS, INVALID_KEY, INVALID_ADDRESS, INVALID_REGION, INVALID_PORT, INVALID_TIMEOUT, PSK_REQUIRED or UNSUPPORTED_HYBRID by cause |
+| policy (pin mismatch), invalid-map, unavailable, handshake, protocol | RelayError: UNAPPROVED_RELAY, MAP_UNAVAILABLE or RELAY_UNAVAILABLE |
+| greeting, auth, derp | RelayError: RELAY_UNAVAILABLE during relay setup |
+| tunnel, reset during dial | HandshakeError: DISCOVERY_FAILED or CONNECTION_REFUSED |
+| denied | AdmissionError: PERMISSION_DENIED |
+| busy, capacity, empty-buffer | CAPACITY at the failing stage |
+| closed, finished | StreamError: CLOSED |
+| interrupted, transport, reset, packet, route, listen, connect, receive, send, encrypt, timer, tunnel after establishment | StreamError: IO |
+| cancelled | AbortError: ABORT_ERR |
+| deadline, close-timeout | TimeoutError: TIMED_OUT |
+| wasm-load, state | WasmLoadError or current stage: INTERNAL |
 
 ## Choosing a relay
 
 ```js
-import {fetchDerpMap, fastestRegion, Server} from './assets/local/client.js';
+import {init, fetchDerpMap, fastestRegion, Server} from './assets/local/index.mjs';
+await init();
 
 const regions = await fetchDerpMap({signal, timeoutMs:10000});
 const allowed = regions.filter(json => approve(JSON.parse(json)));
 const region = await fastestRegion(allowed, {signal, timeoutMs:10000});
 const server = await Server.start({region, signal, timeoutMs:10000});
 // On the other peer, after independent approval and authenticated pairing:
-// id.open({region, offer, expected, port, signal, timeoutMs:10000})
+// const client = await Client.connect(offer, {region, expected, identity, signal});
 ```
 
 `fetchDerpMap` returns an array of Go DERP Region JSON **strings**, like
@@ -104,8 +149,7 @@ It measures the first non-STUN-only node per region, four probes at a time,
 from WebSocket creation to the binary DERP server key, allowing three seconds
 per node. It closes without sending client-info or application messages.
 Both helpers accept an AbortSignal and a total `timeoutMs` (default 10000).
-They reject with `RelayError`; inspect `code` for `policy`, `invalid-map`
-(including fetch failures), `unavailable`, `cancelled` or `deadline`.
+Map failures and unsuccessful probes use `RelayError`; see the table above.
 
 **Both peers must use the same region.** Share the selected JSON during
 authenticated pairing, not two independent speed tests. Treat `region` as
@@ -146,10 +190,12 @@ export PATH="$tools/tools/bin:$PATH"
 export CARGO_NET_OFFLINE=true GOPROXY=off
 export TAILCAT_CHROME="$HOME/Library/Caches/ms-playwright/chromium_headless_shell-1234/chrome-headless-shell-mac-arm64/chrome-headless-shell"
 (cd interop/go && go test -tags browser -count=1 -timeout 5m -v -run '^TestBrowser' .)
-wc -c wasm/target/bundle/browser_check_bg.wasm
+wc -c wasm/target/bundle/tailcat_bg.wasm
+node --test wasm/*.test.mjs
+sh wasm/typecheck.sh # tsc on PATH and Node dev types installed under node/
 ```
 
-The `browser` tag keeps native gates independent of local browser tooling. Require the 15 original, four consumer, four listener and 21 region subtests exactly once (see `interop/go/browser_regions_test.go`). `fresh`, `accept-native` and `accept-browser` each run two exchanges. The second browser exchange uses `region` on both sides. The listener cases check 8193 bytes each way and EOF, plus separate unlisted and wrong-PSK refusals. The evidence test rejects a queued ping without delivery, missing disposal and a still-active relay. Run `just check` separately on the same Rust toolchain for the original gates.
+The `browser` tag keeps native gates independent of local browser tooling. Require all transport, consumer, listener and region subtests exactly once. `fresh`, `accept-native` and `accept-browser` each run two exchanges. The second browser exchange uses `region` on both sides. Listener cases check 8193 bytes each way and EOF, unlisted and wrong-PSK refusals, and local revocation. Idle and invalid-dial cases check optimized Wasm memory after disposal.
 
 The private driver supplies framing. It advances writes only by the accepted count, then awaits `finishWriting()`. Reads resolve to zero at EOF after buffered bytes drain. The `binary` case offers up to 4097 bytes at once to force partial progress through 4096-byte sockets. The native test peer checks all 8193 bytes and EOF before returning their bitwise complement. The browser checks rejection of a subsequent write, every reply byte and EOF. Only observations, not stream bytes, go through `/step`.
 
@@ -157,7 +203,7 @@ The private driver supplies framing. It advances writes only by the accepted cou
 
 Go owns the loopback DERP fixture, private TLS front end, ephemeral browser profile, native peer and deadlines. Only the disposable browser process trusts the fresh loopback certificate's SPKI. The private same-origin POST response carries the untouched native invitation, separately reported service public identity, fixture-approved native node and service port. The driver approves the WSS endpoint separately; its port need not match native DERP. The browser normally returns only its public identity and test observations. In `accept-native`, it also posts a private invitation to `/step` for the native dialer. This secret transfer trusts the loopback-only harness. No invitation or application bytes appear in URLs or logs.
 
-Browser invitations are byte-compatible with native compact output. `server.address()` omits empty node strings and zero ports, applies the 64 KiB limit to that compact form, and requires the same host syntax as relay selection (253 characters maximum). Older invitations with explicit defaults still work. Pairing uses the native Rust parser with stricter browser checks: canonical unpadded `tc` base64url, at most 64 KiB decoded, definite minimally encoded CBOR, nonzero distinct server and discovery keys, required nonzero classic PSK, one embedded region and one exactly approved node. No region lookup during pairing, hybrid, alternate nodes or trust overrides. The caller must provision an approved region or independent native and WSS pins. The `unapproved` case requires 16 offline pairing rejections and zero contacts.
+Browser invitations are byte-compatible with native compact output. `server.address()` omits empty node strings and zero ports, applies the 64 KiB limit to that compact form, and requires the same host syntax as relay selection (253 characters maximum). Older invitations with explicit defaults still work. Pairing uses the native Rust parser with stricter browser checks: canonical unpadded `tc` base64url, at most 64 KiB decoded, definite minimally encoded CBOR, nonzero distinct server and discovery keys, required nonzero classic PSK, one embedded region and one exactly approved node. No region lookup during pairing, hybrid, alternate nodes or trust overrides. The `unapproved` case requires 13 offline pairing rejections and zero contacts; three invalid ports are checked after relay authentication.
 
 Unlike the previous browser listener, the browser now follows native behavior and ignores registration pings with an all-zero sender instead of returning `denied`. The listener keeps waiting for the listed peer until the original deadline.
 
@@ -198,8 +244,8 @@ All four connections negotiated `derp` and received a binary server-key frame (t
 
 The browser crate compiles `src/{protocol,wire_codec,admission,error}.rs` directly by path from the same checkout. These modules supply native identities, keys, relay types, compact invitations, IPv6 mapping, discovery, frame checks, headers and authenticated boxes. The browser keeps its own WSS, session and TCP drivers with bounded single-session polling instead of Tokio.
 
-`build.sh` checks SHA-256 only for mirrored sources: `src/{derp,runtime,wire,relay_map}.rs` and `examples/common/mod.rs`. These adaptations began at `8253d14ea1f86adeeba34e6e11fb3c161101eb33`, before the native relay-map and wire-codec split. Preserve [the project license](../LICENSE), [inherited notices and original revisions](../THIRD_PARTY_NOTICES.md), [dependency notices](../DEPENDENCY_LICENSES.txt) and the [browser lock inventory](NOTICE). The inventory lists all locked packages except `browser-check`, including target-specific dependencies, from `cargo metadata --locked --format-version 1 --manifest-path wasm/Cargo.toml`.
+`build.sh` checks SHA-256 only for mirrored sources: `src/{derp,runtime,wire,relay_map}.rs` and `examples/common/mod.rs`. These adaptations began at `8253d14ea1f86adeeba34e6e11fb3c161101eb33`, before the native relay-map and wire-codec split. Preserve [the project license](../LICENSE), [inherited notices and original revisions](../THIRD_PARTY_NOTICES.md), [dependency notices](../DEPENDENCY_LICENSES.txt) and the [browser lock inventory](NOTICE). The inventory lists all locked packages except `tailcat-wasm`, including target-specific dependencies, from `cargo metadata --locked --format-version 1 --manifest-path wasm/Cargo.toml`.
 
-`prepare.sh` verifies the crates.io BoringTun 0.7.1 archive against the native lock before unpacking locally. `clock.patch` replaces the clock providers in that copy with web-time 1.1.0 and clears its stored PSK on drop. BoringTun session keys are not cleared on close. Defaults remain off. getrandom 0.2.17 uses its JS backend, js-sys 0.3.107 and wasm-bindgen 0.2.130. Registry checksums are in `Cargo.lock`. See [BSD and MIT/Apache notices](NOTICE) and [LLVM tools notice](LLVM-NOTICE). Generated source, binaries, isolated tools and browser state do not belong in version control.
+`prepare.sh` verifies the crates.io BoringTun 0.7.1 archive against the native lock before unpacking locally. `clock.patch` replaces the clock providers in that copy with web-time 1.1.0 and clears its stored PSK on drop. The crate's allocator clears every heap block when it is freed, and pairing clears the stack it used, so invitation bytes do not outlive a call whatever its outcome. BoringTun session keys are not cleared on close. Defaults remain off. getrandom 0.2.17 uses its JS backend, js-sys 0.3.107 and wasm-bindgen 0.2.130. Registry checksums are in `Cargo.lock`. See [BSD and MIT/Apache notices](NOTICE) and [LLVM tools notice](LLVM-NOTICE). Generated source, binaries, isolated tools and browser state do not belong in version control.
 
 The session stack scrub is sized for this build, so rerun the memory-disposal tests whenever the compiler, release profile or BoringTun changes.

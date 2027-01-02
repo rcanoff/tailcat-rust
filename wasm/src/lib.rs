@@ -13,12 +13,46 @@ mod protocol;
 mod wire;
 use error::{Error, Result};
 use protocol::PeerKey;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{Ordering, compiler_fence};
 
 mod pairing;
 mod session;
 mod tcp;
 
 type Check<T> = Result<T, &'static str>;
+
+/// Clears every heap block before freeing it. The shared native parser and its
+/// CBOR reader drop plain copies of whatever an invitation holds, so wiping by
+/// field or by refusal reason always misses a case.
+struct WipeOnFree;
+
+#[global_allocator]
+static ALLOCATOR: WipeOnFree = WipeOnFree;
+
+// SAFETY: System does the allocation. A block is only written while the caller
+// still owns it. The default realloc moves blocks through alloc and dealloc.
+unsafe impl GlobalAlloc for WipeOnFree {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        unsafe {
+            // Volatile writes may not be removed, even just before a free. They
+            // never read, so the block may hold uninitialized bytes.
+            for at in 0..layout.size() {
+                block.add(at).write_volatile(0);
+            }
+            compiler_fence(Ordering::SeqCst);
+            System.dealloc(block, layout);
+        }
+    }
+}
 
 #[cfg(any(test, feature = "preflight"))]
 use boringtun::x25519::StaticSecret;

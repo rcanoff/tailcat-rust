@@ -1,23 +1,82 @@
 <!doctype html>
 <script type="module">
-import * as sdk from '/assets/local/client.js';
+import * as sdk from '/assets/local/index.mjs';
+import load from '/assets/local/tailcat.js';
 const relay = `wss://${location.host}/derp`;
-const policy = {relay, approved:relay, timeoutMs:5000};
+const policy = {relay, approved:relay};
+const wait = {timeoutMs:5000};
+const denied = 'AdmissionError ERR_TAILCAT_PERMISSION_DENIED';
+const expired = 'TimeoutError ERR_TAILCAT_TIMED_OUT';
 const region = JSON.stringify({RegionID:1, Nodes:[{HostName:location.hostname, DERPPort:Number(location.port)}]});
 const step = body => fetch('/step', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-function check(ok) { if (!ok) throw 'mismatch'; }
-async function exchange(stream, round, dial) {
+function check(ok) { if (!ok) throw {code:'mismatch'}; }
+// Each frame loads its own error classes, so an outcome is named where it happens.
+const outcome = promise => promise.then(() => 'resolved', error =>
+    error.constructor === sdk[error.name] && !('cause' in error)
+        ? `${error.name} ${error.code}` : `foreign ${error.code ?? error.name}`);
+function expect(got, want) { if (got !== want) throw {code:`${got}, expected ${want}`}; }
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function invalidOptions(calls) {
+    const hostile = {get signal() { throw Error('foreign'); }};
+    for (const [name, call] of Object.entries(calls)) {
+        for (const options of [hostile, null, 1, 'options', true]) {
+            const got = await outcome(call(options));
+            expect(`${name}: ${got}`, `${name}: InvalidInputError ERR_TAILCAT_INVALID_OPTIONS`);
+        }
+    }
+}
+const encoding = {alphabet:'base64url', omitPadding:true};
+// Finds the invitation's PSK in linear memory, decoded and as sent.
+async function exposed(offer) {
+    const {memory} = await load(); // Already loaded: this only returns its exports.
+    const heap = new Uint8Array(memory.buffer);
+    const bytes = Uint8Array.fromBase64(offer.slice(2), encoding);
+    check(bytes[74] === 113);
+    const found = secret => {
+        for (let at = -1; (at = heap.indexOf(secret[0], at + 1)) >= 0;) {
+            if (secret.every((b,i) => heap[at + i] === b)) return true;
+        }
+        return false;
+    };
+    const text = new TextEncoder().encode(offer);
+    return {raw:found(bytes.subarray(77,109)), text:found(text.subarray(14,174)) || found(text.subarray(106,146))};
+}
+async function revokeWipes(server, key, offer) {
+    // The live session holds the PSK, which proves the search can find it.
+    check((await exposed(offer)).raw);
+    await server.revoke(key);
+    const {raw, text} = await exposed(offer);
+    if (raw || text) throw {code:'psk-exposed'};
+}
+// With `blocked`, the peer reads nothing until this side reports a stalled write.
+async function exchange(stream, round, dial, blocked) {
+    await invalidOptions({
+        read:o => stream.read(new Uint8Array(1), o),
+        write:o => stream.write(new Uint8Array(1), o),
+        finishWriting:o => stream.finishWriting(o),
+        close:o => stream.close(o),
+    });
     const request = Uint8Array.from({length:8193}, (_, i) => i * 37 + round);
     async function send() {
         const bytes = dial ? request : request.map(b => ~b);
-        for (let n = 0; n < bytes.length;) n += await stream.write(bytes.subarray(n));
-        await stream.finishWriting();
+        expect(await outcome(stream.write(new Uint8Array(65537), wait)), 'StreamError ERR_TAILCAT_CAPACITY');
+        for (let n = 0; n < bytes.length;) {
+            const writing = stream.write(bytes.subarray(n), wait);
+            if (blocked && await Promise.race([writing.then(() => false), delay(250).then(() => true)])) {
+                expect(await outcome(stream.write(bytes, wait)), 'StreamError ERR_TAILCAT_CAPACITY');
+                blocked();
+                blocked = undefined;
+            }
+            n += await writing;
+        }
+        check(!blocked);
+        await stream.finishWriting(wait);
     }
     if (dial) await send();
     const buf = new Uint8Array(257);
     let offset = 0;
     for (;;) {
-        const n = await stream.read(buf);
+        const n = await stream.read(buf, wait);
         if (!n) break;
         check(offset + n <= request.length);
         for (const byte of buf.subarray(0,n)) check(byte === (request[offset++] ^ (dial ? 255 : 0)));
@@ -27,16 +86,33 @@ async function exchange(stream, round, dial) {
 }
 if (location.pathname === '/dial') {
     window.dialer = async () => {
-        const id = await sdk.createIdentity();
-        return {key:[...id.publicKey], async run(service, round) {
-            const route = round ? {region, timeoutMs:5000} : policy;
-            try { await exchange(id.open({...route, ...service}), round, true); }
-            finally { await id.close(); }
-        }};
+        await sdk.init();
+        const identity = sdk.Identity.generate();
+        async function run({offer, port, expected, native, hold, blocked}, round) {
+            const route = round ? {region} : {...policy, native};
+            let client;
+            try {
+                client = await sdk.Client.connect(offer, {...route, ...wait, identity, expected:Uint8Array.from(expected)});
+                await invalidOptions({dial:o => client.dial(port, o)});
+                const stream = await client.dial(port, {timeoutMs:3000});
+                if (hold) {
+                    await stream.write(Uint8Array.of(7), wait);
+                    expect(await outcome(stream.read(new Uint8Array(1), {timeoutMs:1500})), expired);
+                } else {
+                    await exchange(stream, round, true, blocked);
+                    await stream.close(wait);
+                }
+            } finally {
+                await client?.close();
+                await identity.close();
+            }
+        }
+        return {key:[...identity.publicKey], run:(...args) => outcome(run(...args))};
     };
 } else {
     let received = 0;
     async function test() {
+        await sdk.init();
         const {mode, native, expected, port} = await (await step({stage:'setup'})).json();
         check(typeof sdk.Server?.start === 'function');
         const frame = document.createElement('iframe');
@@ -46,49 +122,83 @@ if (location.pathname === '/dial') {
         }
         for (let round = 0; round < 2; round++) {
             const useRegion = round && !expected;
-            const server = await sdk.Server.start(useRegion ? {region, timeoutMs:5000} : {...policy, native});
+            const server = await sdk.Server.start(useRegion ? {region} : {...policy, native});
             const dialer = expected ? null : await frame.contentWindow.dialer();
             const key = new Uint8Array(expected ?? dialer.key);
             check(key.some((b,i) => b !== server.publicKey[i]));
             if (mode === 'accept-unlisted') key[0] ^= 1;
-            check(await server.listen(port).catch(e => e) === 'denied');
+            expect(await outcome(server.listen(port, wait)), denied);
             await server.allow(key);
-            const listener = await server.listen(port);
+            const listener = await server.listen(port, wait);
             check(listener.port === port);
             const abort = new AbortController();
-            const pending = listener.accept({signal:abort.signal});
+            const pending = outcome(listener.accept({signal:abort.signal}));
             abort.abort();
-            check(await pending.catch(e => e) === 'cancelled');
+            expect(await pending, 'AbortError ABORT_ERR');
+            expect(await outcome(listener.accept({timeoutMs:50})), expired);
+            // Neither these nor the waits above may use up the listener.
+            await invalidOptions({accept:o => listener.accept(o), 'listener.close':o => listener.close(o)});
             let offer = server.address();
+            if (mode === 'accept-revoke-pending') {
+                let settled = false;
+                const accepting = outcome(listener.accept()).finally(() => { settled = true; });
+                await server.revoke(key.map(b => b ^ 1));
+                await delay(50);
+                check(!settled);
+                await revokeWipes(server, key, offer);
+                expect(await accepting, denied);
+                expect(await outcome(listener.accept(wait)), denied);
+                await listener.close();
+                await server.close();
+                return denied;
+            }
             if (mode === 'accept-psk') {
-                const encoding = {alphabet:'base64url', omitPadding:true};
                 const bytes = Uint8Array.fromBase64(offer.slice(2),encoding);
                 check(bytes[74] === 113);
                 bytes[77] ^= 1;
                 offer = 'tc' + bytes.toBase64(encoding);
             }
-            const accepting = listener.accept().then(async stream => {
+            const service = {offer, native:useRegion ? undefined : native, port, expected:[...server.publicKey]};
+            if (mode === 'accept-revoke-active') {
+                const dialing = dialer.run({...service, hold:true}, round);
+                const stream = await listener.accept(wait);
+                const buf = new Uint8Array(1);
+                check(await stream.read(buf, wait) === 1 && buf[0] === 7);
+                received++;
+                const reading = outcome(stream.read(buf));
+                await revokeWipes(server, key, offer);
+                expect(await reading, denied);
+                expect(await outcome(stream.write(buf, wait)), denied);
+                expect(await outcome(stream.close(wait)), denied);
+                expect(await dialing, 'resolved');
+                await listener.close();
+                await server.close();
+                return denied;
+            }
+            let dialing;
+            const stalled = Promise.withResolvers();
+            const accepting = outcome(listener.accept(wait).then(async stream => {
                 received++;
                 check(stream.peerKey.every((b,i) => key[i] === b));
+                if (!expected) await Promise.race([stalled.promise, dialing]);
                 await exchange(stream, round, false);
-                await stream.close();
-            });
-            const dialing = expected ? step({invitation:offer}) : dialer.run({offer, native:useRegion ? undefined : native, port, expected:[...server.publicKey]}, round);
-            const [a,d] = await Promise.allSettled([accepting,dialing]);
+                await stream.close(wait);
+            }));
+            dialing = expected ? outcome(step({invitation:offer})) : dialer.run({...service, blocked:stalled.resolve}, round);
+            const [a,d] = await Promise.all([accepting,dialing]);
             await listener.close();
             await server.close();
-            if (mode === 'accept-unlisted' || mode === 'accept-psk') {
-                check(a.status === 'rejected' && d.status === 'rejected');
-                if (mode === 'accept-unlisted') { check(a.reason === 'denied'); return 'denied'; }
-                check(a.reason === 'deadline' && d.reason === 'tunnel');
-                return 'tunnel';
-            }
-            if (a.status === 'rejected') throw a.reason;
-            if (d.status === 'rejected') throw d.reason;
+            const failed = {
+                'accept-unlisted':[denied, 'HandshakeError ERR_TAILCAT_TIMED_OUT', denied],
+                'accept-psk':[expired, 'HandshakeError ERR_TAILCAT_DISCOVERY_FAILED', 'tunnel'],
+            }[mode];
+            const [accepted, dialed] = failed ?? ['resolved', 'resolved'];
+            expect(`accept ${a}, dial ${d}`, `accept ${accepted}, dial ${dialed}`);
+            if (failed) return failed[2];
         }
         return 'complete';
     }
-    const result = await test().catch(e => ['mismatch','deadline','tunnel','reset','policy','closed','denied'].includes(e) ? 'unexpected-' + e : 'failed');
+    const result = await test().catch(e => e.code ? 'unexpected-' + e.code : 'failed');
     await step({result,received});
 }
 </script>

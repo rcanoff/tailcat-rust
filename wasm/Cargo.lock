@@ -79,31 +79,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "browser-check"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "base64",
- "boringtun",
- "ciborium",
- "crypto_box",
- "getrandom",
- "hex",
- "hmac",
- "js-sys",
- "rand",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "smoltcp",
- "wasm-bindgen",
- "web-time",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -839,6 +814,31 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tailcat-wasm"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "boringtun",
+ "ciborium",
+ "crypto_box",
+ "getrandom",
+ "hex",
+ "hmac",
+ "js-sys",
+ "rand",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smoltcp",
+ "wasm-bindgen",
+ "web-time",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

@@ -2,7 +2,8 @@
 <meta charset="utf-8">
 <title>Independent binary client</title>
 <script type="module">
-import { createIdentity } from './assets/local/client.js';
+import * as sdk from './assets/local/index.mjs';
+const { init, Client, Identity } = sdk;
 
 async function post(data) {
     const response = await fetch('/enroll', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -10,49 +11,57 @@ async function post(data) {
     if (!response.ok) throw Error('enrollment');
     if (response.status !== 204) return response.json();
 }
-async function expect(promise, code) {
-    try { await promise; } catch (error) { if (error === code) return; throw error; }
+async function expect(promise, want) {
+    try { await promise; } catch (error) {
+        if (error.constructor === sdk[error.name] && `${error.name} ${error.code}` === want) return;
+        throw error;
+    }
     throw Error('missing rejection');
 }
-const broken = await import('./missing/client.js');
-await expect(broken.createIdentity(), 'wasm-load');
-const id = await createIdentity();
+const broken = await import('./missing/index.mjs');
+const failure = await broken.init().catch(error => error);
+if (failure.constructor !== broken.WasmLoadError || failure.code !== 'ERR_TAILCAT_INTERNAL') throw Error('missing load failure');
+await init();
+const id = Identity.generate();
 const {mode, offer, expected, native} = await post({key:[...id.publicKey]});
 const controller = new AbortController();
 const relay = `wss://${location.host}/derp`;
-const stream = id.open({offer, expected, native, port:9031, relay, approved:relay,
-    timeoutMs:3500, signal:controller.signal});
+const wait = {timeoutMs:3500};
+const client = await Client.connect(offer, {identity:id, expected:Uint8Array.from(expected), native,
+    relay, approved:relay, ...wait});
+const stream = await client.dial(9031, wait);
 const request = Uint8Array.of(0, 255, 17, 128, 42);
 const buf = new Uint8Array(2);
-await expect(stream.write(new Uint8Array(65537)), 'capacity');
+await expect(stream.write(new Uint8Array(65537), wait), 'StreamError ERR_TAILCAT_CAPACITY');
 const peerFirst = mode === 'consumer-peer-first';
-if (peerFirst && await stream.read(buf) !== 0) throw Error('expected peer EOF');
-for (let n = 0; n < request.length;) n += await stream.write(request.subarray(n));
-await stream.finishWriting();
+if (peerFirst && await stream.read(buf, wait) !== 0) throw Error('expected peer EOF');
+for (let n = 0; n < request.length;) n += await stream.write(request.subarray(n), wait);
+await stream.finishWriting(wait);
 let received = 0;
 while (!peerFirst && received < request.length) {
-    const n = await stream.read(buf);
+    const n = await stream.read(buf, wait);
     if (!n) throw Error('early EOF');
     for (const byte of buf.subarray(0,n)) {
         if (byte !== request[request.length - 1 - received++]) throw Error('wrong reply');
     }
 }
-const pending = stream.read(buf);
+const pending = stream.read(buf, {...wait, signal:controller.signal});
 let result = 'complete';
 if (mode === 'consumer' || peerFirst) {
     if (await pending !== 0) throw Error('expected EOF');
 } else {
-    await expect(stream.read(buf), 'busy');
-    result = mode === 'consumer-close' ? 'closed' : 'cancelled';
-    if (result === 'closed') stream.close(); else controller.abort();
-    await expect(pending, result);
-    await expect(stream.write(request), result);
+    await expect(stream.read(buf, wait), 'StreamError ERR_TAILCAT_CAPACITY');
+    const close = mode === 'consumer-close';
+    result = close ? 'StreamError ERR_TAILCAT_CLOSED' : 'AbortError ABORT_ERR';
+    const rejected = expect(pending, result);
+    if (close) await stream.close(wait); else controller.abort();
+    await rejected;
+    await expect(stream.write(request, wait), result);
 }
-const status = await stream.close();
-if (status !== (mode === 'consumer-abort' ? 'cancelled' : 'closed')) {
-    result = status === 'close-timeout' ? status : 'unexpected-close';
-}
-id.close();
+if (mode === 'consumer-abort') await expect(stream.close(wait), result);
+else await stream.close(wait);
+await client.close();
+await id.close();
 await post({mode, result});
 await post({stage:'disposed'});
 </script>

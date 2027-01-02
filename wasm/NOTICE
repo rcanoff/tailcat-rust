@@ -1,5 +1,6 @@
-Browser builds compile src/{protocol,wire_codec,admission,error}.rs by path
-from the current checkout (native protocol ancestry: spullara/tailcat-rs b24e19b).
+The tailcat-wasm crate (tailcat.js and tailcat_bg.wasm) compiles
+src/{protocol,wire_codec,admission,error}.rs by path from the current checkout
+(native protocol ancestry: spullara/tailcat-rs b24e19b).
 Copyright (c) 2020 Tailscale Inc & contributors.
 BSD-3-Clause; preserve ../LICENSE and ../THIRD_PARTY_NOTICES.md.
 
