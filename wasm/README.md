@@ -84,6 +84,8 @@ closing; `close()` cancels pending work rather than flushing it.
 one write or finish can be pending. `budget` can lower the 65536-byte WebSocket
 send ceiling; overflow terminates the stream. `cancel()` aborts it immediately.
 
+Methods need the original library object as receiver, not a `Proxy` of it.
+
 All waits accept `{signal, timeoutMs}` (integer 1–2147483647). Each call reads
 its options once and validates them, then checks the signal, then acts. Invalid
 input is therefore reported even when the signal is already aborted. Setup, relay
