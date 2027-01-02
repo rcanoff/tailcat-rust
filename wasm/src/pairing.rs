@@ -14,6 +14,7 @@ use zeroize::{Zeroize, Zeroizing};
 struct Fields {
     present: u8,
     secret: Option<Range<usize>>,
+    blobs: [Option<(u8, usize)>; 12],
     region_id: bool,
 }
 
@@ -21,6 +22,7 @@ fn compact_fields(mut bytes: &[u8]) -> Option<Fields> {
     let len = bytes.len();
     let mut found = Fields {
         present: 0,
+        blobs: [None; 12],
         secret: None,
         region_id: false,
     };
@@ -40,7 +42,7 @@ fn compact_fields(mut bytes: &[u8]) -> Option<Fields> {
         let (&name, rest) = bytes.split_first()?;
         bytes = rest;
         match name {
-            // A corrupted q tag can send secret bytes into public-key parser scratch.
+            // Each public key is copied out before redaction, so it needs one source.
             b'p' | b'k' => {
                 let seen = &mut public_keys[usize::from(name == b'k')];
                 if *seen {
@@ -62,6 +64,7 @@ fn compact_fields(mut bytes: &[u8]) -> Option<Fields> {
             0x50 if name == b'q' => bytes = take_secret(&mut found.secret, len, bytes, 16)?,
             0x58 if *bytes.first()? == 32 => {
                 bytes = &bytes[1..];
+                found.blobs[fields - 1] = Some((name, len - bytes.len()));
                 bytes = if name == b'q' {
                     take_secret(&mut found.secret, len, bytes, 32)?
                 } else {
@@ -97,9 +100,10 @@ fn take_secret<'a>(
 // Checks everything except approval, so a result names a server but does not
 // make it trusted. Overwrites the PSK in the offer text and copies both keys out.
 fn parse(offer: &mut [u8], material: &mut [u8; 64]) -> Check<(u8, Region)> {
-    let (fields, info) = decode(offer, material)?;
-    let disco = info.server_disco_public.ok_or("offer")?;
-    if info.server_public == [0; 32] || disco == [0; 32] || disco == info.server_public {
+    let mut public = Zeroizing::new([[0; 32]; 2]);
+    let (fields, info) = decode(offer, material, &mut public)?;
+    let [server, disco] = &*public;
+    if *server == [0; 32] || *disco == [0; 32] || disco == server {
         return Err("offer");
     }
     if info.preshared_key.is_none() {
@@ -112,11 +116,15 @@ fn parse(offer: &mut [u8], material: &mut [u8; 64]) -> Check<(u8, Region)> {
     if region.nodes.len() != 1 {
         return Err("offer");
     }
-    material[..32].copy_from_slice(&info.server_public);
+    material[..32].copy_from_slice(server);
     Ok((fields.present, region))
 }
 
-fn decode(offer: &mut [u8], material: &mut [u8; 64]) -> Check<(Fields, ConnInfo)> {
+fn decode(
+    offer: &mut [u8],
+    material: &mut [u8; 64],
+    public: &mut [[u8; 32]; 2],
+) -> Check<(Fields, ConnInfo)> {
     let body = offer.strip_prefix(b"tc").ok_or("offer")?;
     if body.len() > (65536usize * 4).div_ceil(3) {
         return Err("offer");
@@ -126,16 +134,26 @@ fn decode(offer: &mut [u8], material: &mut [u8; 64]) -> Check<(Fields, ConnInfo)
         .decode_vec(body, &mut bytes)
         .map_err(|_| "offer")?;
     let fields = compact_fields(&bytes).ok_or("offer")?;
-    // Keep q out of CBOR scratch space and by-value ConnInfo moves. The
-    // shared parser still checks the complete structure, including q.
+    // Keep the structure for native validation, but redact every key-sized blob
+    // whatever its name: the shared parser copies it through CBOR scratch and
+    // by-value moves. WipeOnFree and the stack scrub cover any other encoding.
     if let Some(range) = fields.secret.clone() {
         let secret = &mut bytes[range];
         material[32..32 + secret.len()].copy_from_slice(secret);
         secret.zeroize();
-        URL_SAFE_NO_PAD
-            .encode_slice(&*bytes, &mut offer[2..])
-            .map_err(|_| "offer")?;
     }
+    for (name, start) in fields.blobs.iter().flatten().copied() {
+        let blob = &mut bytes[start..start + 32];
+        match name {
+            b'p' => public[0].copy_from_slice(blob),
+            b'k' => public[1].copy_from_slice(blob),
+            _ => (),
+        }
+        blob.zeroize();
+    }
+    URL_SAFE_NO_PAD
+        .encode_slice(&*bytes, &mut offer[2..])
+        .map_err(|_| "offer")?;
     drop(bytes);
     let text = std::str::from_utf8(offer).map_err(|_| "offer")?;
     let info = protocol::parse_addr(text).map_err(|e| match e.downcast_ref() {
@@ -145,6 +163,7 @@ fn decode(offer: &mut [u8], material: &mut [u8; 64]) -> Check<(Fields, ConnInfo)
     Ok((fields, info))
 }
 
+#[inline(never)]
 fn inspect(offer: &mut [u8]) -> Check<[u8; 32]> {
     let mut material = Zeroizing::new([0; 64]);
     let result = parse(offer, &mut material);
@@ -159,7 +178,9 @@ fn inspect(offer: &mut [u8]) -> Check<[u8; 32]> {
 /// Returns the server key an invitation names. The key is not yet trusted.
 #[wasm_bindgen]
 pub fn validate_invitation(offer: &mut [u8]) -> Check<Vec<u8>> {
-    inspect(offer).map(|key| key.to_vec())
+    let result = inspect(offer).map(|key| key.to_vec());
+    zeroize::zeroize_stack::<32768>();
+    result
 }
 
 #[wasm_bindgen]
@@ -219,6 +240,15 @@ impl ApprovedNode {
 #[wasm_bindgen]
 impl ApprovedNode {
     pub fn decode(self, offer: &mut [u8], material: &js_sys::Uint8Array) -> Check<u8> {
+        let result = self.copy_material(offer, material);
+        zeroize::zeroize_stack::<32768>();
+        result
+    }
+}
+
+impl ApprovedNode {
+    #[inline(never)]
+    fn copy_material(&self, offer: &mut [u8], material: &js_sys::Uint8Array) -> Check<u8> {
         // Avoid leaving a PSK in wasm-bindgen's freed slice transfer buffer.
         let mut output = Zeroizing::new([0; 64]);
         let result = self.validate(offer, &mut output);

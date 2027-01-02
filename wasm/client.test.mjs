@@ -100,6 +100,57 @@ async function linearMemory() {
     return (await init({module_or_path})).memory;
 }
 
+// Every single-bit change to every byte of a compact invitation, then every value
+// of the q field's head, name, type and length bytes. Which refusal (or success)
+// a change causes must not matter.
+test('compact mutations leave no raw or encoded PSK at either entry', async t => {
+    const {Client, validateInvitation} = await import('./target/bundle/index.mjs');
+    const memory = await linearMemory();
+    await load(await readFile(new URL('./target/bundle/tailcat_bg.wasm', import.meta.url)));
+    t.mock.method(globalThis, 'WebSocket', function () { throw Error('offline'); });
+    const valid = Buffer.from(compact, 'hex');
+    valid.set(crypto.getRandomValues(new Uint8Array(32)), 77);
+    assert.equal(valid.subarray(73,77).toString('hex'), '61715820');
+    const mutations = [];
+    for (let at = 0; at < valid.length; at++) {
+        for (let bit = 0; bit < 8; bit++) mutations.push([at, valid[at] ^ 1 << bit]);
+    }
+    for (let at = 73; at < 77; at++) {
+        for (let value = 0; value < 256; value++) if (value !== valid[at]) mutations.push([at, value]);
+    }
+    const held = (raw, text) => {
+        const heap = Buffer.from(memory.buffer);
+        return [77,85,93].some(at => heap.includes(raw.subarray(at, at + 16)))
+            || [106,126].some(at => heap.includes(text.slice(at, at + 20)));
+    };
+    // A live session holds the PSK, so a blind search fails here.
+    const identity = Identity.generate();
+    const {session} = pair(identity, {offer:offerOf(valid), expected, native}, relay, relay);
+    assert.ok(held(valid, offerOf(valid)), 'PSK search is blind');
+    session.free();
+    identity.free();
+    const calls = {
+        validateInvitation,
+        'Client.connect': text => Client.connect(text, {native, relay, approved:relay}),
+    };
+    const leaks = [], outcomes = {};
+    for (const [at, value] of [[0, valid[0]], ...mutations]) {
+        const raw = Buffer.from(valid);
+        raw[at] = value;
+        const text = offerOf(raw);
+        for (const [name, call] of Object.entries(calls)) {
+            let outcome = 'accepted';
+            try { await call(text); } catch (error) { outcome = error.code; }
+            assert.match(outcome, /^(accepted|ERR_TAILCAT_[A-Z_]+)$/);
+            const key = `${name} ${outcome}`;
+            outcomes[key] = (outcomes[key] ?? 0) + 1;
+            if (held(raw, text)) leaks.push(`${name} byte ${at} = ${value}: ${outcome}`);
+        }
+    }
+    t.diagnostic(`${mutations.length} mutations, ${leaks.length} leaks, ${JSON.stringify(outcomes)}`);
+    assert.deepEqual(leaks.slice(0, 20), [], `${leaks.length} leaks`);
+});
+
 function forgotten(memory, address) {
     const heap = Buffer.from(memory.buffer);
     const raw = Buffer.from(address.slice(2), 'base64url');
