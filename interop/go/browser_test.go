@@ -215,6 +215,7 @@ func TestBrowserTransport(t *testing.T) {
 		{"accept-revoke-pending", "AdmissionError ERR_TAILCAT_PERMISSION_DENIED", 0},
 		{"accept-revoke-active", "AdmissionError ERR_TAILCAT_PERMISSION_DENIED", 1},
 		{"matrix", "complete", 1}, // The binary exchange twice, with a fresh service and identity.
+		{"relay-refused", "RelayError ERR_TAILCAT_RELAY_UNAVAILABLE", 0},
 	}
 	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof read-timeout interrupt cancel cancel-read connect-abort stall queue fresh expected-omitted expected-enforced idle-close dial-invalid consumer consumer-peer-first consumer-close consumer-abort accept-native accept-browser accept-unlisted accept-psk accept-revoke-pending accept-revoke-active")
 	matrix := strings.Fields("Rust-Chrome Chrome-Rust Chrome/relay-refused")
@@ -249,6 +250,10 @@ func TestBrowserTransport(t *testing.T) {
 			names = append(names, "Chrome-Rust", "Safari-Rust")
 		case "accept-browser":
 			names = append(names, "Chrome-Safari", "Safari-Chrome")
+		case "relay-refused":
+			names = []string{"Chrome/relay-refused", "Safari/relay-refused"}
+		case "accept-unlisted", "accept-psk", "cancel", "interrupt", "truncated":
+			names = append(names, "Safari/"+tc.mode)
 		}
 		for _, name := range names {
 			if runtime.GOOS == "linux" && strings.Contains(name, "Safari") {
@@ -357,6 +362,10 @@ func TestBrowserTransport(t *testing.T) {
 				defer close(exits[n-1])
 				active.Add(1)
 				defer active.Add(-1)
+				if tc.mode == "relay-refused" {
+					http.Error(w, "refused", 503)
+					return
+				}
 				if tc.mode == "stall" || tc.mode == "cancel" {
 					select {
 					case <-r.Context().Done():
@@ -625,7 +634,12 @@ func TestBrowserTransport(t *testing.T) {
 				if want == 0 {
 					return
 				}
-				deadline, stop := context.WithTimeout(ctx, 2*time.Second)
+				// WebKit can deliver close several seconds before abandoning a pending upgrade.
+				grace := 2 * time.Second
+				if name == "Safari/cancel" {
+					grace = 8 * time.Second
+				}
+				deadline, stop := context.WithTimeout(ctx, grace)
 				defer stop()
 				if !relayExited(deadline, exits[completedRelays]) {
 					t.Fatalf("relay handler %d did not exit: %v", completedRelays+1, deadline.Err())
@@ -698,7 +712,7 @@ func TestBrowserTransport(t *testing.T) {
 			if active.Load() != 0 {
 				t.Fatal("leftover relay session")
 			}
-			if tc.mode != "stall" && tc.mode != "cancel" && negotiated.Load() != want {
+			if tc.mode != "stall" && tc.mode != "cancel" && tc.mode != "relay-refused" && negotiated.Load() != want {
 				t.Fatal("upstream negotiation count mismatch")
 			}
 			t.Logf("Wasm linear memory: %d bytes; receiver CPU: %s", result.Memory, server.cmd.ProcessState.UserTime()+server.cmd.ProcessState.SystemTime())
