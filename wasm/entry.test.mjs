@@ -247,3 +247,19 @@ test('stage and code distinguish protocol, peer and stream failures', async () =
         assert.equal(error.code, `ERR_TAILCAT_${suffix}`);
     }
 });
+
+test('drain before listen honours an aborted signal', async t => {
+    const {init, Server, AbortError, InvalidInputError, StreamError} = await entry();
+    await init(await bytes());
+    const socket = t.mock.method(globalThis, 'WebSocket', function () { throw Error('contact'); });
+    const server = await Server.start(options);
+    t.after(() => server.close());
+    await server.drain(100);
+    await server.drain(100, {signal:new AbortController().signal});
+    const signal = AbortSignal.abort();
+    await assert.rejects(server.drain(0, {signal}), InvalidInputError);
+    await assert.rejects(server.drain(100, {signal}), e => e instanceof AbortError && e.code === 'ABORT_ERR');
+    await server.close();
+    await assert.rejects(server.drain(100, {signal}), e => e instanceof StreamError && e.code === 'ERR_TAILCAT_CLOSED');
+    assert.equal(socket.mock.callCount(), 0);
+});

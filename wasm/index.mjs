@@ -228,7 +228,8 @@ class Endpoint {
         if (timeoutMs === undefined) throw failure('timeout');
         const wait = waitOptions(options, undefined, timeoutMs);
         const state = active(this);
-        await state.driver?.drain(live(wait));
+        checkSignal(wait.signal);
+        await state.driver?.drain(wait);
     }
     async close(options) {
         const wait = live(waitOptions(options, setup));
