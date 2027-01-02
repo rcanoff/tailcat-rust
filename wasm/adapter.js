@@ -157,7 +157,7 @@ function exposed(offer = pairing.offer, heap = new Uint8Array(memory.buffer)) {
 }
 
 async function exchange(stream, test, seen) {
-    const binary = test === 'binary';
+    const binary = test === 'binary' || test === 'matrix';
     const request = binary ? Uint8Array.from({length:8193}, (_, i) => (i * 37 + (i >> 8)) & 255)
         : new TextEncoder().encode('ping\n');
     const reply = binary ? request.map(byte => byte ^ 255) : new TextEncoder().encode('pong\n');
@@ -202,7 +202,7 @@ async function exchange(stream, test, seen) {
     }
 }
 
-const tests = mode === 'denied' ? [mode,'control'] : mode === 'fresh' ? [mode,mode] : [mode];
+const tests = mode === 'denied' ? [mode,'control'] : mode === 'fresh' || mode === 'matrix' ? [mode,mode] : [mode];
 for (const test of tests) {
     if (!identity) {
         identity = Identity.generate();
@@ -291,6 +291,6 @@ for (const test of tests) {
     if (test !== 'denied') {
         await identity.close();
         identity = null;
-        await step({stage:'disposed'});
+        await step({stage:timers.size ? 'leaked' : 'disposed'});
     }
 }

@@ -1,5 +1,6 @@
 <!doctype html>
 <script type="module">
+import { disposed } from './browser-resources.js';
 import * as sdk from '/assets/local/index.mjs';
 import load from '/assets/local/tailcat.js';
 const relay = `wss://${location.host}/derp`;
@@ -84,6 +85,12 @@ async function exchange(stream, round, dial, blocked) {
     check(offset === request.length);
     if (!dial) await send();
 }
+const cross = location.search === '?cross';
+async function bridge(phase, value) {
+    const response = await fetch('/bridge/' + phase, {method:'POST', body:JSON.stringify(value)});
+    check(response.ok);
+    if (value === undefined) return response.json();
+}
 if (location.pathname === '/dial') {
     window.dialer = async () => {
         await sdk.init();
@@ -105,10 +112,19 @@ if (location.pathname === '/dial') {
             } finally {
                 await client?.close();
                 await identity.close();
+                check(disposed());
             }
         }
         return {key:[...identity.publicKey], run:(...args) => outcome(run(...args))};
     };
+    if (cross) {
+        for (let round = 0; round < 2; round++) {
+            const dialer = await window.dialer();
+            await bridge('key', dialer.key);
+            const result = await dialer.run(await bridge('offer'), round);
+            await bridge('done', {round, result});
+        }
+    }
 } else {
     let received = 0;
     async function test() {
@@ -116,14 +132,22 @@ if (location.pathname === '/dial') {
         const {mode, native, expected, port} = await (await step({stage:'setup'})).json();
         check(typeof sdk.Server?.start === 'function');
         const frame = document.createElement('iframe');
-        if (!expected) {
+        if (!expected && !cross) {
             frame.src = '/dial';
             await new Promise(resolve => { frame.onload = resolve; document.body.append(frame); });
         }
         for (let round = 0; round < 2; round++) {
             const useRegion = round && !expected;
             const server = await sdk.Server.start(useRegion ? {region} : {...policy, native});
-            const dialer = expected ? null : await frame.contentWindow.dialer();
+            const dialer = expected ? null : cross ? {
+                key: await bridge('key'),
+                async run({offer, port, expected, native}) {
+                    await bridge('offer', {offer, port, expected, native});
+                    const done = await bridge('done');
+                    check(done.round === round);
+                    return done.result;
+                },
+            } : await frame.contentWindow.dialer();
             const key = new Uint8Array(expected ?? dialer.key);
             check(key.some((b,i) => b !== server.publicKey[i]));
             if (mode === 'accept-unlisted') key[0] ^= 1;
@@ -150,6 +174,7 @@ if (location.pathname === '/dial') {
                 expect(await outcome(listener.accept(wait)), denied);
                 await listener.close();
                 await server.close();
+                check(disposed());
                 return denied;
             }
             if (mode === 'accept-psk') {
@@ -173,6 +198,7 @@ if (location.pathname === '/dial') {
                 expect(await dialing, 'resolved');
                 await listener.close();
                 await server.close();
+                check(disposed());
                 return denied;
             }
             let dialing;
@@ -180,7 +206,7 @@ if (location.pathname === '/dial') {
             const accepting = outcome(listener.accept(wait).then(async stream => {
                 received++;
                 check(stream.peerKey.every((b,i) => key[i] === b));
-                if (!expected) await Promise.race([stalled.promise, dialing]);
+                if (!expected && !cross) await Promise.race([stalled.promise, dialing]);
                 await exchange(stream, round, false);
                 await stream.close(wait);
             }));
@@ -188,6 +214,7 @@ if (location.pathname === '/dial') {
             const [a,d] = await Promise.all([accepting,dialing]);
             await listener.close();
             await server.close();
+            check(disposed());
             const failed = {
                 'accept-unlisted':[denied, 'HandshakeError ERR_TAILCAT_TIMED_OUT', denied],
                 'accept-psk':[expired, 'HandshakeError ERR_TAILCAT_DISCOVERY_FAILED', 'tunnel'],

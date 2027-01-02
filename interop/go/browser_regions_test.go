@@ -115,7 +115,7 @@ func TestBrowserRegions(t *testing.T) {
 	mux.Handle("/", http.FileServer(http.Dir("../../wasm/target/bundle")))
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Getenv("TAILCAT_CHROME"), "--user-data-dir="+t.TempDir(), "--disable-background-networking", "--no-proxy-server", "--ignore-certificate-errors-spki-list="+strings.Join(pins, ","), site.URL+"/regions")
+	cmd := exec.CommandContext(ctx, os.Getenv("TAILCAT_CHROME"), "--headless", "--user-data-dir="+t.TempDir(), "--disable-background-networking", "--no-proxy-server", "--ignore-certificate-errors-spki-list="+strings.Join(pins, ","), site.URL+"/regions")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -124,11 +124,16 @@ func TestBrowserRegions(t *testing.T) {
 	select {
 	case got := <-results:
 		for _, name := range strings.Fields("valid malformed oversized non-json faster unreachable none cancellation deadline zero-first zero-only native relay approved open-control float duplicate whitespace unknown roundtrip native-shape") {
+			ran := false
 			t.Run(name, func(t *testing.T) {
+				ran = true
 				if got[name] != "ok" {
 					t.Fatalf("missing or failed: %q", got[name])
 				}
 			})
+			if !ran {
+				t.Errorf("missing Chrome region case %s", name)
+			}
 		}
 		simple := got["simple"]
 		if !strings.HasPrefix(simple, "{") || !strings.HasPrefix(got["publicShape"], "{") {
