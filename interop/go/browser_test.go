@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -192,6 +193,13 @@ func TestBrowserTransport(t *testing.T) {
 		{"accept-revoke-active", "AdmissionError ERR_TAILCAT_PERMISSION_DENIED", 1},
 	}
 	required := strings.Fields("control denied unapproved untrusted protocol split binary truncated missing-eof read-timeout interrupt cancel cancel-read connect-abort stall queue fresh expected-omitted expected-enforced idle-close dial-invalid consumer consumer-peer-first consumer-close consumer-abort accept-native accept-browser accept-unlisted accept-psk accept-revoke-pending accept-revoke-active")
+	matrix := strings.Fields("Rust-Chrome Chrome-Rust")
+	if runtime.GOOS == "darwin" {
+		matrix = append(matrix, strings.Fields("Rust-Safari Safari-Rust Chrome-Safari Safari-Chrome")...)
+	} else {
+		t.Log("Safari cases not applicable on Linux")
+	}
+	required = append(required, matrix...)
 	completed := make(map[string]int)
 	for _, tc := range cases {
 		t.Run(tc.mode, func(t *testing.T) {
