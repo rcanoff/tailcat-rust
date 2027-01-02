@@ -14,6 +14,7 @@ mod wire;
 use error::{Error, Result};
 use protocol::PeerKey;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{Ordering, compiler_fence};
 
 mod pairing;
 mod session;
@@ -42,9 +43,12 @@ unsafe impl GlobalAlloc for WipeOnFree {
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         unsafe {
-            block.write_bytes(0, layout.size());
-            // Keep the optimizer from dropping writes to memory about to be freed.
-            std::hint::black_box(block);
+            // Volatile writes may not be removed, even just before a free. They
+            // never read, so the block may hold uninitialized bytes.
+            for at in 0..layout.size() {
+                block.add(at).write_volatile(0);
+            }
+            compiler_fence(Ordering::SeqCst);
             System.dealloc(block, layout);
         }
     }

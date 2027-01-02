@@ -297,3 +297,25 @@ test('an invalid invitation or pin is reported whatever the identity state', asy
     await assert.rejects(connect(offer), code(StreamError, 'ERR_TAILCAT_CLOSED'));
     assert.equal(socket.mock.callCount(), 0);
 });
+
+// A compiler that happens to keep a removable write looks the same at run time,
+// so the guarantee itself can only be checked in the source.
+test('freed heap blocks are erased with writes the compiler may not remove', async () => {
+    const source = await readFile(new URL('./src/lib.rs', import.meta.url), 'utf8');
+    const dealloc = source.match(/unsafe fn dealloc\([\s\S]*?\n    }\n/)?.[0] ?? '';
+    assert.match(dealloc, /for \w+ in 0\.\.layout\.size\(\)[\s\S]*write_volatile\([\s\S]*compiler_fence\(Ordering::SeqCst\)[\s\S]*System\.dealloc\(/);
+    assert.doesNotMatch(dealloc, /black_box|write_bytes/);
+});
+
+test('the optimized allocator clears a freed block', async () => {
+    const {default: load} = await import('./target/bundle/tailcat.js');
+    const wasm = await load({module_or_path:await bytes()});
+    for (const size of [64, 109, 4096, 65536]) {
+        const block = wasm.__wbindgen_malloc(size, 1);
+        new Uint8Array(wasm.memory.buffer, block, size).fill(0xa5);
+        wasm.__wbindgen_free(block, size, 1);
+        // The system allocator reuses the first words for its free list.
+        const left = new Uint8Array(wasm.memory.buffer, block, size).subarray(16, size - 8);
+        assert.ok(!left.includes(0xa5), `${size} bytes`);
+    }
+});
