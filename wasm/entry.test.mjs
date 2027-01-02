@@ -263,3 +263,37 @@ test('drain before listen honours an aborted signal', async t => {
     await assert.rejects(server.drain(100, {signal}), e => e instanceof StreamError && e.code === 'ERR_TAILCAT_CLOSED');
     assert.equal(socket.mock.callCount(), 0);
 });
+
+test('an invalid invitation or pin is reported whatever the identity state', async t => {
+    const {init, Identity, Server, Client, InvalidInputError, StreamError, AbortError} = await entry();
+    await init(await bytes());
+    const socket = t.mock.method(globalThis, 'WebSocket', function () { throw Error('contact'); });
+    const issuer = await Server.start(options);
+    const identity = Identity.generate();
+    t.after(async () => { await issuer.close(); await identity.close(); });
+    const offer = issuer.address();
+    const connect = (text, extra) => Client.connect(text, {...options, identity, ...extra});
+    const code = (type, value) => e => e instanceof type && e.code === value;
+    const refusesInput = async state => {
+        for (const text of ['bad', 'tc', 'tcAAAA', offer + '=', undefined]) {
+            await assert.rejects(connect(text), code(InvalidInputError, 'ERR_TAILCAT_INVALID_ADDRESS'), state);
+        }
+        await assert.rejects(connect(offer, {expected:new Uint8Array(32).fill(1)}),
+            code(InvalidInputError, 'ERR_TAILCAT_INVALID_KEY'), state);
+    };
+    await refusesInput('free');
+    // Neither a refusal nor an abort may leave the identity taken.
+    await assert.rejects(connect(offer, {signal:AbortSignal.abort()}), AbortError);
+    const server = await Server.start({...options, identity});
+    await refusesInput('held');
+    await assert.rejects(connect(offer), code(StreamError, 'ERR_TAILCAT_CAPACITY'));
+    // A busy refusal must leave the owner untouched.
+    assert.ok(server.address().startsWith('tc'));
+    await assert.rejects(Server.start({...options, identity}), code(StreamError, 'ERR_TAILCAT_CAPACITY'));
+    await server.close();
+    await refusesInput('server closed');
+    await identity.close();
+    await refusesInput('identity closed');
+    await assert.rejects(connect(offer), code(StreamError, 'ERR_TAILCAT_CLOSED'));
+    assert.equal(socket.mock.callCount(), 0);
+});

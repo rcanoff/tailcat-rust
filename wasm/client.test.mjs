@@ -193,6 +193,22 @@ for (const refused of [true, false]) {
     });
 }
 
+test('a closed identity refuses a valid invitation without keeping its PSK', async t => {
+    const {Client} = await import('./target/bundle/index.mjs');
+    await load(await readFile(new URL('./target/bundle/tailcat_bg.wasm', import.meta.url)));
+    const memory = await linearMemory();
+    const socket = t.mock.method(globalThis, 'WebSocket', function () { throw Error('contact'); });
+    const bytes = Buffer.from(compact, 'hex');
+    bytes.set(crypto.getRandomValues(new Uint8Array(32)), 77);
+    const offer = offerOf(bytes);
+    const identity = BrowserIdentity.generate();
+    await identity.close();
+    await assert.rejects(Client.connect(offer, {identity, native, relay, approved:relay}),
+        e => e.code === 'ERR_TAILCAT_CLOSED');
+    forgotten(memory, offer);
+    assert.equal(socket.mock.callCount(), 0);
+});
+
 test('listener close wipes PSK in JS and Wasm', async () => {
     const memory = await linearMemory();
     const material = crypto.getRandomValues(new Uint8Array(64));

@@ -193,9 +193,15 @@ function route(options, client) {
         checkRelay(pins.relay, pins.approved);
         return pins;
     });
+    return {...pins, expected:peer, identity, wait, budget};
+}
+// The identity's state is checked only once every other input is valid.
+function claim(state) {
+    const {identity} = state;
     const owner = keyOf(identity === undefined ? Identity.generate() : identity);
     if (owner.endpoint) throw failure('busy');
-    return {...pins, expected:peer, owner, generated:identity === undefined, wait, budget};
+    state.owner = owner;
+    state.generated = identity === undefined;
 }
 function portNumber(port) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw failure('port');
@@ -242,16 +248,22 @@ class Endpoint {
 export class Client extends Endpoint {
     static async connect(offer, options = {}) {
         const state = route(options, true);
-        const client = new Client(internal, state);
+        let client;
         try {
-            const {session, peerKey} = checked(() => pair(state.owner.key, {offer, expected:state.expected,
-                native:state.native}, state.relay, state.approved, () => checkSignal(state.wait.signal)));
+            const identity = {start:material => state.owner.key.start(material)};
+            const {session, peerKey} = checked(() => pair(identity, {offer, expected:state.expected,
+                native:state.native}, state.relay, state.approved, () => {
+                claim(state);
+                client = new Client(internal, state);
+                checkSignal(state.wait.signal);
+            }));
             state.peer = peerKey;
             state.driver = transport(session, state);
             await state.driver.until('idle', state.wait);
             return client;
         } catch (error) {
-            release(state);
+            // Without a client the identity may belong to another endpoint.
+            if (client) release(state);
             throw failure(error);
         }
     }
@@ -270,6 +282,7 @@ export class Client extends Endpoint {
 export class Server extends Endpoint {
     static async start(options = {}) {
         const state = route(options, false);
+        claim(state);
         state.material = new Uint8Array(64);
         try { checkSignal(state.wait.signal); }
         catch (error) { release(state); throw error; }
